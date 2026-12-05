@@ -98,6 +98,26 @@ REPO = Path(__file__).resolve().parents[3]
 #: make every second run dirty for a reason that says nothing about what it observed.
 LEDGER_REL = "docs/features/ledger"
 LEDGER = REPO / LEDGER_REL
+#: Set on a red-finding release reading's retry of ONE failed test, run alone at the same
+#: tip and image (release-attempt.md § The release attempt, *A failed test is retried alone
+#: before it is a red*; the reading's retry sets both): the first failure's log (or
+#: empty), and the retry's own log. Under it `write` reads a record of this run over a red
+#: of the same stamp as that red's retry (`retry_mark`): passing, it is written a FLAKE —
+#: green, carrying `flake` — and failing, one red carrying `retried`; never two records.
+RETRY_ENV = "FAUNA_E2E_RETRY_OF"
+RETRY_LOG_ENV = "FAUNA_E2E_RETRY_LOG"
+#: The red outcomes a retry is run for: a test that FAILED (`failed`, `error`). An `xfailed`
+#: or a classless skip is red too (`_is_red`) but never flaky, so it is never retried.
+RETRIED_OUTCOMES = ("failed", "error")
+#: Every path a run writes as its OWN record, none of which is ever dirt
+#: (`tree_dirt`; feature-ledger.md § The ledger, *Dirty trees*, (c)): the ledger, and
+#: the two publish-gate files a release-candidate run's record adds its SHAs to
+#: (the release gate's allowlist and ratchet exemptions). Without the latter two,
+#: the candidate run's first half dirtied the tree its second half is refused on
+#: (0.1.7). They decide nothing a test observes — the publish gate reads them.
+RUN_RECORD_PATHS = (
+    LEDGER_REL,
+)
 #: The integration branch every landing path rebases onto and fast-forward-pushes
 #: (the merge script). A record's `base` is its commit's merge-base with THIS ref
 #: as the checkout knew it: the newest main commit in the record's own history.
@@ -482,8 +502,9 @@ def main_base(commit: str, repo: Path = REPO) -> str | None:
 
 
 def tree_dirt(repo: Path = REPO) -> list | None:
-    """`git status --porcelain` lines outside `docs/features/ledger/` — `[]` for a
-    clean tree, `None` when git cannot say (no repository, no git).
+    """`git status --porcelain` lines outside the run's own record
+    (`RUN_RECORD_PATHS`) — `[]` for a clean tree, `None` when git cannot say (no
+    repository, no git).
 
     The ONE definition of dirt (§ The ledger, *Dirty trees*): the ordinary run marks
     its records by it and the release-candidate gate refuses by it, so the two can
@@ -497,7 +518,7 @@ def tree_dirt(repo: Path = REPO) -> list | None:
     try:
         status = subprocess.run(
             ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all",
-             "--", ".", f":(exclude){LEDGER_REL}"],
+             "--", ".", *(f":(exclude){rel}" for rel in RUN_RECORD_PATHS)],
             capture_output=True, text=True, timeout=30)
     except Exception:
         return None
@@ -518,8 +539,25 @@ def host_platform() -> str:
     return {"darwin": "macos"}.get(system, system)
 
 
+#: The build-metadata identifier of a candidate reading's stamp (§ The ledger's stamp
+#: grammar; release-table.md § Release-candidate run, part (a)).
+READING_TAG = "reading"
+
+
+def reading_stamp(version: str, commit: str) -> str:
+    """A candidate reading's stamp: `<version>+reading.<short commit> docker`.
+
+    The version's own records (no `-dev`: build metadata leaves the version's precedence
+    alone), told apart from the digest set's bare `<version> docker` by the `reading`
+    identifier, and naming the read commit, since a tip move inside an attempt reads a
+    second commit at the same version (release-table.md § Release-candidate run)."""
+    if not commit:
+        raise ValueError("a candidate reading reads one commit; with none it names nothing")
+    return f"{version}+{READING_TAG}.{commit[:8]} docker"
+
+
 def stamp(version: str, commit: str, nest_mode: str, *, release_candidate: bool,
-          dirty: bool = False) -> str:
+          dirty: bool = False, reading: bool = False) -> str:
     """§ The ledger's stamp grammar.
 
     The `-dev+<sha>` form is semver build metadata, so a bare `<version> <mode>` stamp
@@ -527,8 +565,19 @@ def stamp(version: str, commit: str, nest_mode: str, *, release_candidate: bool,
     that carries that version". That is the whole point of the two forms. A dirty
     tree adds `.dirty` as a SECOND build-metadata identifier (dot-separated, so the
     string stays legal semver — a second `+` would not be): the commit is then a
-    lower bound on the code the run saw, not its name (*Dirty trees*).
+    lower bound on the code the run saw, not its name (*Dirty trees*). A candidate
+    reading (`reading`) stamps `reading_stamp`: docker only, never dirty, never also a
+    release-candidate run.
     """
+    if reading:
+        if release_candidate:
+            raise ValueError("a run is a candidate reading or the digest set, never both")
+        if dirty:
+            raise ValueError("a candidate reading names its commit; a dirty tree cannot "
+                             "carry one — the reading gate refuses it before any stamp")
+        if nest_mode != "docker":
+            raise ValueError("a candidate reading goes against the commit's image, in docker mode")
+        return reading_stamp(version, commit)
     if release_candidate:
         if dirty:
             raise ValueError("a bare stamp claims the released artifact at its commit; a "
@@ -808,6 +857,28 @@ def fold_platform_cells(platforms: dict, legs=None) -> dict:
     return {**oldest, "platforms": platforms}
 
 
+def _is_red(rec) -> bool:
+    """A real red, the catalog's own reading (§ Cell semantics): `failed`, `error`,
+    `xfailed`, or a skip of no class."""
+    outcome = rec.get("outcome")
+    return outcome in ("failed", "error", "xfailed") or (
+        outcome == "skipped" and not rec.get("skip_class"))
+
+
+def retry_mark(first: dict | None, rec: dict) -> dict:
+    """`rec`, written by a retry run (`RETRY_ENV`), over `first`, the record standing in its
+    slot: when `first` is a failure (`RETRIED_OUTCOMES`) of the same stamp, `rec` carries the
+    retry's account — `flake` when it passed, `retried` when it is red again — naming the first
+    outcome and both logs, so a reader counts the test once and finds both failures' logs. Any
+    other slot (none, green, another stamp's) leaves `rec` as it is."""
+    if (not isinstance(first, dict) or first.get("outcome") not in RETRIED_OUTCOMES
+            or first.get("stamp") != rec.get("stamp")):
+        return rec
+    account = {"first": first["outcome"], "first_log": os.environ.get(RETRY_ENV) or "",
+               "retry_log": os.environ.get(RETRY_LOG_ENV) or ""}
+    return {**rec, ("retried" if _is_red(rec) else "flake"): account}
+
+
 def write(ledger_dir: Path = LEDGER, *, today: str | None = None,
           surfaces: dict | None = None, repo: Path = REPO) -> list:
     """Merge this run's records into the per-app files. Returns the paths written.
@@ -840,7 +911,11 @@ def write(ledger_dir: Path = LEDGER, *, today: str | None = None,
             entry = existing.setdefault(slug, {"tests": {}})
             existing_tests = entry.setdefault("tests", {})
             for node_id, by_platform in tests.items():
-                existing_tests.setdefault(node_id, {}).update(by_platform)
+                slot = existing_tests.setdefault(node_id, {})
+                if os.environ.get(RETRY_ENV) is not None:
+                    by_platform = {p: retry_mark(slot.get(p), rec)
+                                   for p, rec in by_platform.items()}
+                slot.update(by_platform)
             own = [rec for by_platform in tests.values() for rec in by_platform.values()]
             borrowed = borrowable(app, slug, existing_tests, own, surfaces)
             if cell_complete(app, slug, surfaces, borrowed):
@@ -926,10 +1001,15 @@ def _weakest_first(item) -> tuple:
 
 
 def _is_ancestor(older: str, newer: str, repo: Path = REPO) -> bool:
+    """`older`'s code is all in `newer`: plain ancestry, else the release tool's reading of a
+    fix tip by its line (`release_attempt.derived_ancestor`, release-fix-tip.md § Transport
+    and names) — a stamp at a fix tip is older than a `main` commit holding its fixes."""
     try:
-        return subprocess.run(
-            ["git", "-C", str(repo), "merge-base", "--is-ancestor", older, newer],
-            capture_output=True, text=True, timeout=10).returncode == 0
+        if subprocess.run(
+                ["git", "-C", str(repo), "merge-base", "--is-ancestor", older, newer],
+                capture_output=True, text=True, timeout=10).returncode == 0:
+            return True
+        return _release_attempt().derived_ancestor(older, newer, repo=repo)
     except Exception:
         return False
 
@@ -963,7 +1043,8 @@ def _load_artifacts(path: Path) -> list:
 def record_release(ledger_dir: Path = LEDGER, *, version: str, commit: str,
                    image_digest: str | None, image: str | None = None,
                    public_commit: str | None = None,
-                   today: str | None = None, correction: dict | None = None) -> Path:
+                   today: str | None = None, correction: dict | None = None,
+                   digest_set: dict | None = None) -> Path:
     """Append this candidate run's row to the release table; return the file written.
 
     § Tag gate and release table. The row is `(version, commit, image_digest, date,
@@ -993,6 +1074,11 @@ def record_release(ledger_dir: Path = LEDGER, *, version: str, commit: str,
     row keyed on the version's commit — never the correction tree's — gains one entry
     in its `corrections` list; its date and `candidate_run` stay the version's own
     run's (release-table.md § Release-candidate run, the correction-run paragraph).
+
+    **A digest-set run marks its row.** Given `digest_set` (the green candidate reading it
+    started on, `release_gate.reading_record`), the row gains `digest_set` (the date) and
+    `reading` — the two facts `just release-tag` reads (release-table.md § Release-candidate
+    run, part (b)). A later run of the same artifact without it leaves both as they were.
     """
     ledger_dir.mkdir(parents=True, exist_ok=True)
     path = ledger_dir / "releases.json"
@@ -1015,6 +1101,9 @@ def record_release(ledger_dir: Path = LEDGER, *, version: str, commit: str,
             {"date": correction.get("date") or stamp_date,
              "carried": list(correction.get("carried") or []),
              "excluded": dict(sorted((correction.get("excluded") or {}).items()))})
+    if digest_set is not None:
+        row["digest_set"] = stamp_date
+        row["reading"] = dict(digest_set)
     if image:
         row["image"] = image
     if public_commit:
@@ -1156,6 +1245,25 @@ def release_candidate_check(mode, repo: Path = REPO,
     return release_candidate_check_for_image(image, repo=repo, public_clone=public_clone)
 
 
+def candidate_reading_refusal(mode, repo: Path = REPO,
+                              public_clone: Path | None = None) -> str | None:
+    """Why this run may not be a candidate reading, or `None`.
+
+    The same three preconditions as the candidate run (`release_candidate_check`: a
+    clean tree, HEAD the image's build commit or its public pairing, a registry digest
+    — release-table.md § Release-candidate run, part (a): the reading "meets the commit
+    and registry-digest preconditions above as written"), re-verified here because the
+    stamp names HEAD's commit; and never a correction tree, whose version commit is not
+    the commit the reading would name."""
+    check = release_candidate_check(mode, repo=repo, public_clone=public_clone)
+    if check.refusal:
+        return check.refusal
+    if check.carried:
+        return ("HEAD is a correction tree carrying main commits; a candidate reading reads "
+                "the commit its image was built from, so run it at that commit")
+    return None
+
+
 def release_candidate_refusal_for_image(image: str, repo: Path = REPO,
                                         public_clone: Path | None = None) -> str | None:
     """The same three preconditions, addressed by image rather than by run mode.
@@ -1219,46 +1327,88 @@ def _git_ok(repo: Path, *args: str) -> subprocess.CompletedProcess:
                           capture_output=True, text=True, timeout=60)
 
 
+def carried_refusal(base: str, head: str, path_ok, *, what: str, outside: str,
+                    repo: Path = REPO, main_ref: str = "origin/main",
+                    single_parent: bool = False) -> tuple:
+    """`(refusal, carried)` — why HEAD is NOT `base` plus commits carried back from
+    `main_ref`, each changing only paths `path_ok` accepts.
+
+    The shared walk of the two off-main shapes (the correction tree, `correction_refusal`,
+    and the docs tip, `release_attempt.derive_fix_tip`): `base` is an ancestor of HEAD;
+    every path the diff `base..head` touches passes `path_ok` (`outside` says what that
+    class is, in the refusal); every commit above `base` carries the
+    `(cherry picked from commit <sha>)` trailer of a commit that is an ancestor of
+    `main_ref` — a carried commit lands on main first and is carried back, never written
+    on the side. `single_parent` also refuses a commit above `base` with more than one
+    parent. `what` names the shape's commits in a refusal ("a correction"). `carried`
+    lists the main commits, oldest first, when the tree passes."""
+    if _git_ok(repo, "merge-base", "--is-ancestor", base, head).returncode:
+        return f"the base {base[:12]} is not an ancestor of HEAD {head[:12]}", []
+    changed = _git_ok(repo, "diff", "--name-only", "--no-renames", base, head)
+    if changed.returncode:
+        return f"`git diff` {base[:12]}..HEAD failed", []
+    stray = [p for p in changed.stdout.splitlines() if p and not path_ok(p)]
+    if stray:
+        shown = ", ".join(stray[:6]) + (f", … {len(stray) - 6} more" if len(stray) > 6 else "")
+        return (f"HEAD changes paths outside {outside} beyond the base {base[:12]} ({shown}) — "
+                f"a change there is a new commit, a new image and a new run"), []
+    revs = _git_ok(repo, "rev-list", "--reverse", "--parents", f"{base}..{head}")
+    if revs.returncode:
+        return f"`git rev-list` {base[:12]}..HEAD failed", []
+    carried = []
+    for line in revs.stdout.splitlines():
+        rev, *parents = line.split()
+        if single_parent and len(parents) != 1:
+            return f"commit {rev[:12]} has {len(parents)} parents — {what} has one", []
+        body = _git_ok(repo, "log", "-1", "--format=%B", rev).stdout
+        found = _CHERRY_PICK_RE.findall(body)
+        if not found:
+            return (f"commit {rev[:12]} carries no `(cherry picked from commit <sha>)` "
+                    f"trailer — {what} lands on main first and is carried back "
+                    f"with `git cherry-pick -x`"), []
+        source = found[-1]
+        if _git_ok(repo, "merge-base", "--is-ancestor", source, main_ref).returncode:
+            return (f"commit {rev[:12]} was cherry-picked from {source[:12]}, which is "
+                    f"not on {main_ref} — {what} lands on main first"), []
+        resolved = _git_ok(repo, "rev-parse", f"{source}^{{commit}}").stdout.strip()
+        carried.append(resolved or source)
+    return None, carried
+
+
 def correction_refusal(version_commit: str, head: str, repo: Path = REPO,
                        main_ref: str = "origin/main") -> tuple:
     """`(refusal, carried)` — why HEAD is NOT a correction tree of `version_commit`.
 
     A correction tree is the version's commit plus commits that (i) change only
     `TEST_SIDE_PATHS` and (ii) each carry the `(cherry picked from commit <sha>)`
-    trailer of a commit that is an ancestor of `main_ref`: a correction lands on main
-    first and is carried back, never written on the side. `carried` lists those main
-    commits, oldest first, when the tree passes."""
+    trailer of a commit that is an ancestor of `main_ref` (`carried_refusal`, the walk
+    the docs tip shares). `carried` lists those main commits, oldest first, when the
+    tree passes."""
     if _git_ok(repo, "merge-base", "--is-ancestor", version_commit, head).returncode:
         return (f"the version's commit {version_commit[:12]} is not an ancestor of HEAD "
                 f"{head[:12]}"), []
-    changed = _git_ok(repo, "diff", "--name-only", version_commit, head)
-    if changed.returncode:
-        return f"`git diff` {version_commit[:12]}..HEAD failed", []
-    product = [p for p in changed.stdout.splitlines() if p and not _is_test_side(p)]
-    if product:
-        shown = ", ".join(product[:6]) + (f", … {len(product) - 6} more"
-                                          if len(product) > 6 else "")
-        return (f"HEAD changes paths outside the test side beyond the version's commit "
-                f"{version_commit[:12]} ({shown}) — a change there is a new commit, a "
-                f"new image and a new run"), []
-    revs = _git_ok(repo, "rev-list", "--reverse", f"{version_commit}..{head}")
-    if revs.returncode:
-        return f"`git rev-list` {version_commit[:12]}..HEAD failed", []
-    carried = []
-    for rev in revs.stdout.split():
-        body = _git_ok(repo, "log", "-1", "--format=%B", rev).stdout
-        found = _CHERRY_PICK_RE.findall(body)
-        if not found:
-            return (f"commit {rev[:12]} carries no `(cherry picked from commit <sha>)` "
-                    f"trailer — a correction lands on main first and is carried back "
-                    f"with `git cherry-pick -x`"), []
-        source = found[-1]
-        if _git_ok(repo, "merge-base", "--is-ancestor", source, main_ref).returncode:
-            return (f"commit {rev[:12]} was cherry-picked from {source[:12]}, which is "
-                    f"not on {main_ref} — a correction lands on main first"), []
-        resolved = _git_ok(repo, "rev-parse", f"{source}^{{commit}}").stdout.strip()
-        carried.append(resolved or source)
-    return None, carried
+    return carried_refusal(version_commit, head, _is_test_side, what="a correction",
+                           outside="the test side", repo=repo, main_ref=main_ref)
+
+
+_RELEASE_ATTEMPT = None
+
+
+def _release_attempt():
+    """The release attempt's tool of this tree, loaded once — the home of
+    `main_derived_refusal`, the one reading of "a commit on `main`" for the release
+    source (it imports this module back at call time, never at load)."""
+    global _RELEASE_ATTEMPT
+    if _RELEASE_ATTEMPT is None:
+        import importlib.util
+        path = Path(__file__).resolve().parents[3] / "scripts" / "publish" / "release_attempt.py"
+        if not path.exists():
+            raise FileNotFoundError(path)
+        spec = importlib.util.spec_from_file_location("release_attempt", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _RELEASE_ATTEMPT = mod
+    return _RELEASE_ATTEMPT
 
 
 def release_candidate_check_for_image(image: str, repo: Path = REPO,
@@ -1273,7 +1423,9 @@ def release_candidate_check_for_image(image: str, repo: Path = REPO,
     HEAD is a CORRECTION TREE of the commit either older shape would accept
     (`correction_refusal`). The row is keyed on that private version commit every
     time; the public shape also hands back the public commit to record beside the
-    digest, the correction shape the main commits it carries.
+    digest, the correction shape the main commits it carries. Whatever the shape, the
+    version's commit is main-derived — on `main_ref`, or a docs tip re-deriving from its
+    commits (`release_attempt.main_derived_refusal`) — or the run is refused.
     """
     # The same `tree_dirt` the ordinary run MARKS by — one definition of dirt, two
     # callers, so the gate can never call clean what the mark calls dirty or vice
@@ -1323,6 +1475,19 @@ def release_candidate_check_for_image(image: str, repo: Path = REPO,
                     f"tree: {correction}")
         else:
             public_commit = build_commit
+    # The version's commit is main-derived (release-table.md § Tag gate and release table,
+    # *One shape is main-derived instead*): on `main`, or a docs tip the release tool made
+    # from `main` commits — never another commit off `main` whose public build pairs.
+    try:
+        off_main = _release_attempt().main_derived_refusal(version_commit, repo=repo,
+                                                           main_ref=main_ref)
+    except OSError as exc:  # a tree without the release tool (the public one) cannot tell
+        off_main = f"the release tool that reads it is not in this tree ({exc})"
+    if off_main:
+        return CandidateCheck(
+            f"the version's commit is not main-derived: {off_main} — a candidate run "
+            f"witnesses a commit on `main`, a docs tip of `main` commits, or a correction "
+            f"tree of either")
     if not digests:
         return CandidateCheck(
             f"{image} has no registry digest — a locally built image has none, and "
@@ -1404,7 +1569,13 @@ def sync_point_of(public_commit: str, public_clone: Path | None = None,
     if out.returncode != 0:
         return None, (f"public commit {public_commit[:12]} is not in {clone} "
                       "(fetch the public repository there, or pass --public-clone)")
-    found = _SYNC_POINT_RE.findall(out.stdout)
+    return sync_point_in_message(public_commit, out.stdout)
+
+
+def sync_point_in_message(public_commit: str, message: str) -> tuple:
+    """`(private short sha, reason)` — the last `Sync-Point:` trailer in the
+    commit MESSAGE of `public_commit`, wherever the message was read from."""
+    found = _SYNC_POINT_RE.findall(message or "")
     if not found:
         return None, (f"public commit {public_commit[:12]} carries no Sync-Point "
                       "trailer — `fauna-publish pr` did not make it")

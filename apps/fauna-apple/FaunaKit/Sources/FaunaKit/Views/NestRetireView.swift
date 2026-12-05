@@ -7,7 +7,7 @@ import SwiftUI
 /// Shared by macOS and iOS (priority #2). A paint shell over the shared
 /// `NestRetireMachine`: credentials → list → confirm → running → done, every state
 /// the machine's. The credential state reuses `vps_config`'s controls by id
-/// (`ProviderRow`, `CredentialsForm`, the verify button); the running and done
+/// (`ProviderButtonRow`, `CredentialsForm`, the verify button); the running and done
 /// states reuse the `provisioning-step-row` glyphs. The lift of tui's
 /// `wizard/nest_retire.rs` and android's `NestRetireScreen`.
 ///
@@ -59,6 +59,7 @@ public struct NestRetireView: View {
         Button(L.common.back) { if vm.back() { exit() } }
             .accessibilityIdentifier(Ids.retireBackButton)
             .automationActivate(Ids.retireBackButton) { if vm.back() { exit() } }
+            .faunaPossible(vm.backPossibility)
     }
 
     // MARK: credentials
@@ -73,7 +74,7 @@ public struct NestRetireView: View {
         let providers = PROVIDERS.filter { $0.capabilities.contains(.vps) }
         let selectedId = m.selectedProvider()
 
-        ProviderRow(
+        ProviderButtonRow(
             providers: providers,
             selectedId: selectedId,
             kind: "vps",
@@ -90,7 +91,7 @@ public struct NestRetireView: View {
                     kind: "vps",
                     getCred: { vm.creds[$0] ?? "" },
                     setCred: { vm.setCred($0, $1) },
-                    hostedAuthCanBegin: { m.hostedAuthCanBegin(fieldId: $0) },
+                    hostedAuthPossibility: { m.hostedAuthPossibility(fieldId: $0) },
                     hostedAuthState: { m.hostedAuthState(fieldId: $0) },
                     hostedAuthBegin: { await vm.hostedAuthBegin($0) },
                     hostedAuthWait: { await vm.hostedAuthWait($0) }
@@ -100,14 +101,15 @@ public struct NestRetireView: View {
                 HStack {
                     Button(L.provisioning.verifyCredentials) { vm.verify() }
                         .buttonStyle(.bordered)
-                        .disabled(!m.canVerify() || listing)
                         .accessibilityIdentifier(Ids.vpsVerifyButton)
-                        .automationActivate(
-                            Ids.vpsVerifyButton,
-                            isEnabled: { m.canVerify() && !listing }
-                        ) { vm.verify() }
+                        .automationActivate(Ids.vpsVerifyButton) { vm.verify() }
+                        // The shared answer — the listing in flight included
+                        // (`ui/README.md` § Offer only what is possible, rules
+                        // 2 and 6); no app-side phase test beside it.
+                        .faunaPossible(m.verifyPossibility())
                     if listing { ProgressView().controlSize(.small) }
                 }
+                FaunaPossibilityReason(m.verifyPossibility())
             }
         }
         backButton()
@@ -188,6 +190,7 @@ public struct NestRetireView: View {
         .background(selected ? Color.accentColor.opacity(0.12) : Color.clear)
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .contentShape(Rectangle())
+        .faunaActsOnClick()
         .onTapGesture { vm.select(row.serverId) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(Ids.retireServerItem)
@@ -315,26 +318,26 @@ public struct NestRetireView: View {
     @ViewBuilder
     private func running(_ m: NestRetireMachine, _ snap: RetireSnapshot) -> some View {
         stepRows(m, snap)
-        let failed = snap.steps.contains { if case .failed = $0.state { true } else { false } }
-        if failed {
-            Button(L.onboarding.retire.retryButton) { vm.retry() }
-                .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier(Ids.retireRetryButton)
-                .automationActivate(Ids.retireRetryButton) { vm.retry() }
-        }
-        if snap.forceServerOffered {
+        // Every button here is painted from the machine's shared answer
+        // (absent = not shown); the view holds no failed-step or offer test.
+        Button(L.onboarding.retire.retryButton) { vm.retry() }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier(Ids.retireRetryButton)
+            .automationActivate(Ids.retireRetryButton) { vm.retry() }
+            .faunaPossible(vm.retryPossibility)
+        if vm.forceServerPossibility.isShown {
             // The dangling-record warning, repeated where the choice is made.
             automationText(Ids.retireForceServerWarning, L.onboarding.retire.forceServerWarning)
                 .font(.caption)
                 .foregroundStyle(.red)
                 .fixedSize(horizontal: false, vertical: true)
-            Button(L.onboarding.retire.forceServerButton, role: .destructive) { vm.forceServer() }
-                .accessibilityIdentifier(Ids.retireForceServerButton)
-                .automationActivate(Ids.retireForceServerButton) { vm.forceServer() }
         }
-        // Leaving is offered only once the run has stopped on a failure — never
-        // while a step is still in flight.
-        if failed { backButton() }
+        Button(L.onboarding.retire.forceServerButton, role: .destructive) { vm.forceServer() }
+            .accessibilityIdentifier(Ids.retireForceServerButton)
+            .automationActivate(Ids.retireForceServerButton) { vm.forceServer() }
+            .faunaPossible(vm.forceServerPossibility)
+        // Leaving is absent while a step is still in flight (shared answer).
+        backButton()
     }
 
     @ViewBuilder

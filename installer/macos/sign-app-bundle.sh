@@ -8,6 +8,18 @@
 #                 timestamp are added), or "-" for an ad-hoc dev signature
 #                 (no runtime, no timestamp — the `mac-app` shape).
 #
+# Optional build inputs (artifact-set by the release pipeline, never a choice a
+# person makes — installers/macos.md § Identifier domain → *Path A*):
+#   FAUNA_APP_PROVISION_PROFILE    path to the app's Developer ID profile
+#   FAUNA_APPEX_PROVISION_PROFILE  path to the File Provider appex's profile
+# Both or neither: set, each is copied to the bundle's
+# `Contents/embedded.provisionprofile` BEFORE the bundle is sealed; unset, nothing
+# is embedded and the signature is exactly what it was without them. The app's
+# signature additionally claims the App ID and team the profile authorizes
+# (`signed-app-entitlements.sh`) when a profile is given AND the identity is not
+# ad-hoc — never on the ad-hoc path, where a profile-less process carrying them
+# is killed at launch.
+#
 # Why this script exists (measured 2026-08-25, installers/macos.md § Identifier
 # domain, record item 6): `codesign --deep --entitlements X App.app` re-signs
 # every nested Mach-O with the OUTER bundle's entitlements. The bundled
@@ -32,6 +44,28 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"          # installer/macos
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 AGENT_ENTITLEMENTS="$HERE/fauna-sync-agent.entitlements"
 APP_ENTITLEMENTS="$REPO_ROOT/apps/fauna-apple/Fauna-macOS/Fauna-macOS.entitlements"
+
+APP_PROFILE="${FAUNA_APP_PROVISION_PROFILE:-}"
+APPEX_PROFILE="${FAUNA_APPEX_PROVISION_PROFILE:-}"
+if { [ -n "$APP_PROFILE" ] && [ -z "$APPEX_PROFILE" ]; } || \
+   { [ -z "$APP_PROFILE" ] && [ -n "$APPEX_PROFILE" ]; }; then
+    echo "FAUNA_APP_PROVISION_PROFILE and FAUNA_APPEX_PROVISION_PROFILE are set together or not at all" >&2
+    echo "  (app: '${APP_PROFILE}', appex: '${APPEX_PROFILE}')" >&2
+    exit 2
+fi
+
+# 0. The provisioning profiles, before ANY signature: each bundle's own
+#    signature seals its `Contents/`, and the appex is sealed in step 2 — so its
+#    profile must be in place before that, not merely before the app's.
+FP_APPEX="$APP/Contents/PlugIns/Fauna-FileProvider.appex"
+if [ -n "$APP_PROFILE" ]; then
+    for F in "$APP_PROFILE" "$APPEX_PROFILE"; do
+        [ -f "$F" ] || { echo "provisioning profile not found: $F" >&2; exit 2; }
+    done
+    [ -d "$FP_APPEX" ] || { echo "no File Provider appex at $FP_APPEX to embed its profile in" >&2; exit 2; }
+    cp "$APP_PROFILE" "$APP/Contents/embedded.provisionprofile"
+    cp "$APPEX_PROFILE" "$FP_APPEX/Contents/embedded.provisionprofile"
+fi
 
 FLAGS=(--force --sign "$IDENTITY")
 if [ "$IDENTITY" != "-" ]; then
@@ -75,5 +109,13 @@ done
 
 # 3. The app itself — no --deep. Nested code is already sealed with the
 #    signature it should carry; the app's signature seals THOSE signatures.
+#    A profiled Developer ID build claims the App ID and team its profile
+#    authorizes, on top of the app's own file (the 2026-10-30 entitlement change).
+if [ -n "$APP_PROFILE" ] && [ "$IDENTITY" != "-" ]; then
+    SIGNED_ENTITLEMENTS="$(mktemp -t fauna-signed-app-entitlements)"
+    trap 'rm -f "$SIGNED_ENTITLEMENTS"' EXIT
+    bash "$HERE/signed-app-entitlements.sh" "$APP_ENTITLEMENTS" "$SIGNED_ENTITLEMENTS"
+    APP_ENTITLEMENTS="$SIGNED_ENTITLEMENTS"
+fi
 codesign "${FLAGS[@]}" --entitlements "$APP_ENTITLEMENTS" "$APP"
 codesign --verify --deep --strict "$APP"

@@ -154,6 +154,11 @@ pub struct BridgesState {
     /// A bind card was opened by this visit's Connect — the page points the
     /// user at Connected apps, where the card is answered.
     pub plugin_bind_opened: bool,
+    /// Bumped by every [`Outcome::Loaded`] this page's own ops fold (a follow,
+    /// an unfollow, a link, a visit); the AT Protocol push resync carries it,
+    /// so a late one never repaints the follows a newer gesture folded
+    /// ([`apply_resync`], the late-fold rule's generation half).
+    pub(crate) gesture_gen: crate::settings::GestureGen,
 }
 
 /// Whose settings a settings row edits: a bridge's
@@ -252,6 +257,26 @@ pub fn nav_enter_op(state: &BridgesState, admin: bool) -> Option<Op> {
     Some(Op::Refresh {
         nest: state.nest.clone()?,
         admin,
+    })
+}
+
+/// Re-read the bridge list off a *push* or a reconnect rather than a visit —
+/// `fauna_protocol::StaleSurfaces::bridges`: a link or an unlink committed on
+/// the nest, from an OAuth callback (the person finished in their browser) or
+/// on another device (`bridges.md` § Linking a Bluesky account (OAuth) → *A
+/// committed link change is pushed*).
+///
+/// The nav edge's own read, deliberately not page-gated: the AT Protocol and
+/// Nostr pages paint their link panels from this same state, and a link moves
+/// once per gesture. It carries [`BridgesState::gesture_gen`] as it is built,
+/// because it lands whenever the channel is drained and must not repaint a
+/// follow or unfollow that folded meanwhile ([`apply_resync`]). `None` before
+/// login (no nest), which is also when there is nothing a push could be about.
+pub fn resync_op(state: &BridgesState, admin: bool) -> Option<Op> {
+    Some(Op::Resync {
+        nest: state.nest.clone()?,
+        admin,
+        resync_of: state.gesture_gen,
     })
 }
 
@@ -459,6 +484,19 @@ pub fn apply_local(app: &mut App, action: Action) -> Option<Op> {
     let st = &mut app.bridges;
     match action {
         Action::Link { bridge_id, mode } => {
+            // The action asks the answer the button painted from and refuses
+            // with its reason (`ui/README.md` § Offer only what is possible,
+            // rule 6).
+            if let Some(bridge) = st.bridges.iter().find(|b| b.id == bridge_id) {
+                let answer = fauna_client_bridges::bridge_link_possibility(
+                    bridge,
+                    BridgesState::platform_modes(bridge).len(),
+                );
+                if app.errors.refuse(Page::Bridges, &answer) {
+                    return None;
+                }
+            }
+            let st = &mut app.bridges;
             let nest = st.nest.clone()?;
             // Build the mode's params from the declared field buffers. A
             // zero-field mode (ActivityPub `enable`) yields an empty map.
@@ -498,11 +536,12 @@ pub fn apply_local(app: &mut App, action: Action) -> Option<Op> {
             // row-scoped selects use. A stale index (the list changed under a
             // slow select) simply resolves to nothing and drops the gesture.
             let b = st.bridges.get(bridge)?;
-            let key = b.settings.get(setting)?.key.clone();
+            let s = b.settings.get(setting)?;
+            let wire = select_wire_value(s, &value);
             Some(Op::SetSettings {
                 nest,
                 bridge_id: b.id.clone(),
-                settings: WireValue::Map(BTreeMap::from_iter([(key, WireValue::String(value))])),
+                settings: WireValue::Map(BTreeMap::from_iter([(s.key.clone(), wire)])),
             })
         }
         Action::SetPluginSelectSetting {
@@ -513,12 +552,12 @@ pub fn apply_local(app: &mut App, action: Action) -> Option<Op> {
             let nest = st.nest.clone()?;
             // The `SetSelectSetting` resolution, over the plugin cards.
             let card = st.plugin_cards.get(plugin)?;
-            let key = card.settings.get(setting)?.key.clone();
+            let s = card.settings.get(setting)?;
             settings_op(
                 nest,
                 SettingOwner::Plugin(card.principal_id.clone()),
-                key,
-                WireValue::String(value),
+                s.key.clone(),
+                select_wire_value(s, &value),
             )
         }
         Action::CommitSetting { owner, key } => {
@@ -552,7 +591,14 @@ pub fn apply_local(app: &mut App, action: Action) -> Option<Op> {
                 .unwrap_or_default()
                 .trim()
                 .to_string();
-            if id.is_empty() {
+            // The press asks the same draft answer the button paints from and
+            // refuses with its reason (rules 4 and 7) — never a silent drop.
+            let answer = fauna_client_bridges::bridge_forms::bridge_follow_possibility(&id);
+            if !answer.is_possible() {
+                if let Some(reason) = answer.reason() {
+                    app.errors
+                        .insert(Page::Bridges, crate::wizard::localized(reason));
+                }
                 return None;
             }
             let petname = {
@@ -607,7 +653,13 @@ pub fn apply_local(app: &mut App, action: Action) -> Option<Op> {
         Action::InstallPlugin => {
             let nest = st.nest.clone()?;
             let document_url = st.plugin_install_url.trim().to_string();
-            if document_url.is_empty() {
+            let answer =
+                fauna_client_bridges::bridge_forms::plugin_install_possibility(&document_url);
+            if !answer.is_possible() {
+                if let Some(reason) = answer.reason() {
+                    app.errors
+                        .insert(Page::Bridges, crate::wizard::localized(reason));
+                }
                 return None;
             }
             st.plugin_install_opened = false;
@@ -693,6 +745,17 @@ pub enum Op {
     Unlink {
         nest: Arc<NestClient>,
         bridge_id: String,
+    },
+    /// [`Op::Refresh`] off a *push* or a reconnect rather than a visit or a
+    /// gesture ([`resync_op`], `fauna_protocol::StaleSurfaces::bridges`) —
+    /// above all the link an OAuth callback stored while the person was in
+    /// their browser. `resync_of` is [`BridgesState::gesture_gen`] as the op
+    /// was built, so the read folds through [`apply_resync`] and never
+    /// repaints over a gesture that folded meanwhile.
+    Resync {
+        nest: Arc<NestClient>,
+        admin: bool,
+        resync_of: crate::settings::GestureGen,
     },
     SetSettings {
         nest: Arc<NestClient>,
@@ -798,6 +861,13 @@ pub enum Outcome {
     PluginInstallOpened,
     /// The bind card is open — the user answers it in Connected apps.
     PluginBindOpened,
+    /// A push or reconnect re-read ([`Op::Resync`]) landed: `read` is what it
+    /// found and `resync_of` the gesture generation it was built under. Folded
+    /// by [`apply_resync`].
+    Resynced {
+        read: Box<Outcome>,
+        resync_of: crate::settings::GestureGen,
+    },
     /// A transport or provider failure — lands on `error-message`.
     Failed(String),
     /// The guardian gate refused this operation (the typed
@@ -837,7 +907,20 @@ impl Op {
             } => {
                 let client = BridgesClient::new(Arc::clone(&nest));
                 match client.link(bridge_id.clone(), mode, params).await {
-                    Ok(_) => refresh(nest).await,
+                    // An OAuth mode (Bluesky) does not link here: its reply
+                    // names the provider's authorize page, which the person
+                    // finishes in their browser — the same leg linux's
+                    // `OpenUrl` and web's `window.location.href` take. Only an
+                    // `https://` page is opened (`LinkReply::safe_redirect_url`).
+                    // The bridge reads linked once the nest's callback lands,
+                    // and the nest says so: `fauna.bridges.push.link_changed`
+                    // stales the bridge list and [`resync_op`] re-reads it.
+                    Ok(reply) => {
+                        if let Some(url) = reply.safe_redirect_url() {
+                            crate::os_open::open(url);
+                        }
+                        refresh(nest).await
+                    }
                     // A `Link` ask carries an EMPTY target by construction —
                     // approving a link approves connecting that bridge, and the
                     // OAuth mode is mechanism, not scope
@@ -850,6 +933,14 @@ impl Op {
                     ),
                 }
             }
+            Op::Resync {
+                nest,
+                admin,
+                resync_of,
+            } => Outcome::Resynced {
+                read: Box::new(refresh_page(nest, admin).await),
+                resync_of,
+            },
             Op::Unlink { nest, bridge_id } => {
                 let client = BridgesClient::new(Arc::clone(&nest));
                 match client.unlink(bridge_id).await {
@@ -1141,26 +1232,57 @@ pub(crate) fn offline_queue(
 
 /// Fold an op's result back into the page. One function for both dispatch
 /// paths, so they cannot disagree about what an outcome means.
+/// Fold a re-read no gesture issued — the bridge list's own push resync
+/// ([`resync_op`]) or the AT Protocol one (`settings::atproto_resync_op`),
+/// each spawned and landing whenever the channel is drained. `resync_of` is [`BridgesState::gesture_gen`] as its op
+/// was built: a read a gesture has folded since is dropped whole, its error
+/// included (the newer fold set the slot from a newer read). One that is not
+/// outlived lands without bumping — it is a read, not a gesture.
+pub(crate) fn apply_resync(
+    app: &mut App,
+    outcome: Outcome,
+    resync_of: crate::settings::GestureGen,
+) {
+    if app.bridges.gesture_gen.outlived(resync_of) {
+        return;
+    }
+    match outcome {
+        Outcome::Loaded { .. } => paint_loaded(app, outcome),
+        other => apply_outcome(app, other),
+    }
+}
+
+/// Paint an [`Outcome::Loaded`] — the one write of the page's rows.
+fn paint_loaded(app: &mut App, outcome: Outcome) {
+    let Outcome::Loaded {
+        bridges,
+        follows,
+        follow_requests,
+        plugins,
+        plugin_cards,
+    } = outcome
+    else {
+        return;
+    };
+    app.bridges.bridges = bridges;
+    app.bridges.follows = follows;
+    app.bridges.follow_requests = follow_requests;
+    if let Some(plugins) = plugins {
+        app.bridges.plugins = Some(plugins);
+    }
+    if let Some(cards) = plugin_cards {
+        app.bridges.plugin_cards = cards;
+    }
+    app.errors.remove(&Page::Bridges);
+}
+
 pub fn apply_outcome(app: &mut App, outcome: Outcome) {
     match outcome {
-        Outcome::Loaded {
-            bridges,
-            follows,
-            follow_requests,
-            plugins,
-            plugin_cards,
-        } => {
-            app.bridges.bridges = bridges;
-            app.bridges.follows = follows;
-            app.bridges.follow_requests = follow_requests;
-            if let Some(plugins) = plugins {
-                app.bridges.plugins = Some(plugins);
-            }
-            if let Some(cards) = plugin_cards {
-                app.bridges.plugin_cards = cards;
-            }
-            app.errors.remove(&Page::Bridges);
+        Outcome::Loaded { .. } => {
+            app.bridges.gesture_gen.bump();
+            paint_loaded(app, outcome);
         }
+        Outcome::Resynced { read, resync_of } => apply_resync(app, *read, resync_of),
         Outcome::FollowQueued => {
             app.errors.remove(&Page::Bridges);
         }
@@ -1222,6 +1344,44 @@ fn setting_str(setting: &BridgeSetting) -> String {
     }
 }
 
+/// A `select` setting's painted options: its options' LABELS, whatever the
+/// wire type of their values (linux's `ComboRow` shape,
+/// `views/bridges/detail.rs`). The Bluesky card's `write_through` carries
+/// integer values, which a string-only read painted as no option at all.
+fn select_labels(setting: &BridgeSetting) -> Vec<String> {
+    setting
+        .options
+        .iter()
+        .flatten()
+        .map(|o| o.label.clone())
+        .collect()
+}
+
+/// The label of the option whose value is the setting's current value; a
+/// value no option carries paints as itself when it is a string.
+fn select_shown(setting: &BridgeSetting) -> String {
+    setting
+        .options
+        .iter()
+        .flatten()
+        .find(|o| o.value == setting.value)
+        .map(|o| o.label.clone())
+        .unwrap_or_else(|| setting_str(setting))
+}
+
+/// The wire value a chosen label commits: that option's own value (an
+/// integer stays an integer); a choice no label names is sent as the string
+/// it is.
+fn select_wire_value(setting: &BridgeSetting, chosen: &str) -> WireValue {
+    setting
+        .options
+        .iter()
+        .flatten()
+        .find(|o| o.label == chosen)
+        .map(|o| o.value.clone())
+        .unwrap_or_else(|| WireValue::String(chosen.to_string()))
+}
+
 /// The current value of a `number` setting (the search-policy cap), or `0`
 /// for a non-integer or out-of-`i64`-range payload (a provider that
 /// mis-declared a `number` setting's value).
@@ -1268,8 +1428,23 @@ pub fn elements(app: &App) -> Vec<Element> {
     if st.plugin_bind_opened {
         out.push(Element::chrome(t::PLUGIN_BIND_OPENED));
     }
-    if app.am_i_admin {
-        plugin_elements(st, &mut out);
+    // The hosted-plugin section is an admin entry point: absent for a
+    // non-admin, by the shared answer every element of it declares.
+    let admin = fauna_client_account::admin_entry_possibility(app.am_i_admin);
+    if admin.is_shown() {
+        let mut section = Vec::new();
+        plugin_elements(st, &mut section);
+        // Declared where the seam can paint a folded reason (the offline
+        // one) beside it: an enabled element with no label of its own. A
+        // labelled input, or a control its own draft already disables, is
+        // admitted by the answer above without declaring it.
+        out.extend(section.into_iter().map(|e| {
+            if e.enabled && e.label.is_none() {
+                e.possible(admin.clone())
+            } else {
+                e
+            }
+        }));
     }
     out
 }
@@ -1353,12 +1528,20 @@ fn plugin_elements(st: &BridgesState, out: &mut Vec<Element>) {
         )
         .labelled(t::PLUGIN_INSTALL_LABEL),
     );
-    out.push(Element::gesture_button(
+    let install =
+        fauna_client_bridges::bridge_forms::plugin_install_possibility(&st.plugin_install_url);
+    // Disabled from the answer, so the seam leaves it be: the reason rides
+    // the button's own label, painted within eyeshot (walk invariant I8).
+    let mut submit = Element::gesture_button(
         ids::BRIDGE_PLUGIN_INSTALL_SUBMIT,
         t::PLUGIN_INSTALL_SUBMIT,
-        !st.plugin_install_url.trim().is_empty(),
+        install.is_possible(),
         Gesture::Bridges(Action::InstallPlugin),
-    ));
+    );
+    if let Some(reason) = install.reason() {
+        submit = submit.labelled(crate::wizard::localized(reason));
+    }
+    out.push(submit.possible(install));
     if st.plugin_install_opened {
         out.push(Element::chrome(t::PLUGIN_INSTALL_OPENED));
     }
@@ -1600,6 +1783,12 @@ fn bridge_card(
                         .unwrap_or_default(),
                 }),
             )
+            // The shared answer, blocked by the reason painted above, so I8
+            // holds the button to it.
+            .possible(fauna_client_bridges::bridge_link_possibility(
+                bridge,
+                BridgesState::platform_modes(bridge).len(),
+            ))
             .within(ids::BRIDGE_CARD, display_i),
         );
     }
@@ -1651,24 +1840,12 @@ fn setting_elements(
                 );
             }
             SettingControl::Select => {
-                let options = setting
-                    .options
-                    .as_ref()
-                    .map(|opts| {
-                        opts.iter()
-                            .filter_map(|o| match &o.value {
-                                WireValue::String(s) => Some(s.clone()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
                 out.push(
                     Element::select(
                         setting_id(&setting.key),
-                        setting_str(setting),
+                        select_shown(setting),
                         select_target(s_idx),
-                        options,
+                        select_labels(setting),
                     )
                     .labelled(setting.label.clone())
                     .within(ids::BRIDGE_CARD, display_i),
@@ -1764,7 +1941,15 @@ fn source_ask_rows(
         if b != &bridge.id {
             continue;
         }
-        if fam.feed_request_state(b, operation, target).is_some() {
+        // The shared answer: one ask per triple — a live one makes the button
+        // absent (its state row above says what is outstanding).
+        let ask = fauna_client_family::feed_request_possibility(
+            &fam.own_feed_requests,
+            b,
+            operation,
+            target,
+        );
+        if !ask.is_shown() {
             continue;
         }
         out.push(
@@ -1783,6 +1968,7 @@ fn source_ask_rows(
                     label: bridge.name.clone(),
                 }),
             )
+            .possible(ask)
             .within(ids::BRIDGE_CARD, card_index),
         );
     }
@@ -1897,15 +2083,22 @@ fn follows_elements(st: &BridgesState, i: usize, bridge: &BridgeStatus, out: &mu
         .labelled(t::PETNAME_OPTIONAL)
         .within(ids::BRIDGE_CARD, i),
     );
+    let follow = fauna_client_bridges::bridge_forms::bridge_follow_possibility(
+        &st.follow_id_input
+            .get(&bridge.id)
+            .cloned()
+            .unwrap_or_default(),
+    );
     out.push(
         Element::gesture_button(
             ids::BRIDGE_ADD_FOLLOW_BUTTON,
             t::ADD_FOLLOW,
-            true,
+            follow.is_possible(),
             Gesture::Bridges(Action::AddFollow {
                 bridge_id: bridge.id.clone(),
             }),
         )
+        .possible(follow)
         .within(ids::BRIDGE_CARD, i),
     );
 }
@@ -2188,18 +2381,31 @@ mod tests {
         app.family.own_feed_requests = vec![a_feed_ask("activitypub", "follow", "npub1abc", true)];
 
         assert_eq!(
-            app.family
-                .feed_request_state("activitypub", "follow", "npub1abc"),
-            Some(crate::family::FeedRequestState::Approved)
+            fauna_client_family::feed_request_state(
+                &app.family.own_feed_requests,
+                "activitypub",
+                "follow",
+                "npub1abc"
+            ),
+            Some(fauna_client_family::FeedRequestState::Approved)
         );
         assert_eq!(
-            app.family
-                .feed_request_state("activitypub", "follow", "npub1other"),
+            fauna_client_family::feed_request_state(
+                &app.family.own_feed_requests,
+                "activitypub",
+                "follow",
+                "npub1other"
+            ),
             None,
             "one follow's grant must not light up another follow's row"
         );
         assert_eq!(
-            app.family.feed_request_state("activitypub", "link", ""),
+            fauna_client_family::feed_request_state(
+                &app.family.own_feed_requests,
+                "activitypub",
+                "link",
+                ""
+            ),
             None,
             "a follow grant must not satisfy the bridge's LINK gate — a link ask \
              carries an empty target by construction"
@@ -2881,6 +3087,38 @@ mod tests {
         assert_eq!(count_id(&app, "bridge-add-follow-button"), 1);
     }
 
+    /// Rule 4: the follow button is blocked with the field's reason until an
+    /// id is typed, and a press on a blank id refuses out loud, sending nothing.
+    #[test]
+    fn the_follow_button_waits_for_an_id_and_a_blank_press_says_why() {
+        let mut app = bridges_app();
+        app.bridges.bridges = vec![linked_bridge("activitypub", "ActivityPub", vec![])];
+        let follow = |app: &App| {
+            elements(app)
+                .into_iter()
+                .find(|e| e.id == ids::BRIDGE_ADD_FOLLOW_BUTTON)
+                .unwrap()
+        };
+        assert!(!follow(&app).enabled);
+        assert!(
+            apply_local(
+                &mut app,
+                Action::AddFollow {
+                    bridge_id: "activitypub".into()
+                }
+            )
+            .is_none()
+        );
+        assert_eq!(
+            app.errors.get(&Page::Bridges).map(String::as_str),
+            Some(t::FOLLOW_ID_REQUIRED)
+        );
+        app.bridges
+            .follow_id_input
+            .insert("activitypub".into(), "alice".into());
+        assert!(follow(&app).enabled);
+    }
+
     /// Follows on two bridges must be scope-addressable per bridge — the A6
     /// nesting lesson: a scoped `count("bridge-follow-item", scope="bridge-card[i]")`
     /// reads exactly that bridge, never the global total.
@@ -3094,21 +3332,22 @@ mod tests {
                 select_setting("default_visibility", "public", &["public", "unlisted"]),
             ],
         )];
-        // The select renders under its keyed id with the persisted value + the
-        // option values (not labels — the value round-trips through `select`).
+        // The select renders under its keyed id with the persisted value's
+        // LABEL and the option labels (linux's `ComboRow` shape); the chosen
+        // label resolves back to its option's own wire value on commit.
         let sel = elements(&app)
             .into_iter()
             .find(|e| matches!(e.role, crate::element::Role::Select { .. }))
             .expect("the select setting renders");
         assert_eq!(sel.id, "bridge-setting[default_visibility]");
-        assert_eq!(sel.text, "public");
+        assert_eq!(sel.text, "PUBLIC");
 
         let op = apply_local(
             &mut app,
             Action::SetSelectSetting {
                 bridge: 0,
                 setting: 1,
-                value: "unlisted".to_string(),
+                value: "UNLISTED".to_string(),
             },
         )
         .expect("a select commit returns an op");
@@ -3129,6 +3368,57 @@ mod tests {
             }
             _ => panic!("expected Op::SetSettings"),
         }
+    }
+
+    /// A `select` whose option values are integers (the Bluesky card's
+    /// `write_through`: 0/1/2 labelled Disabled/Auto/Manual) paints its
+    /// labels and the current one, and commits the chosen option's integer —
+    /// before, it painted no option at all and could only send a string.
+    #[test]
+    fn an_integer_valued_select_paints_labels_and_commits_the_integer() {
+        let mut app = bridges_app();
+        let mut wt = setting("write_through", "select", WireValue::Integer(0));
+        wt.options = Some(
+            [(0, "Disabled"), (1, "Auto"), (2, "Manual")]
+                .into_iter()
+                .map(|(v, l)| BridgeSettingOption {
+                    value: WireValue::Integer(v),
+                    label: l.to_string(),
+                    extra: Default::default(),
+                })
+                .collect(),
+        );
+        app.bridges.bridges = vec![linked_bridge("activitypub", "ActivityPub", vec![wt])];
+        let sel = elements(&app)
+            .into_iter()
+            .find(|e| e.id == "bridge-setting[write_through]")
+            .expect("the select setting renders");
+        assert_eq!(sel.text, "Disabled");
+        match &sel.role {
+            crate::element::Role::Select { options, .. } => {
+                assert_eq!(
+                    options,
+                    &vec!["Disabled".to_string(), "Auto".into(), "Manual".into()]
+                );
+            }
+            _ => panic!("a select setting is a select"),
+        }
+        let op = apply_local(
+            &mut app,
+            Action::SetSelectSetting {
+                bridge: 0,
+                setting: 0,
+                value: "Auto".to_string(),
+            },
+        )
+        .expect("a select commit returns an op");
+        let Op::SetSettings { settings, .. } = op else {
+            panic!("expected Op::SetSettings")
+        };
+        let WireValue::Map(m) = settings else {
+            panic!("settings is a map")
+        };
+        assert_eq!(m.get("write_through"), Some(&WireValue::Integer(1)));
     }
 
     /// A `number` setting with no local edit paints the LIVE value (not a
@@ -3384,5 +3674,53 @@ mod tests {
             !app.errors.contains_key(&Page::Bridges),
             "a successful load clears it"
         );
+    }
+
+    /// The bridge list's push re-read (`StaleSurfaces::bridges`, the nest's
+    /// `fauna.bridges.push.link_changed`) paints what it read — the link an
+    /// OAuth callback stored shows with no navigation — and is a read, not a
+    /// gesture: it does not bump the generation.
+    #[test]
+    fn a_link_push_re_read_paints_the_bridge_list() {
+        let mut app = bridges_app();
+        let op = resync_op(&app.bridges, false).expect("signed in");
+        let Op::Resync { resync_of, .. } = op else {
+            panic!("the push re-read is a Resync");
+        };
+        let before = app.bridges.gesture_gen;
+        apply_outcome(
+            &mut app,
+            Outcome::Resynced {
+                read: Box::new(Outcome::Failed("nope".to_string())),
+                resync_of,
+            },
+        );
+        assert_eq!(
+            app.errors.get(&Page::Bridges).map(String::as_str),
+            Some("nope")
+        );
+        assert!(
+            !app.bridges.gesture_gen.outlived(before),
+            "a read, not a gesture"
+        );
+    }
+
+    /// A push re-read built before a gesture folded is dropped whole: the
+    /// gesture's own re-read is newer than anything it could carry.
+    #[test]
+    fn a_link_push_re_read_a_gesture_outlived_is_dropped() {
+        let mut app = bridges_app();
+        let Some(Op::Resync { resync_of, .. }) = resync_op(&app.bridges, false) else {
+            panic!("the push re-read is a Resync");
+        };
+        app.bridges.gesture_gen.bump();
+        apply_outcome(
+            &mut app,
+            Outcome::Resynced {
+                read: Box::new(Outcome::Failed("stale".to_string())),
+                resync_of,
+            },
+        );
+        assert!(!app.errors.contains_key(&Page::Bridges));
     }
 }

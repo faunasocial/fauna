@@ -95,3 +95,28 @@ def test_a_successful_build_that_left_no_file_still_raises(tmp_path, monkeypatch
     _as_win(monkeypatch, tmp_path, "ARM64", returncode=0, writes=False)
     with pytest.raises(RuntimeError, match="did not produce"):
         fauna_ffi._find_cdylib()
+
+
+def test_a_hosted_run_loads_the_handed_cdylib_and_builds_nothing(tmp_path, monkeypatch):
+    """A hosted runner has no `just` and no toolchain: its run maps the cdylib built
+    on Windows and handed over, at the slot this loader builds into on an arm64
+    checkout, and a hand-over missing it fails naming it (delayed-testing.md § The
+    verify queue, *A request that needs administrator rights*)."""
+    from helpers import windows_installer
+
+    for name in ("FAUNA_E2E_FFI_LIBRARY", "FAUNA_E2E_FFI_NO_BUILD", "FAUNA_E2E_PLAN_ONLY"):
+        monkeypatch.delenv(name, raising=False)
+    calls = _as_win(monkeypatch, tmp_path / "repo", "ARM64")
+    handover = tmp_path / "handover"
+    monkeypatch.setenv(windows_installer.HANDOVER_ENV, str(handover))
+    with pytest.raises(FileNotFoundError, match="carries no"):
+        fauna_ffi._find_cdylib()
+    lib = _slot(handover, "win-arm64")
+    assert lib == handover.joinpath(*windows_installer.HANDOVER_FFI.split("/"))
+    lib.parent.mkdir(parents=True)
+    lib.write_bytes(b"handed")
+    assert fauna_ffi._find_cdylib() == lib
+    assert calls == []
+    assert windows_installer.HANDOVER_FFI.split("/")[1:] == [
+        fauna_ffi._WINDOWS_FFI_PROFILE_DIR, "windows-ffi", "win-arm64",
+        fauna_ffi._WINDOWS_FFI_FLAVOR, "fauna_ffi.dll"]

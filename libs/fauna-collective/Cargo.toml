@@ -1,0 +1,32 @@
+[package]
+name = "fauna-collective"
+description = "The collective: one peer component that measures, offers, plans and shares work across a set of machines (a state machine with no input or output of its own)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# docs/goal/architecture/collective.md § The build design → *Adopt or build,
+# per layer*: every dependency is a workspace pin, and `fauna-core` is taken
+# without its default `network` feature on every target — it brings a runtime,
+# a database and a resolver the core must not hold.
+[dependencies]
+fauna-cbor = { workspace = true }
+fauna-core = { path = "../fauna-core", default-features = false }
+serde = { workspace = true, features = ["derive"] }
+blake3 = { workspace = true }
+x25519-dalek = { workspace = true }
+chacha20poly1305 = { workspace = true }
+thiserror = { workspace = true }
+
+# The core reads no clock and draws no randomness, but on the browser target
+# `fauna-core` refuses to compile without its `js` feature, and it compiles
+# `getrandom`, whose js backends a crate that links it names — as
+# `fauna-account-plane`'s wasm32 table does. The 0.2 line's `js` backend is a
+# queued dependency need (bump queue need 280): until a round lands it, the
+# browser build of this crate stops at `getrandom` 0.2.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+fauna-core = { path = "../fauna-core", default-features = false, features = ["js"] }
+getrandom = { workspace = true, features = ["wasm_js"] }
+
+[dev-dependencies]
+proptest = { workspace = true }

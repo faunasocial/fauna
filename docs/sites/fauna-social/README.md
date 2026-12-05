@@ -52,7 +52,6 @@ navigation: `title` (browser tab + search result) and `description` (search
 snippet), neither ever visible on the page itself, plus `next` (the label and
 target of the button at the foot of `index.md` and `what.md`).
 
-
 ## Tokens — org facts never appear literally
 
 `{email}`, `{legalName}`, `{orgForm}`, `{registry}`, `{orgNumber}`,

@@ -18,12 +18,17 @@ unsigned-install-proven on a real macOS (2026-06-28)**; the remainder is credent
 Decision history lives in git and the machine-service decision record (2026-06-24, tracked
 internally).
 
-**Licence texts and notices (staged 2026-11-13, not yet built into a
-package):** `just mac-app` stages `LICENSE-MIT`, `LICENSE-APACHE` and the app's notices file into
+**Licence texts and notices (staged 2026-11-13, built into an
+unsigned package 2026-11-22):** `just mac-app` stages `LICENSE-MIT`, `LICENSE-APACHE` and the app's notices file into
 `Contents/Resources/` after the build and before signing, and `build.sh` adds the
 `social.fauna.doc` component for the tools (§ Distribution Channels; owner
 [`../shipped-notices.md`](../shipped-notices.md) § Per channel). The generator ran for both Apple
-artifacts on macOS; a `.pkg` build with the staging and `TestDryRun` over it have not run yet.
+artifacts on macOS; a `.pkg` build with the staging ran on macOS 2026-11-22 and `TestDryRun` is green over it (17/17, `fauna-doc.pkg` in the archive with the three files).
+
+**Provisioning-profile embed (built 2026-11-22, pinned over a placeholder):** the signer
+embeds the two Developer ID profiles when the release pipeline hands them in; no real profile
+exists yet, so no signed build has carried one (§ Identifier domain → *Path A*, *The embed is
+BUILT*).
 
 | Pillar | Shape (landed) | Proven by | Pending |
 |---|---|---|---|
@@ -33,7 +38,7 @@ artifacts on macOS; a `.pkg` build with the staging and `TestDryRun` over it hav
 | Bridge supervisor + MDA | `build.sh` builds/stages `fauna-bridge-supervisor` + the Go `fauna-mail-bridge` (MDA role — CalDAV + IMAP, no MTA) + `libfauna_ffi.dylib`, relocated via `install_name_tool` to `@rpath`/`@loader_path`; the supervisor self-gates the MDA child on the nest's enable flags (shared `libs/fauna-mda-supervisor`, decision D-E1) | headless build + `otool` relocation proof on macOS (2026-06-23); flag-gating unit-tested in the shared crate | the installed-MDA round-trip — its test exists, unwitnessed: `TestInstallThenReach::test_installed_bridge_enrolls_and_serves_caldav_and_imap` installs nest + bridge, enables mail + CalDAV over the admin API, asserts the MDA self-enrolls approved with its x25519 against the daemon's `127.0.0.1:3000`, round-trips CalDAV between two scripted clients on `:8443` and logs in over IMAPS `:993`, then moves the CalDAV port by admin RPC and asserts the supervisor re-pins the listener (the LaunchDaemon twin of `test_caldav_admin_port_rebind.py`); Calendar.app and Mail.app are clients of the same wire and add no mechanism; witnessed by the one root run of the suite |
 | Network-reachable bind | canonical `0.0.0.0` listen (the loopback rewrite was removed 2026-06-23); target `:443` via socket activation, internal loopback fixed at `127.0.0.1:3000` | cross-device LAN reach verified manually 2026-06-26 (dev binary on `:3000`); macOS Application Firewall blocks an *unsigned* binary's LAN ingress (needed `socketfilterfw --unblockapp`) — a signed+notarized daemon is auto-allowed | installed-`.pkg` cross-device `:443` reach rides the signed install; its test exists — `test_installer.py::TestInstallThenReach` (installs the nest component, reads the daemon's first-boot `<FAUNA_DATA_DIR>/claim-code`, claims and reads `/api/v1/health` at the Mac's own LAN address on launchd's `:443`, TLS pinned to the floor) — collected but never run: it is sudo-gated like `TestFullInstall` and **needs a maintainer-run (sudo) environment**; until a root run sees it green, `get-the-app` outcome 3 has no macOS witness |
 | App side | the app manages no daemons today (`SyncDaemonManager` — which last managed only the per-user sync agent — was **deleted 2026-07-13** with the B2 in-process cutover, `../apps/macos.md` § Sync; the app-tends-its-own-helper role returns with the per-user sync agent, `../apps/sync-agent.md` § Packaging); **no in-app "run a nest" toggle and no runtime elevation** — the install-time component selection is the opt-in (decided 2026-06-26, matching Windows) | `TestDryRun` asserts the enabled-when-selected shape; the bridge-requires-nest gate (§ launchd jobs → Default state) is proven without the Installer window by `test_distribution_choice_gate.py`, which applies click sequences through `installer -showChoicesAfterApplyingChangesXML` to the shipped choice attributes (unticking Nest unticks and greys out Bridge; an ungated control keeps Bridge ticked — 2026-11-11) | — |
-| `.dmg` channel | the app-only download; the app's update path is notice-only, built 2026-10-08 (§ Upgrade → *Desktop App*): Settings → General's About block and the app-menu item ask through the shared `fauna-ffi` check, and the app looks once per sign-in. **The update framework the app used to embed left the tree the same day**: the bundle embeds no third-party framework, the Apple package pins no remote SwiftPM dependency, and no update feed, feed-signing key or in-place update payload is built, signed or published | `release-macos.yml` (public repository, 2026-08-25): credential-free build job + Environment-gated sign/notarize/staple/attest/publish job, driving `just mac-app release` + `just mac-dmg-package` — the shape is pinned by the publish tooling's own workflow-shape test and its recipe/script references by the publish transform's workflow gates | **never executed**: its first tagged run on the public repository is the first proof of the whole pipeline (the `macos` CI job's first run on a GitHub-hosted runner is the buildability proof before it) |
+| `.dmg` channel | the app-only download; the app's update path is notice-only, built 2026-10-08 (§ Upgrade → *Desktop App*): Settings → General's About block and the app-menu item ask through the shared `fauna-ffi` check, and the app looks once per sign-in. **The update framework the app used to embed left the tree the same day**: the bundle embeds no third-party framework, the Apple package pins no remote SwiftPM dependency, and no update feed, feed-signing key or in-place update payload is built, signed or published | `release-macos.yml` (public repository, 2026-08-25): credential-free build job + Environment-gated sign/notarize/staple/attest/publish job, driving `just mac-app release` + `just mac-dmg-package` — the shape is pinned by the publish tooling's own workflow-shape test and its recipe/script references by the publish transform's workflow gates | **run on a tag**: the public tag `v0.1.6` (2026-11-11) published `Fauna-0.1.6.dmg` in its GitHub Release, the first `.dmg` the pipeline signed, notarized and published (`../release-table.md` § Implementation status today: the v0.1.6 release, macOS included) |
 | Terminal-app component (`social.fauna.tui`) | scriptless, default-selected → `/usr/local/bin`: `fauna-tui` + `fauna-cli` (the archive's third member, [`tui.md`](tui.md) § Decisions, decision 4) + `fauna-uninstall`, hardened-runtime-signed with no entitlements | built unsigned on macOS 2026-09-27 and, with `fauna-cli`, 2026-10-22 — the component expands to exactly those three files, no `Scripts` archive; `test_installer.py::TestDryRun` green over it ([`tui.md`](tui.md) § Implementation status today holds the run, with the archive's by-hand signing) | `TestFullInstall` (sudo) over it; a Developer ID signature |
 | Worker auth (S2) | resolved 2026-06-25 as a *confirm*, no new wiring: the co-located MDA authenticates by **service-user enrollment** (keypair file + loopback endpoint from the supervisor), and `bins/fauna-nest-daemon` authorizing no worker is the correct standalone state — worker authorization is the unrelated public-nest storage worker's concern (owner: `../nest/worker.md`) | `bins/fauna-nest/tests/desktop_serve_loopback.rs` (reachable co-located loopback) | — |
 
@@ -223,6 +228,8 @@ The rule for a *new* identifier, inherited verbatim from
 registers it and it therefore persists on a user's machine.** Internal source namespacing does
 not — which is why android's `com.fauna.app` Java package and the UniFFI Kotlin `package_name`
 `com.fauna.ffi` are ratified to stay, and are not drift to fix.
+
+**The sync agent's signing identifier is its LaunchAgent label, `social.fauna.sync-agent` (since 2026-11-15).** The agent binary embeds a property list (`bins/fauna-sync-agent/macos/Info.plist`, its `__TEXT,__info_plist` section — [`../account-sync-plane.md`](../account-sync-plane.md) § Implementation status today) whose `CFBundleIdentifier` codesign takes as the binary's identifier, so its designated requirement reads `identifier "social.fauna.sync-agent"` plus the team, where it read `identifier "fauna-sync-agent"` before. A keychain ACL trusts an application by that requirement, so a grant made to an agent signed before the change does not match one signed after it; nothing signed under the old identifier was ever released (the 0.1.x window), so no migration is owed. The identifier is pinned equal to the label by `test_apple_identifier_pins.py`.
 
 **How the LEAF is spelled — ratified 2026-08-22** (user-directed, after an independent
 review; supersedes the platform-suffix habit that produced `social.fauna.ios` and
@@ -599,6 +606,23 @@ captured at; the DP-plane "no user-visible dialog"
 pin the row's success criterion names cannot be exercised until a real profile exists, so
 it rides the first signed build after the portal work — this is a sequential portal → profile
 → pipeline → verify chain, not a headless test.
+
+**The embed is BUILT (2026-11-22) and pinned over a placeholder; unwitnessed with a real
+profile.** `sign-app-bundle.sh` — the one signer `build.sh --sign|--sign-only`, `mac-app` and
+`mac-dmg`/`mac-dmg-package` share — takes two artifact-set build inputs,
+`FAUNA_APP_PROVISION_PROFILE` and `FAUNA_APPEX_PROVISION_PROFILE` (each a file path, both or
+neither — one without the other is refused), and copies each to its bundle's
+`Contents/embedded.provisionprofile` before any signature, since the appex's own signature
+seals its `Contents/` before the app's does. The App ID and team keys are claimed (through
+`signed-app-entitlements.sh`) only when a profile is given AND the identity is not ad-hoc;
+unset, the signature is exactly what it was. `release-macos.yml`'s sign job writes the two
+repository secrets `FAUNA_MACOS_PROFILE_APP` / `FAUNA_MACOS_PROFILE_FILEPROVIDER` to files
+and exports the two inputs, a no-op while they are absent. `test_installer.py::TestDryRun`
+pins it over placeholder files and the ad-hoc identity (byte-equal embed in the app and the
+File Provider appex, the strict deep verify green, no App ID key on the ad-hoc signature, the
+one-without-the-other refusal, the signed entitlement set). What is left is the portal
+profiles, the first signed build with them, the store's `[keychain] write plane:
+data-protection` read and the appex un-gating.
 
 **Rejected alternative — a DP-plane keychain-broker daemon (considered 2026-08-28, do not
 re-propose without new weight on the other side).** The natural "make it one store" idea is a

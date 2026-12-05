@@ -5,6 +5,7 @@ using Xunit;
 using FaunaApp.Core.ViewModels;
 using uniffi.fauna_ffi;
 using uniffi.fauna_onboarding_machine;
+using Possibility = uniffi.fauna_core.Possibility;
 
 namespace FaunaApp.Tests;
 
@@ -38,6 +39,14 @@ internal sealed class FakeNestRetireMachine : NestRetireMachineFakeBase
     }
     public override void SetCredentialField(string fieldId, string value) => Calls.Add($"set_cred:{fieldId}");
     public override RetireSnapshot Snapshot() => Snap;
+    public Possibility VerifyAnswer { get; set; } = new Possibility.Possible();
+    public Possibility HostedAuthAnswer { get; set; } = new Possibility.Possible();
+    public override Possibility VerifyPossibility() => VerifyAnswer;
+    public override Possibility HostedAuthPossibility(string fieldId)
+    {
+        Calls.Add($"hosted_auth_possibility:{fieldId}");
+        return HostedAuthAnswer;
+    }
 }
 
 public class NestRetireViewModelTests
@@ -189,6 +198,34 @@ public class NestRetireViewModelTests
         Assert.Equal("secret", h.Vm.GetCred("api-token"));
         h.Vm.SelectProvider("vultr");
         Assert.Equal("", h.Vm.GetCred("api-token"));
+    }
+
+    // ── The credential buttons' shared answers (ui/README.md § Offer only what is
+    //    possible, rules 2 and 6): the page paints vps-verify-button and each
+    //    hosted-auth sign-in from these, never from a bool or a listing test. The
+    //    real machine's answers are pinned in OnboardingCredentialPossibilityTests.
+
+    [Fact]
+    public async Task The_verify_and_sign_in_answers_are_the_machines_own()
+    {
+        var h = Make();
+        await h.Vm.Open(RetireEntry.Launch, null, null, null, () => Domains());
+        var stillLoading = new Possibility.Blocked(
+            new uniffi.fauna_core.LocalizedText("common.still_loading", new Dictionary<string, string>()));
+        h.Machine.VerifyAnswer = stillLoading;
+        h.Machine.HostedAuthAnswer = new Possibility.Possible();
+
+        Assert.Same(stillLoading, h.Vm.VerifyAnswer);
+        Assert.IsType<Possibility.Possible>(h.Vm.HostedAuthAnswer("api-token"));
+        Assert.Contains("hosted_auth_possibility:api-token", h.Machine.Calls);
+    }
+
+    [Fact]
+    public void Before_the_machine_exists_neither_button_is_offered()
+    {
+        var h = Make();
+        Assert.IsType<Possibility.Absent>(h.Vm.VerifyAnswer);
+        Assert.IsType<Possibility.Absent>(h.Vm.HostedAuthAnswer("api-token"));
     }
 
     private sealed class InputsComparer : IEqualityComparer<RetireMachineInputs>

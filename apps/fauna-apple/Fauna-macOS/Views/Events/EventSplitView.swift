@@ -8,24 +8,16 @@ struct EventSplitView: View {
     @Environment(EventsVM.self) private var vm
 
     var body: some View {
-        HSplitView {
-            VStack(spacing: 0) {
-                RefusedChangeList(vm: vm)
-                MacCalendarListView(vm: vm)
-                Divider()
-                MacEventListView(vm: vm)
-            }
-            .frame(minWidth: 300, maxWidth: 400)
-
-            if vm.selectedEvent != nil {
-                MacEventDetailView(vm: vm)
-            } else {
-                ContentUnavailableView(L.events.title,
-                    systemImage: "calendar",
-                    description: Text(L.events.selectCalendar))
-            }
-        }
+        // Three regions, Microsoft Outlook's arrangement (events.md § Layout &
+        // flow — the calendar list and controls are the sidebar / top, the grid
+        // is the MAIN AREA): a narrow calendar pane, the toolbar + grid taking
+        // every point of width left, and a trailing detail / compose pane that
+        // exists only while there is something to show. Until 2026-11-16 the
+        // toolbar AND the grid sat in the calendar pane, capped at 400pt, beside
+        // a placeholder filling the rest of the window.
+        panes
         .accessibilityElement(children: .contain)
+        .onExitCommand { closeThirdPane() }
         .pageTitle(L.events.title)
         // The calendar `.ics` import / export controls used to be two toolbar buttons
         // here; they now sit beside the calendar list (`MacCalendarListView`) in the
@@ -80,5 +72,91 @@ struct EventSplitView: View {
         .onReconnect { await vm.refreshFromPush() }
         // The VM outlives the page, so the form must not (`EventsVM.pageLeft`).
         .onDisappear { vm.pageLeft() }
+    }
+
+    /// The page's shape follows the window's layout class
+    /// (`docs/goal/ui/README.md` § Navigation model → *Page shape per class*),
+    /// read from shared Rust's `paneShape` — three panes, the calendars and
+    /// the grid its two-pane root, the detail / compose pane opened from a
+    /// selection: large paints all three regions; medium and expanded paint
+    /// the calendar pane beside the grid, the detail / compose pane pushed
+    /// over the grid; compact paints one column — the calendar pane above the
+    /// grid, the detail / compose pane pushed over both. No pane asks for more
+    /// than the 320-point floor below large.
+    @ViewBuilder
+    private var panes: some View {
+        let shape = paneShape(layoutClass: FaunaLayout.shared.layoutClass,
+                              panes: 3, rootPanes: 2, depth: hasThirdPane ? 2 : 1)
+        // Every pane side by side is the large shape, whose panes take their
+        // wider frames.
+        let wide = shape.shown.allSatisfy { $0 }
+        if shape.sideBySide {
+            HSplitView {
+                if shape.shown[0] {
+                    calendarPane
+                        .frame(minWidth: wide ? 240 : 200, idealWidth: wide ? 260 : 240,
+                               maxWidth: wide ? 320 : 300)
+                }
+                if shape.shown[1] {
+                    MacEventListView(vm: vm)
+                        .frame(minWidth: wide ? 420 : 280, maxWidth: .infinity, maxHeight: .infinity)
+                }
+                // On demand. Compose wins over a selected event: the user just
+                // asked for it. Beside the grid both close without any id of
+                // their own — compose through `new-event-btn` (its Cancel face)
+                // or `event-form-discard`, the detail by selecting a calendar or
+                // Esc. macOS paints no `event-detail-back` beside the grid: a
+                // split-view panel has no navigation to reverse (the 2026-08-14
+                // ruling, events.md § Element IDs).
+                if shape.shown[2] && hasThirdPane {
+                    if shape.back {
+                        PushedPane(onBack: closeThirdPane) { thirdPane }
+                            .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        thirdPane
+                            .frame(minWidth: 300, idealWidth: 360, maxWidth: 440)
+                    }
+                }
+            }
+        } else if shape.shown[2] {
+            PushedPane(onBack: closeThirdPane) { thirdPane }
+        } else {
+            VStack(spacing: 0) {
+                calendarPane
+                    .frame(maxHeight: 220)
+                Divider()
+                MacEventListView(vm: vm)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private var calendarPane: some View {
+        VStack(spacing: 0) {
+            RefusedChangeList(vm: vm)
+            MacCalendarListView(vm: vm)
+        }
+    }
+
+    private var hasThirdPane: Bool { vm.showNewEvent || vm.selectedEvent != nil }
+
+    @ViewBuilder
+    private var thirdPane: some View {
+        if vm.showNewEvent {
+            ScrollView {
+                MacEventFormView(vm: vm)
+                    .padding(.horizontal)
+            }
+        } else if vm.selectedEvent != nil {
+            MacEventDetailView(vm: vm)
+        }
+    }
+
+    private func closeThirdPane() {
+        if vm.showNewEvent {
+            vm.showNewEvent = false
+        } else {
+            vm.selectedEvent = nil
+        }
     }
 }

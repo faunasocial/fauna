@@ -59,6 +59,15 @@ _PROBE_NAVIGATION_BUDGET_S = HEAVY_BOOT_TIMEOUT_S - 30
 # on the Python side rather than importing the Rust crate, and say so).
 _FOCUS_MOVE_MAX_TIMES = 256
 
+# The viewport `set_window_size` gives each layout class, in CSS px at text
+# scale 1.0: a width well inside the class (`docs/goal/ui/README.md` §
+# Navigation model — under 600, 600-839, 840-1,199, 1,200 and up). Playwright's
+# own default (1280 × 720) is `large`.
+_CLASS_VIEWPORT_WIDTHS = {"compact": 400, "medium": 720, "expanded": 1000, "large": 1280}
+_VIEWPORT_HEIGHT = 720
+# A short window (under the 480-unit short line).
+_SHORT_VIEWPORT_HEIGHT = 420
+
 # The browser is Playwright's bundled Chromium (resolved bridge-side via
 # `drivers/browser.py`) — no machine-wide singleton, so concurrent web drivers
 # (sibling sessions, tier_4 smokes, even a second driver in this process) need
@@ -74,8 +83,21 @@ class WebBridgeDriver(HttpBridgeDriver):
     then communicates via the same JSON API as the FlaUI bridge.
     """
 
+    # `GET /registry` records carry the agent's `in_view` (the `in-viewport`
+    # rule, measured in the same walk), so `visible_ids` answers the frame
+    # record's frame from that one read (`http_bridge.py::visible_ids`).
+    _registry_measures_in_view = True
+
     # web's leaf is the browser language's region subtag.
     REGION_SOURCE_KEY = "source_browser_locale"
+
+    #: No scroll-and-retry on a 404: the DOM holds every element whether or not
+    #: it is scrolled into view (Playwright scrolls a target itself), and the
+    #: bridge answers an actuation's 404 only after Playwright's whole wait has
+    #: given up — three more retries would each wait it again. Before the
+    #: bridge answered a never-attached element 404 (it was a bare 500) web
+    #: never took the retry, so this keeps its behaviour exactly.
+    _MAX_SCROLL_RETRIES = 0
 
     #: The escrow-trust seed's name — the native environment variable, and on
     #: web the `localStorage` key (`fauna_client_core::nest_trust::
@@ -101,6 +123,15 @@ class WebBridgeDriver(HttpBridgeDriver):
     #: written on web: the context trusts pebble, and the nest reads the name
     #: server from its own environment.
     _ACME_DIRECTORY_KEY = "FAUNA_E2E_ACME_DIRECTORY_URL"
+
+    def blocked_reason(
+        self, element_id: str, index: int = 0, *, scope: str | None = None
+    ) -> str | None:
+        """web paints a blocked control's reason as its ``title`` — the
+        tooltip ``formGate`` fills (``apps/fauna-web/src/lib/form-gate.ts``);
+        see :meth:`PlatformDriver.blocked_reason`."""
+        value = self.get_attr(element_id, "title", index, scope=scope)
+        return value or None
 
     def declare_region_for_relaunch(self, region: str, registry_hex: str) -> bool:
         """Web's twin of the native environment seam: a page reads no
@@ -158,6 +189,33 @@ class WebBridgeDriver(HttpBridgeDriver):
 
     def is_web(self) -> bool:
         return True
+
+    def set_window_size(self, layout_class: str, *, short: bool = False,
+                        timeout: float = 15.0) -> None:
+        """Size the page's viewport into ``layout_class`` (``short``: under the
+        480-unit short line) and wait until the SPA's state reports that class —
+        the resize reaches the SPA's one width observer (``#lib/layout``), which
+        decides it from the shared core (`docs/goal/ui/README.md` § Navigation
+        model). Widths sit well inside each class at text scale 1.0; the wait
+        reads the app's answer back rather than trusting them."""
+        from helpers.waiting import wait_until
+
+        from .base import LAYOUT_CLASSES
+
+        if layout_class not in LAYOUT_CLASSES:
+            raise ValueError(f"{layout_class!r} is not one of {LAYOUT_CLASSES}")
+        width = _CLASS_VIEWPORT_WIDTHS[layout_class]
+        height = _SHORT_VIEWPORT_HEIGHT if short else _VIEWPORT_HEIGHT
+        self._post("/page/viewport", {"width": width, "height": height})
+        wait_until(
+            lambda: self.get_state("layout_class") == layout_class or None,
+            timeout,
+            diagnose=lambda: (
+                f"web never reported layout_class {layout_class!r} after a "
+                f"{width}x{height} viewport; it reports "
+                f"{self.get_state('layout_class')!r}"
+            ),
+        )
 
     def is_nav_tab_revealed(self, element_id: str, *, scope: str | None = None) -> bool:
         """Web's gated nav tabs (``admin-tab`` / ``family-tab`` in
@@ -564,11 +622,23 @@ class WebBridgeDriver(HttpBridgeDriver):
         nothing has been copied — the windows driver's contract."""
         return self._get("/clipboard/text").get("text")
 
-    def set_input_files(self, element_id: str, files: str | list[str]) -> None:
-        """Set file(s) on an input[type=file] element."""
+    # The bridge's ``/element/select-text`` makes a real mouse drag across the
+    # element, so a ``user-select: none`` rule reads False; ``/page/selection``
+    # answers ``window.getSelection().toString()`` (`HttpBridgeDriver`).
+    _serves_select_text = True
+
+    def set_input_files(self, element_id: str, files: str | list[str], *,
+                        scope: str | None = None) -> None:
+        """Set file(s) on an input[type=file] element — inside ``scope`` when
+        given (the feed page paints the inline bar's ``compose-file`` before
+        the compose dialog's, so an unscoped attach lands on the bar's)."""
         if isinstance(files, str):
             files = [files]
-        self._post("/element/set_input_files", {"id": element_id, "files": files})
+        body: dict = {"id": element_id, "files": files}
+        wire = self._scope_wire(scope)
+        if wire:
+            body["scope"] = wire
+        self._post("/element/set_input_files", body)
 
     def download_via_click(self, element_id: str, index: int = 0, *, scope: str | None = None) -> bytes:
         """Click `element_id` and return the bytes of the browser download it
@@ -611,6 +681,18 @@ class WebBridgeDriver(HttpBridgeDriver):
         Web-only — other apps don't expose a JS context.
         """
         return self._execute_js(script)
+
+    def focused_element(self) -> str | None:
+        """``document.activeElement``'s test id (the nearest ``data-testid``
+        at or above it), or ``None`` when the focus is on the page body or on
+        an element no test id names — web's override of the base read."""
+        value = self._execute_js(
+            "(() => { const a = document.activeElement;"
+            " if (!a || a === document.body) return null;"
+            " const el = a.closest('[data-testid]');"
+            " return el ? el.getAttribute('data-testid') : null; })()"
+        )
+        return value if isinstance(value, str) else None
 
     def console_log(self) -> list[str]:
         """The bridge-captured browser console + `pageerror` ring for this
@@ -1025,13 +1107,26 @@ class WebBridgeDriver(HttpBridgeDriver):
         # Double-encode: inner dumps → JSON blob the page JSON.parses; outer
         # dumps → a JS string literal we can splice into the snippet safely.
         blob_literal = json_mod.dumps(json_mod.dumps(urls))
-        self._execute_js(
+        # While a finished wizard's launch is held (`launch_progress` /
+        # `launch_retry` after `LoggedIn`), install in place, as the native
+        # agents always do: a reload there is a cold signed-in reload, which
+        # ends the held launch and the deferred work it carries
+        # (onboarding.md § Wizard exit handling → *The finished wizard holds
+        # until the session is signed in*). The launch re-reads the override
+        # at every Retry (`libs/fauna-wasm-launch`), and the param still goes
+        # on the URL so a later reload keeps it.
+        held = self._execute_js(
             "(() => {"
+            "  const held = window.__fauna_launchHeld?.() === true;"
             "  const u = new URL(location.href);"
             f"  u.searchParams.set('fauna_e2e_provider_base_urls', {blob_literal});"
             "  history.replaceState(null, '', u.toString());"
+            f"  if (held) window.__fauna_setProviderBaseUrls(JSON.parse({blob_literal}));"
+            "  return held;"
             "})()"
         )
+        if held is True:
+            return
         # Re-mount so onMount's first initOnboardingMachine() picks up the
         # override (hard_reload re-injects the agent + waits for rehydrate).
         self.hard_reload()
@@ -1124,13 +1219,17 @@ class WebBridgeDriver(HttpBridgeDriver):
     # OnboardingMachine state without driving the real probe path.
     # Web reaches the wasm OnboardingMachine via window.__fauna_callMachineMethod
     # set up in apps/fauna-web/src/lib/onboarding/machine.svelte.ts.
-    def call_machine_method(self, name: str, json_arg: str = "") -> object:
+    def call_machine_method(self, name: str, json_arg: str = "",
+                            timeout: float | None = None) -> object:
         """Invoke an OnboardingMachine method by name, passing json_arg.
 
         json_arg is the JSON-encoded argument as a string (test setters
         accept the raw JSON; other methods get the parsed value). Returns
         whatever the wasm method returns, JSON-stringified across the
-        bridge.
+        bridge. ``timeout`` bounds the call the way the native bridges'
+        ack wait does (`HttpBridgeDriver.call_machine_method`): the evaluate
+        awaits the method's promise, so the reply IS the ack; ``None`` keeps
+        the bridge's default.
         """
         self._ensure_agent()
         # JSON-escape the args before embedding into the JS expression.
@@ -1158,7 +1257,7 @@ class WebBridgeDriver(HttpBridgeDriver):
             "return r === undefined ? null : r; "
             "})()"
         )
-        result = self._execute_js(script)
+        result = self._execute_js(script, timeout=timeout)
         time.sleep(0.1)
         self._sync_state_to_cache()
         return result
@@ -1204,8 +1303,10 @@ class WebBridgeDriver(HttpBridgeDriver):
         """Convention 14's causal anchor on web.
 
         `call_command` above awaits the handler's promise, and `#lib/barrier-e2e`
-        makes that promise resolve only after two macrotask turns — awaiting a
-        promise alone would order this against microtasks only. The state sync
+        makes that promise resolve only once no SvelteKit navigation and no
+        counted WS-RPC call is in flight, turn by turn (its header, *The two
+        completion observables*, owns the bounds) — awaiting a promise alone
+        would order this against microtasks only. The state sync
         `call_command` already does then republishes the post-barrier snapshot,
         so a following `get_state()` reads what the barrier waited for.
         """

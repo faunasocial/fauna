@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 
 from clients.ws_rpc_anon_client import WsRpcAnonClient
-from helpers.release_feed_stub import LATEST_PATH, ReleaseFeedStub
+from helpers.release_feed_stub import RELEASES_PATH, ReleaseFeedStub
 from helpers.waiting import wait_until
 
 pytestmark = pytest.mark.tier_3
@@ -92,7 +92,7 @@ def test_a_nest_naming_a_feed_reports_the_newest_release_it_names(feed_nest, rel
         ),
     )
     assert newest
-    assert release_feed.agents == [(LATEST_PATH, _NEST_AGENT)], (
+    assert release_feed.agents == [(RELEASES_PATH, _NEST_AGENT)], (
         f"the nest's check must request the one release path, once, as "
         f"{_NEST_AGENT!r}: {release_feed.agents}"
     )

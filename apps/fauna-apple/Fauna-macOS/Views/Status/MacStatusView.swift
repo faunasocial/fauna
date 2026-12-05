@@ -21,6 +21,14 @@ struct MacStatusView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
+                // Settings search, first on the Status landing under the page
+                // heading (`settings.md` § Layout & flow item 0); it offers the
+                // sub-pages the rail shows, by the rail's own answer.
+                SettingsSearchView(
+                    offeredNavs: SettingsPage.offeredNavs { SettingsPage.railAnswer($0, client: client) }
+                ) { page in
+                    appState.selectedSettingsPage = page
+                }
                 // Identity
                 GroupBox(L.common.identity) {
                     VStack(alignment: .leading, spacing: 8) {

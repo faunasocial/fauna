@@ -7,8 +7,11 @@ import os
 import re
 import shutil
 import subprocess
+import struct
 import tarfile
+import tempfile
 import time
+import zlib
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -180,8 +183,70 @@ def _fatal_line(opener: str, block: list[str]) -> str:
     return opener.strip()
 
 
+def screencap_to_png(raw: bytes) -> tuple[bytes, int, int]:
+    """`adb exec-out screencap`'s raw frame as a 24-bit RGB PNG: returns the PNG
+    and its (width, height).
+
+    The raw frame is a header — width, height and pixel format as little-endian
+    u32s, and a fourth for the colour space on Android 9 and later — then
+    width × height RGBA pixels. The header's length is whatever is left over,
+    so either header reads right. The alpha byte is dropped: Play refuses a
+    screenshot with an alpha channel. Pure Python (zlib), no imaging library."""
+    if len(raw) < 12:
+        raise ValueError(f"screencap frame of {len(raw)} bytes has no header")
+    width, height, fmt = struct.unpack("<III", raw[:12])
+    header = len(raw) - width * height * 4
+    if header not in (12, 16) or fmt not in (1, 2):
+        raise ValueError(
+            f"screencap frame not RGBA/RGBX_8888: {width}x{height} format {fmt}, "
+            f"{len(raw)} bytes (header would be {header})")
+    rgba = raw[header:]
+    rgb = bytearray(width * height * 3)
+    for channel in range(3):  # R, G, B; every fourth byte (alpha) is left behind
+        rgb[slice(channel, None, 3)] = rgba[slice(channel, None, 4)]
+    stride = width * 3
+    rows = b"".join(b"\x00" + bytes(rgb[y * stride:(y + 1) * stride]) for y in range(height))
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return (struct.pack(">I", len(body)) + kind + body
+                + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+           + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b""))
+    return png, width, height
+
+
 class AndroidBridgeDriver(HttpBridgeDriver):
     """Connects to the Kotlin bridge on an Android device via ADB port-forward."""
+
+    # `GET /registry` records carry the agent's `in_view` (the `in-viewport`
+    # rule, measured in the same walk), so `visible_ids` answers the frame
+    # record's frame from that one read (`http_bridge.py::visible_ids`).
+    _registry_measures_in_view = True
+
+    #: The installed app's application id (`applicationId` in `app/build.gradle.kts`;
+    #: the source namespace stays `com.fauna.app`). Every `run-as`, `pm`, `am`,
+    #: locale and logcat call names the app through it, so the kids subclass
+    #: (`AndroidKidsBridgeDriver`) changes the identity in one place.
+    APPLICATION_ID = "social.fauna.fauna"
+
+    #: The app-axis value this driver launches (`--app android`).
+    APP_NAME = "android"
+
+    # The bridge's ``/element/select-text`` makes the person's long-press on the
+    # element (`ElementOps.selectText`) and answers what the selection it made
+    # holds, read with the selection's own Ctrl+C copy into a sentinel-primed
+    # clipboard (``selected``) — or ``copy_offered`` with a ``why`` when the
+    # toolbar came up but the copy wrote nothing. ``/page/selection`` reads the
+    # standing selection the same way, never with the toolbar's Copy, which ends
+    # it. Both reads write the device clipboard.
+    _serves_select_text = True
+
+    @property
+    def TEST_PACKAGE(self) -> str:
+        """The instrumentation APK's package: AGP names it `<applicationId>.test`."""
+        return f"{self.APPLICATION_ID}.test"
 
     def log_scope_across_relaunch(self) -> str:
         """``"per-launch"`` — the reader slices from a byte floor taken at launch.
@@ -241,8 +306,9 @@ class AndroidBridgeDriver(HttpBridgeDriver):
     DOCUMENTS_ROOT_ID = "fauna"
 
     def documents_children(self, parent: str = DOCUMENTS_ROOT_ID) -> list[dict]:
-        """``parent``'s children as ``{id, name, flags}`` — the root lists the
-        account's presented sets."""
+        """``parent``'s children as ``{id, name, flags, size}`` — the root lists
+        the account's presented sets; ``size`` is the row's size as a picker
+        reads it (``None`` for a directory)."""
         return list(self._get("/documents/children", {"parent": parent}).get("children", []))
 
     def documents_create(self, parent: str, name: str) -> str:
@@ -274,6 +340,27 @@ class AndroidBridgeDriver(HttpBridgeDriver):
         import base64
 
         return base64.b64decode(self._get("/documents/read", {"document_id": document_id})["body_b64"])
+
+    def documents_residency(self, document_id: str) -> dict:
+        """Where ``document_id``'s body rests on the device, read in-process
+        off the host the provider calls — never an open, so it never hydrates
+        (the twin of a desktop leg's ``stat``): ``{listed, size, hydrated,
+        root, body_bytes}``, ``root`` being ``"kept"`` (an edit the nest has
+        not recorded), ``"cache"`` (a recorded body) or ``None`` (a
+        placeholder: the bytes are on no disk of this device);
+        ``{listed: False}`` when the set lists no such document
+        (``on-demand-files-android.md`` § Android SAF DocumentsProvider
+        binding, *Two roots per set*)."""
+        return dict(self._get("/documents/residency", {"document_id": document_id})["residency"])
+
+    def documents_reclaim_cache(self) -> int:
+        """Trim the signed-in account's on-demand cache roots as the OS does
+        under storage pressure or on the user's "Clear cache" — the binding's
+        *free up space*, which is never a Fauna gesture. Nothing in the app is
+        told: the host observes the reclaim at its next open or pull (a
+        directory re-query is one). The kept root is untouched. Returns how
+        many files went."""
+        return int(self._post("/documents/reclaim-cache", {})["reclaimed"])
 
     def documents_parks(self) -> list[dict]:
         """Each presented set's park read, in-process off the host's state DB:
@@ -374,6 +461,24 @@ class AndroidBridgeDriver(HttpBridgeDriver):
 
     def is_mobile(self) -> bool:
         return True
+
+    def layout_class(self) -> str:
+        """The class the app published (`ui/util/WindowLayout.kt`, android's
+        one observer — a phone reads compact, a tablet medium and wider). A
+        build publishing no class is one whose layout follows the app, and
+        android's fixed layout is the drawer: compact."""
+        if self.get_state("layout_class") is None:
+            return "compact"
+        return super().layout_class()
+
+    def set_window_size(self, layout_class: str, *, short: bool = False,
+                        timeout: float = 15.0) -> None:
+        """A declared absence: android walks at its device's class only
+        (`e2e-systematic-ui-walks.md` § Layout classes)."""
+        raise NotImplementedError(
+            f"android cannot size its window (asked for {layout_class!r}); "
+            "it walks at its device's class only"
+        )
 
     def is_android(self) -> bool:
         return True
@@ -488,7 +593,8 @@ class AndroidBridgeDriver(HttpBridgeDriver):
     #: (``BridgeHttpServer.kt`` → ``AppLauncher.writeInputFile``).
     INPUT_FILE_ROUTE = "/input-file"
 
-    def set_input_files(self, element_id: str, files: str | list[str]) -> None:
+    def set_input_files(self, element_id: str, files: str | list[str], *,
+                        scope: str | None = None) -> None:
         """The shared compose-state staging, but with a path that exists ON THE DEVICE.
 
         Every other bridge-backed app runs on the pytest host, so the shared
@@ -626,7 +732,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
              "-e", "port", str(self._device_port),
              # Test-APK package = applicationId + ".test"; the runner CLASS
              # keeps the source-package name (namespace stays com.fauna.app).
-             "social.fauna.fauna.test/com.fauna.app.bridge.BridgeInstrumentation"],
+             f"{self.TEST_PACKAGE}/com.fauna.app.bridge.BridgeInstrumentation"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             **popen_group_kwargs(),
@@ -673,7 +779,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
         ``check=False`` is teardown's: it must not raise over a device that went
         away, and the next launch's wipe covers what this one could not reach."""
         adb = self._adb_cmd()
-        package = "social.fauna.fauna"
+        package = self.APPLICATION_ID
         subprocess.run(
             [*adb, "shell", "am", "force-stop", package],
             check=check, capture_output=True, timeout=15,
@@ -695,7 +801,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
         `finally` (``set_app_locale(None)``)."""
         adb = self._adb_cmd()
         subprocess.run(
-            [*adb, "shell", "cmd", "locale", "set-app-locales", "social.fauna.fauna",
+            [*adb, "shell", "cmd", "locale", "set-app-locales", self.APPLICATION_ID,
              "--locales", tag or ""],
             check=True, capture_output=True, timeout=15,
         )
@@ -705,7 +811,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
         env = config.get("environment", {})
         env["FAUNA_E2E_BRIDGE"] = f"http://127.0.0.1:{self._device_port}"
         body = {
-            "app": "social.fauna.fauna",
+            "app": self.APPLICATION_ID,
             "environment": env,
             # This driver's first launch is a new install: the bridge clears the
             # install-scoped state the other apps' per-test install dir starts
@@ -811,7 +917,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
             rel = f"{self._DEVICE_STORE_ROOT}/{actor}/account-store"
             done = subprocess.run(
                 [*self._adb_cmd(), "shell",
-                 f'run-as social.fauna.fauna sh -c "rm -rf {rel} && test ! -e {rel} && echo FAUNA_WIPED"'],
+                 f'run-as {self.APPLICATION_ID} sh -c "rm -rf {rel} && test ! -e {rel} && echo FAUNA_WIPED"'],
                 capture_output=True, text=True, timeout=30,
             )
             if "FAUNA_WIPED" not in (done.stdout or ""):
@@ -906,7 +1012,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
         """SIGKILL the CURRENT launch's app process on the device (see
         `PlatformDriver.kill_uncleanly` for the crash-simulation contract).
 
-        The verb is `adb shell run-as social.fauna.fauna kill -9 <pid>`: the
+        The verb is `adb shell run-as <APPLICATION_ID> kill -9 <pid>`: the
         e2e build is debuggable, so `run-as` runs `kill` under the APP's own uid
         — the one uid that may signal it without root, and one that can reach no
         other app's process. SIGKILL is uncatchable, so nothing of the app runs:
@@ -1317,7 +1423,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
             self._widget_mirror = tempfile.mkdtemp(prefix="fauna-e2e-android-widget-")
         local = os.path.join(self._widget_mirror, os.path.basename(self._WIDGET_SNAPSHOT))
         result = subprocess.run(
-            [*self._adb_cmd(), "exec-out", "run-as", "social.fauna.fauna",
+            [*self._adb_cmd(), "exec-out", "run-as", self.APPLICATION_ID,
              "cat", self._WIDGET_SNAPSHOT],
             capture_output=True, timeout=15,
         )
@@ -1344,7 +1450,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
 
     def app_data_exists(self, rel_path: str) -> bool:
         """Whether ``rel_path`` exists under the app's private data directory
-        (``/data/user/0/social.fauna.fauna``: ``files/…``, ``databases/…``).
+        (``/data/user/0/<APPLICATION_ID>``: ``files/…``, ``databases/…``).
 
         The account-scoped directories (`AccountStores.kt`: ``<filesDir>/<actor>``
         and ``<databases>/<actor>``) are on-device, where no host path reaches
@@ -1362,7 +1468,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
             raise ValueError(f"not a plain relative app-data path: {rel_path!r}")
         result = subprocess.run(
             [*self._adb_cmd(), "exec-out",
-             f'run-as social.fauna.fauna sh -c "test -e {rel_path} && echo FAUNA_PRESENT"'],
+             f'run-as {self.APPLICATION_ID} sh -c "test -e {rel_path} && echo FAUNA_PRESENT"'],
             capture_output=True, timeout=15,
         )
         return b"FAUNA_PRESENT" in result.stdout
@@ -1374,7 +1480,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
         ``app_data_exists`` is. Empty when the directory is absent."""
         self._require_plain_app_path(rel_dir)
         result = subprocess.run(
-            [*self._adb_cmd(), "exec-out", "run-as", "social.fauna.fauna",
+            [*self._adb_cmd(), "exec-out", "run-as", self.APPLICATION_ID,
              "find", rel_dir, "-maxdepth", str(int(max_depth))],
             capture_output=True, timeout=30,
         )
@@ -1395,7 +1501,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
 
     def _run_as_script(self, script: str, *, timeout: float = 30) -> bytes:
         result = subprocess.run(
-            [*self._adb_cmd(), "exec-out", f'run-as social.fauna.fauna sh -c "{script}"'],
+            [*self._adb_cmd(), "exec-out", f'run-as {self.APPLICATION_ID} sh -c "{script}"'],
             capture_output=True, timeout=timeout,
         )
         return result.stdout
@@ -1485,7 +1591,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
         is no archive raises, never reading as a device with nothing on it.
         """
         result = subprocess.run(
-            [*self._adb_cmd(), "exec-out", "run-as", "social.fauna.fauna",
+            [*self._adb_cmd(), "exec-out", "run-as", self.APPLICATION_ID,
              "tar", "-cf", "-", "."],
             capture_output=True, timeout=120,
         )
@@ -1518,7 +1624,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
         only, like ``helpers.sync_agent_config.custodian_store_blobs``.
         """
         result = subprocess.run(
-            [*self._adb_cmd(), "exec-out", "run-as", "social.fauna.fauna",
+            [*self._adb_cmd(), "exec-out", "run-as", self.APPLICATION_ID,
              "find", "files", "-type", "f", "-path", "*/backup-custodian/blobs/*"],
             capture_output=True, timeout=30,
         )
@@ -1552,7 +1658,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
             f"while read f; do printf {self._CUSTODIAN_ROT} > \\$f && echo FAUNA_ROTTED; done"
         )
         result = subprocess.run(
-            [*self._adb_cmd(), "exec-out", f'run-as social.fauna.fauna sh -c "{script}"'],
+            [*self._adb_cmd(), "exec-out", f'run-as {self.APPLICATION_ID} sh -c "{script}"'],
             capture_output=True, timeout=60,
         )
         return result.stdout.count(b"FAUNA_ROTTED")
@@ -1570,7 +1676,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
             f"[ \\\"\\$(cat \\$f)\\\" = {rot} ] && echo FAUNA_STILL_ROT; done; true"
         )
         result = subprocess.run(
-            [*self._adb_cmd(), "exec-out", f'run-as social.fauna.fauna sh -c "{script}"'],
+            [*self._adb_cmd(), "exec-out", f'run-as {self.APPLICATION_ID} sh -c "{script}"'],
             capture_output=True, timeout=60,
         )
         return result.stdout.count(b"FAUNA_STILL_ROT")
@@ -1618,12 +1724,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
                 )
         deadline = time.monotonic() + 30
         while True:
-            query = subprocess.run(
-                [*self._adb_cmd(), "shell", "content", "query", "--uri",
-                 "content://media/external/images/media", "--projection",
-                 "_display_name", "--where", f"_display_name='{name}'"],
-                capture_output=True, text=True, timeout=30,
-            )
+            query = self._media_store_query(name)
             if name in query.stdout:
                 return
             if time.monotonic() > deadline:
@@ -1633,6 +1734,31 @@ class AndroidBridgeDriver(HttpBridgeDriver):
                     f"last query: {query.stdout.strip()!r} {query.stderr.strip()!r}"
                 )
             time.sleep(0.5)
+
+    def _media_store_query(self, name: str) -> subprocess.CompletedProcess:
+        """MediaStore's image rows whose display name is ``name`` — the same
+        provider the app's `PhotoBackupEngine.scanMediaStore` reads."""
+        return subprocess.run(
+            [*self._adb_cmd(), "shell", "content", "query", "--uri",
+             "content://media/external/images/media", "--projection",
+             "_display_name", "--where", f"_display_name='{name}'"],
+            capture_output=True, text=True, timeout=30,
+        )
+
+    def photo_library_holds(self, host_path: str) -> bool:
+        """Whether the emulator's gallery still holds the photo
+        :meth:`add_photo_to_library` put there (matched by file name) — what
+        "the camera roll still has it" means on android, read from MediaStore
+        itself rather than through any counter of the app's. Raises on a failed
+        query, so an adb fault never reads as a missing photo."""
+        name = Path(host_path).name
+        query = self._media_store_query(name)
+        if query.returncode != 0:
+            raise RuntimeError(
+                f"MediaStore query for {name!r} failed (rc={query.returncode}): "
+                f"{query.stderr.strip()}"
+            )
+        return name in query.stdout
 
     def grant_notifications(self) -> None:
         """Pre-grant ``POST_NOTIFICATIONS`` (API 33+) before ``launch()``
@@ -1667,7 +1793,7 @@ class AndroidBridgeDriver(HttpBridgeDriver):
             permissions += ("android.permission.POST_NOTIFICATIONS",)
         for permission in permissions:
             subprocess.run(
-                [*self._adb_cmd(), "shell", "pm", "grant", "social.fauna.fauna", permission],
+                [*self._adb_cmd(), "shell", "pm", "grant", self.APPLICATION_ID, permission],
                 check=True, capture_output=True, timeout=15,
             )
 
@@ -1725,10 +1851,6 @@ class AndroidBridgeDriver(HttpBridgeDriver):
             if parts.hostname in ("127.0.0.1", "localhost") and parts.port:
                 self.ensure_reverse(parts.port)
         super().set_provider_base_urls(urls)
-
-    #: The installed app's application id (`applicationId` in `app/build.gradle.kts`;
-    #: the source namespace stays `com.fauna.app`).
-    APPLICATION_ID = "social.fauna.fauna"
 
     def dumpsys_package(self) -> str:
         """``dumpsys package`` for the INSTALLED app, read from the device —
@@ -1813,6 +1935,93 @@ class AndroidBridgeDriver(HttpBridgeDriver):
             capture_output=True, text=True, timeout=self._WITNESS_ADB_TIMEOUT_S,
         ).stdout
 
+    # --- the store-listing capture -------------------------------------------
+
+    #: How long `capture_window` waits for two consecutive frames to agree.
+    CAPTURE_SETTLE_S = 20.0
+    #: Each `adb` call of the capture: a screencap of a 1440 × 2560 display is
+    #: about 15 MB over the tunnel.
+    _CAPTURE_ADB_S = 60.0
+
+    def _shell_checked(self, *argv: str) -> str:
+        """`adb shell <argv>`, raising with the device's own words on a failure."""
+        out = subprocess.run(
+            [*self._adb_cmd(), "shell", *argv],
+            capture_output=True, text=True, timeout=self._CAPTURE_ADB_S, check=False,
+        )
+        if out.returncode != 0:
+            raise RuntimeError(
+                f"adb shell {' '.join(argv)} failed (rc={out.returncode}): "
+                f"{(out.stderr or out.stdout or '').strip()}")
+        return out.stdout
+
+    def set_display_profile(self, width_px: int, height_px: int, density: int) -> None:
+        """Present the emulator as a display of `width_px` × `height_px` pixels at
+        `density` dpi (`wm size` / `wm density` — the device's own override, which
+        the app reads as a configuration change), and put the status bar in demo
+        mode (a fixed clock, full battery and bars) so a shot shows nothing of the
+        box's own state. Undone by `reset_display_profile`."""
+        self._shell_checked("wm", "size", f"{width_px}x{height_px}")
+        self._shell_checked("wm", "density", str(density))
+        size = self._shell_checked("wm", "size")
+        if f"Override size: {width_px}x{height_px}" not in size:
+            raise RuntimeError(f"wm size did not take {width_px}x{height_px}: {size.strip()!r}")
+        self._shell_checked("settings", "put", "global", "sysui_demo_allowed", "1")
+        demo = "com.android.systemui.demo"
+        for extras in (
+            ("-e", "command", "enter"),
+            ("-e", "command", "clock", "-e", "hhmm", "0941"),
+            ("-e", "command", "battery", "-e", "level", "100", "-e", "plugged", "false"),
+            ("-e", "command", "network", "-e", "wifi", "show", "-e", "level", "4"),
+            ("-e", "command", "network", "-e", "mobile", "show", "-e", "level", "4"),
+            ("-e", "command", "notifications", "-e", "visible", "false"),
+        ):
+            self._shell_checked("am", "broadcast", "-a", demo, *extras)
+
+    def reset_display_profile(self) -> None:
+        """Hand the emulator back its own display and status bar."""
+        self._shell_checked("am", "broadcast", "-a", "com.android.systemui.demo",
+                            "-e", "command", "exit")
+        self._shell_checked("wm", "size", "reset")
+        self._shell_checked("wm", "density", "reset")
+
+    def capture_window(self, name: str, width_dip: int, height_dip: int) -> dict:
+        """`PlatformDriver.capture_window` on the emulator: the app is the
+        device's whole screen, so the "window" is the display at the profile
+        `set_display_profile` set — `width_dip`/`height_dip` are a desktop
+        window's and are not used.
+
+        `adb exec-out screencap` reads the emulator's own display, never the
+        host's screen, so no other window can land in the image. Its raw frame
+        is re-encoded as a 24-bit PNG with no alpha channel (Play refuses alpha;
+        `screencap_to_png`). Settled means two consecutive raw frames were
+        byte-identical within `CAPTURE_SETTLE_S`."""
+        out_dir = Path(tempfile.mkdtemp(prefix=f"fauna-android-capture-{name}-"))
+        previous: bytes | None = None
+        settled = False
+        deadline = time.monotonic() + self.CAPTURE_SETTLE_S
+        while True:
+            shot = subprocess.run(
+                [*self._adb_cmd(), "exec-out", "screencap"],
+                capture_output=True, timeout=self._CAPTURE_ADB_S, check=False,
+            )
+            if shot.returncode != 0 or not shot.stdout:
+                raise RuntimeError(
+                    f"adb exec-out screencap failed (rc={shot.returncode}): "
+                    f"{shot.stderr.decode(errors='replace').strip()}")
+            if shot.stdout == previous:
+                settled = True
+                break
+            previous = shot.stdout
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)  # sleep-ok: frame cadence inside a deadline poll
+        png, width, height = screencap_to_png(previous)
+        path = out_dir / f"{name}.png"
+        path.write_bytes(png)
+        return {"path": str(path), "width": width, "height": height,
+                "scale": None, "settled": settled}
+
     def _launch_witnesses(self, posted_at: float, budget_s: float, machine=None) -> LaunchWitnesses:
         """(a) the instrumentation bridge's handle, and the app's CPU time read on
         the device (`/proc/<pid>/stat` over `adb`); (b) logcat's tail for the app's
@@ -1871,3 +2080,16 @@ class AndroidBridgeDriver(HttpBridgeDriver):
             machine=machine,
             notes=notes,
         )
+
+
+class AndroidKidsBridgeDriver(AndroidBridgeDriver):
+    """`--app android-kids`: the android driver launching the Fauna Kids build on
+    android's venue (`feature-catalog.md` § Cell semantics). The one difference is
+    the identity — the application id every `run-as`, `pm`, `am`, locale and logcat
+    call names, and so the test-APK package the bridge is instrumented under — and
+    the artifact conftest built (`just android-kids-debug`: the drivable
+    `kidsDebug` build type over `just android-ffi-kids-test`). The android twin of
+    `IosKidsInProcessDriver`."""
+
+    APPLICATION_ID = "social.fauna.faunakids"
+    APP_NAME = "android-kids"

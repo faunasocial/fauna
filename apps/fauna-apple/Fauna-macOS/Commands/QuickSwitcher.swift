@@ -30,6 +30,8 @@ struct QuickSwitcherView: View {
                 TextField(L.navigation.quickSwitcherPlaceholder, text: $query)
                     .textFieldStyle(.plain)
                     .focused($isSearchFocused)
+                    .accessibilityIdentifier(Ids.quickSwitcherSearch)
+                    .automationField(Ids.quickSwitcherSearch, text: $query)
                     .onSubmit { openSelected() }
                     .onChange(of: query) { _, _ in
                         selectedIndex = 0
@@ -57,10 +59,23 @@ struct QuickSwitcherView: View {
                             ForEach(Array(results.enumerated()), id: \.offset) { index, result in
                                 QuickSwitcherRow(result: result, isSelected: index == selectedIndex)
                                     .id(index)
+                                    .faunaActsOnClick()
                                     .onTapGesture {
                                         selectedIndex = index
                                         openSelected()
                                     }
+                                    .accessibilityElement(children: .contain)
+                                    .accessibilityIdentifier(Ids.quickSwitcherItem)
+                                    .automationActivate(Ids.quickSwitcherItem,
+                                                        value: { QuickSwitcherRow.title(of: result) }) {
+                                        selectedIndex = index
+                                        openSelected()
+                                    }
+                                    // OUTERMOST: records the DECLARED position, so a scoped
+                                    // query (`quick-switcher-item[0]`) addresses the intended
+                                    // row whatever order the lazy rows registered in (the
+                                    // account-switcher-item idiom).
+                                    .automationScope(Ids.quickSwitcherItem, index: index)
                             }
                         }
                     }
@@ -85,10 +100,20 @@ struct QuickSwitcherView: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
+                        .faunaActsOnClick()
                         .onTapGesture {
                             appState.selectedSidebar = item
                             dismiss()
                         }
+                        // The empty-query list is the same picker: a sidebar page is a
+                        // pick like any result row.
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier(Ids.quickSwitcherItem)
+                        .automationActivate(Ids.quickSwitcherItem, value: { item.label }) {
+                            appState.selectedSidebar = item
+                            dismiss()
+                        }
+                        .automationScope(Ids.quickSwitcherItem, index: index)
                     }
                 }
             }
@@ -105,10 +130,17 @@ struct QuickSwitcherView: View {
                 .padding(8)
             }
         }
-        .frame(width: 500)
-        .background(.regularMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .shadow(radius: 20)
+        // Capped by the window (docs/goal/ui/README.md § Navigation model → *Floors — width and height*).
+        .faunaSheetWidth(500)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(Ids.quickSwitcher)
+        // The driver's Escape door — what a real Escape key does through `.onKeyPress`
+        // below (that needs keyboard focus in the field, which the driver cannot assume).
+        .automationValue(Ids.quickSwitcher, text: { "" }, pressKey: { key in
+            guard key == "Escape" else { return "quick-switcher takes only Escape" }
+            dismiss()
+            return nil
+        })
         .onAppear { isSearchFocused = true }
         .task {
             // Load the media list once per palette open, so a file added since the
@@ -143,7 +175,7 @@ struct QuickSwitcherView: View {
         // Gate the Admin shortcut on `am-i-admin` — non-admins must not reach the
         // admin shell via the command palette either (admin.md § Navigation model:
         // "non-admins do not see admin entries"), matching the gated sidebar row.
-        appState.isAdmin ? SidebarItem.allCases : SidebarItem.standardCases
+        appState.adminEntry.isShown ? SidebarItem.allCases : SidebarItem.standardCases
     }
 
     // MARK: - Search
@@ -271,7 +303,9 @@ private struct QuickSwitcherRow: View {
         }
     }
 
-    private var title: String {
+    private var title: String { Self.title(of: result) }
+
+    static func title(of result: QuickSwitcherResult) -> String {
         switch result {
         case .thread(let t): t.label
         case .file(let f): f.path

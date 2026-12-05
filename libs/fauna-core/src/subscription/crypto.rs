@@ -1,6 +1,6 @@
 use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
-    aead::{Aead, AeadCore, KeyInit, OsRng},
+    aead::{Aead, AeadCore, KeyInit, OsRng, rand_core::RngCore},
 };
 /// The published ML-KEM-768 encapsulation-key length (1184 bytes). Re-exported
 /// here so the WASM/FFI subscription bindings validate roster ek slots against
@@ -8,7 +8,6 @@ use chacha20poly1305::{
 pub use fauna_pq_kem::MLKEM768_ENCAPS_KEY_LEN;
 use fauna_pq_kem::{XWING_CIPHERTEXT_LEN, XWingCiphertext, XWingKeyPair, XWingPublicKey};
 use rand_core_09::{OsRng as PqOsRng, TryRngCore};
-use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::data::{Capability, ContentHash, DeviceAuthorization, Timestamp};
@@ -138,22 +137,19 @@ impl std::error::Error for DecryptError {}
 pub fn create_key_blob_entry(subscriber_id: &ActorId, period_key: &[u8; 32]) -> KeyBlobEntry {
     let subscriber_x25519 = subscriber_id.to_x25519_public();
 
-    let ephemeral_secret = X25519StaticSecret::random_from_rng(OsRng);
-    let ephemeral_public = X25519PublicKey::from(&ephemeral_secret);
-    let shared = ephemeral_secret.diffie_hellman(&subscriber_x25519);
-
-    let derived_key = blake3::derive_key("fauna.keyblob.v1", shared.as_bytes());
-
-    let cipher = ChaCha20Poly1305::new((&derived_key).into());
-    let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
-    let ciphertext = cipher
-        .encrypt(&nonce, period_key.as_slice())
-        .expect("ChaCha20-Poly1305 encryption should not fail");
-
-    let mut encrypted_key = Vec::with_capacity(32 + 12 + ciphertext.len());
-    encrypted_key.extend_from_slice(ephemeral_public.as_bytes());
-    encrypted_key.extend_from_slice(&nonce);
-    encrypted_key.extend_from_slice(&ciphertext);
+    // The ephemeral secret, then the nonce, from the operating system's
+    // generator — the shared wrap (`crate::keywrap`) takes both from its caller.
+    let mut eph = [0u8; 32];
+    OsRng.fill_bytes(&mut eph);
+    let nonce: [u8; 12] = ChaCha20Poly1305::generate_nonce(&mut OsRng).into();
+    let encrypted_key = crate::keywrap::wrap_key(
+        KEY_BLOB_WRAP_CONTEXT,
+        &subscriber_x25519,
+        period_key,
+        eph,
+        nonce,
+    )
+    .to_vec();
 
     KeyBlobEntry {
         subscriber: *subscriber_id,
@@ -164,6 +160,9 @@ pub fn create_key_blob_entry(subscriber_id: &ActorId, period_key: &[u8; 32]) -> 
     }
 }
 
+/// The context string of the subscription's per-subscriber key wrap.
+pub const KEY_BLOB_WRAP_CONTEXT: &str = "fauna.keyblob.v1";
+
 /// Decrypt a key blob entry using the subscriber's keypair.
 ///
 /// Returns the 32-byte period key.
@@ -171,37 +170,11 @@ pub fn decrypt_key_blob_entry(
     subscriber: &ActorKeypair,
     encrypted_key: &[u8],
 ) -> Result<[u8; 32], DecryptError> {
-    // Minimum: 32 (ephemeral pubkey) + 12 (nonce) + 32 (encrypted key) + 16 (tag)
-    if encrypted_key.len() < 92 {
-        return Err(DecryptError::TooShort);
-    }
-
-    let ephemeral_public = {
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(&encrypted_key[..32]);
-        X25519PublicKey::from(bytes)
-    };
-
-    let nonce_bytes = &encrypted_key[32..44];
-    let ciphertext = &encrypted_key[44..];
-
-    let subscriber_secret = subscriber.to_x25519_secret();
-    let shared = subscriber_secret.diffie_hellman(&ephemeral_public);
-    let derived_key = blake3::derive_key("fauna.keyblob.v1", shared.as_bytes());
-
-    let nonce = Nonce::from_slice(nonce_bytes);
-    let cipher = ChaCha20Poly1305::new((&derived_key).into());
-    let plaintext = cipher
-        .decrypt(nonce, ciphertext)
-        .map_err(|_| DecryptError::AuthenticationFailed)?;
-
-    if plaintext.len() != 32 {
-        return Err(DecryptError::AuthenticationFailed);
-    }
-
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&plaintext);
-    Ok(key)
+    crate::keywrap::open_key(
+        KEY_BLOB_WRAP_CONTEXT,
+        &subscriber.to_x25519_secret(),
+        encrypted_key,
+    )
 }
 
 // ---- Post-quantum (X-Wing) subscription wrap — surface B, slice S4 ----

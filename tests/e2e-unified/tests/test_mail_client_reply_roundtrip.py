@@ -43,6 +43,8 @@ import pytest
 
 from helpers.mail_client_ui import claim_enable_and_ready, deliver_inbound
 from helpers.mail_wire import build_reply_message
+from helpers.nav_tab_click import click_nav_tab
+from helpers.use_case_walk import assert_use_case_walked
 
 # `real_conversations`: windows (and macOS/iOS) start the REAL shared-Rust receive
 # loop only under the session-wide flag this marker sets, and the auto-reply below
@@ -57,6 +59,7 @@ pytestmark = [pytest.mark.tier_3, pytest.mark.real_conversations]
 EXTERNAL_DOMAIN = "external.test"
 
 
+@pytest.mark.use_case("send-first-mail-and-get-reply")
 @pytest.mark.feature("email-in-conversations")
 def test_client_send_then_stub_autoreply_renders_decrypted(app, unclaimed_mail_nest_ui):
 
@@ -104,6 +107,9 @@ def test_client_send_then_stub_autoreply_renders_decrypted(app, unclaimed_mail_n
     nest.stub_mx.on_message = _auto_reply
 
     # ── 7. Compose + send to the external recipient through the conversations UI.
+    # The use case's first step is the tab, by its click (a state write does
+    # not record a gesture).
+    click_nav_tab(app.driver, "conversations-tab", canary="new-conversation-button")
     app.conversations.start_new_conversation(
         recipient, subject=subject, body=f"Outbound {out_nonce} from the Fauna app.\n"
     )
@@ -164,3 +170,32 @@ def test_client_send_then_stub_autoreply_renders_decrypted(app, unclaimed_mail_n
         f"  conversations error: {app.error_text()!r}; {nest.bridge_log_hint()}"
     )
     assert found.rail == "Smtp", f"received mail must land on the Smtp rail; got {found.rail!r}"
+
+    # The person sees the reply among the conversations, opens it and reads it
+    # (`docs/use-cases/send-first-mail-and-get-reply.md`): the row is the
+    # trigger, its click the act, the reply's text the content. The sent
+    # thread is still open, and where it replaces the list (tui, a phone) the
+    # person goes back to the list by the tab first.
+    click_nav_tab(app.driver, "conversations-tab", canary="conversation-item")
+    index = next(i for i, t in enumerate(app.conversations.list_threads())
+                 if t.thread_id == found.thread_id)
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline and app.driver.count("conversation-item") <= index:
+        time.sleep(0.25)
+    assert app.driver.count("conversation-item") > index, (
+        f"the reply's conversation row [{index}] never rendered; rows rendered: "
+        f"{app.driver.count('conversation-item')}"
+    )
+    app.driver.click("conversation-item", index=index)
+    deadline = time.monotonic() + 15.0
+    texts: list = []
+    while time.monotonic() < deadline:
+        texts = app.driver.get_texts("dm-message-text")
+        if any(reply_nonce in (t or "") for t in texts):
+            break
+        time.sleep(0.25)
+    assert any(reply_nonce in (t or "") for t in texts), (
+        f"opening the reply's conversation shows no message carrying {reply_nonce!r}: "
+        f"{texts!r}; conversations error: {app.error_text()!r}"
+    )
+    assert_use_case_walked(app.driver, "send-first-mail-and-get-reply")

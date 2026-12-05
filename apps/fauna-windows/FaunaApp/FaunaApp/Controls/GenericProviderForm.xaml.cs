@@ -2,11 +2,14 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using FaunaApp.Core.Helpers;
+using FaunaApp.Helpers;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using uniffi.fauna_onboarding_machine;
 using Windows.System;
+using Possibility = uniffi.fauna_core.Possibility;
 using S = FaunaApp.Core.Services.Strings;
 
 namespace FaunaApp.Controls;
@@ -20,9 +23,10 @@ namespace FaunaApp.Controls;
 /// and reads current values via <see cref="GetField"/>. A <c>hosted-auth</c>
 /// field (the bundled provider's device flow, onboarding.md § 4) renders as a
 /// Button instead, driven by <see cref="HostedAuthLabel"/>/
-/// <see cref="HostedAuthEnabled"/>/<see cref="HostedAuthRun"/> — repainted per
+/// <see cref="HostedAuthAnswer"/>/<see cref="HostedAuthRun"/> — repainted per
 /// tick via <see cref="RefreshHostedAuthButtons"/>, since this control owns no
-/// tick of its own.
+/// tick of its own. The button is painted from the shared answer
+/// (<see cref="PossibilityPaint"/>), its reason on a line beside it.
 ///
 /// The DNS / VPS pages drive this with their own page-level Verify and
 /// Continue buttons; this control holds only the input rows.
@@ -117,13 +121,18 @@ internal sealed partial class GenericProviderForm : UserControl
         set => SetValue(HostedAuthLabelProperty, value);
     }
 
-    public static readonly DependencyProperty HostedAuthEnabledProperty =
-        DependencyProperty.Register(nameof(HostedAuthEnabled), typeof(Func<string, bool>),
+    public static readonly DependencyProperty HostedAuthAnswerProperty =
+        DependencyProperty.Register(nameof(HostedAuthAnswer), typeof(Func<string, Possibility>),
             typeof(GenericProviderForm), new PropertyMetadata(null));
-    public Func<string, bool>? HostedAuthEnabled
+    /// <summary>The shared answer each <c>hosted-auth</c> button is painted from
+    /// (the onboarding machine's <c>hosted_auth_possibility</c>, or nest_retire's)
+    /// — possible → enabled; blocked → disabled, its reason on the line beside
+    /// the button; absent → not shown (<c>docs/goal/ui/README.md</c> § Offer only
+    /// what is possible, rules 2 and 6). Never a bool re-derived here.</summary>
+    public Func<string, Possibility>? HostedAuthAnswer
     {
-        get => (Func<string, bool>?)GetValue(HostedAuthEnabledProperty);
-        set => SetValue(HostedAuthEnabledProperty, value);
+        get => (Func<string, Possibility>?)GetValue(HostedAuthAnswerProperty);
+        set => SetValue(HostedAuthAnswerProperty, value);
     }
 
     public static readonly DependencyProperty HostedAuthRunProperty =
@@ -144,7 +153,7 @@ internal sealed partial class GenericProviderForm : UserControl
     /// <summary>One button per <c>hosted-auth</c> field this form is
     /// currently showing, for <see cref="RefreshHostedAuthButtons"/>'s
     /// per-tick repaint. Rebuilt alongside the rest of the form.</summary>
-    private readonly Dictionary<string, Button> _hostedAuthButtons = new();
+    private readonly Dictionary<string, (Button Button, TextBlock Reason)> _hostedAuthButtons = new();
 
     public GenericProviderForm()
     {
@@ -163,12 +172,12 @@ internal sealed partial class GenericProviderForm : UserControl
     public void RefreshHostedAuthButtons()
     {
         var label = HostedAuthLabel;
-        var enabled = HostedAuthEnabled;
-        if (label is null && enabled is null) return;
-        foreach (var (fieldId, btn) in _hostedAuthButtons)
+        var answer = HostedAuthAnswer;
+        if (label is null && answer is null) return;
+        foreach (var (fieldId, (btn, reason)) in _hostedAuthButtons)
         {
             if (label is not null) btn.Content = label(fieldId);
-            if (enabled is not null) btn.IsEnabled = enabled(fieldId);
+            if (answer is not null) btn.ApplyPossibility(PossibilityPaint.Of(answer(fieldId)), reason);
         }
     }
 
@@ -260,9 +269,21 @@ internal sealed partial class GenericProviderForm : UserControl
                 var btn = new Button
                 {
                     Content = HostedAuthLabel?.Invoke(fieldId) ?? "",
-                    IsEnabled = HostedAuthEnabled?.Invoke(fieldId) ?? false,
+                    IsEnabled = false,
                 };
                 btn.SetValue(AutomationProperties.AutomationIdProperty, testId);
+                // The blocked answer's reason, within eyeshot of the button
+                // (the windows inline-caption idiom, as DnsConfigView's
+                // provider rows); collapsed while nothing blocks it.
+                var reason = new TextBlock
+                {
+                    FontSize = 11,
+                    Opacity = 0.7,
+                    TextWrapping = TextWrapping.Wrap,
+                    Visibility = Visibility.Collapsed,
+                };
+                if (HostedAuthAnswer is { } answer)
+                    btn.ApplyPossibility(PossibilityPaint.Of(answer(fieldId)), reason);
                 btn.Click += async (_, _) =>
                 {
                     // ONE call for the whole flow. The VM begins the device
@@ -289,8 +310,9 @@ internal sealed partial class GenericProviderForm : UserControl
                 var row = new StackPanel { Spacing = 4 };
                 row.Children.Add(new TextBlock { Text = label });
                 row.Children.Add(btn);
+                row.Children.Add(reason);
                 FieldsPanel.Children.Add(row);
-                _hostedAuthButtons[fieldId] = btn;
+                _hostedAuthButtons[fieldId] = (btn, reason);
                 continue;
             }
 

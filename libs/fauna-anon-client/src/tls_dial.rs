@@ -102,7 +102,34 @@ pub async fn dial_ws_trusted(
     ws_config: WebSocketConfig,
     pin: Option<[u8; 32]>,
 ) -> Result<(TrustedWsStream, Response), tokio_tungstenite::tungstenite::Error> {
-    dial_ws_trusted_observed(request, ws_config, pin).await.0
+    dial_ws_trusted_observed(request, ws_config, pin, None)
+        .await
+        .0
+}
+
+/// A dial's place in the process-wide dial budget, taken AHEAD of the dial so
+/// the caller can read what the dial carries after the wait
+/// ([`take_dial_turn`], [`dial_ws_trusted_with_graduate_retry_in_turn`]).
+///
+/// The wait can be long — once a process has spent its burst every dial to
+/// that nest waits its place in one line, one per refill — and a bearer read
+/// before it may be one the nest has stopped accepting by the time the dial
+/// goes out: after a nest restart the line still holds dials that read the
+/// bearer the nest forgot, while the bearer source already holds the one
+/// minted after the restart (`transport-connection.md` § Connection
+/// lifecycle → *The dial budget*). Only [`take_dial_turn`] makes one, so a
+/// turn is always a place already paid for.
+#[derive(Debug)]
+pub struct DialTurn {
+    nest: String,
+}
+
+/// Wait for a place in the dial budget's line for the nest `uri` names, and
+/// return it to spend on one [`dial_ws_trusted_with_graduate_retry_in_turn`].
+pub async fn take_dial_turn(uri: &tokio_tungstenite::tungstenite::http::Uri) -> DialTurn {
+    let nest = fauna_ws_substrate::dial_budget::nest_key(uri);
+    fauna_ws_substrate::dial_budget::acquire(&nest).await;
+    DialTurn { nest }
 }
 
 /// [`dial_ws_trusted`], also returning the SPKI the served leaf presented on
@@ -116,6 +143,7 @@ async fn dial_ws_trusted_observed(
     request: Request,
     ws_config: WebSocketConfig,
     pin: Option<[u8; 32]>,
+    turn: Option<DialTurn>,
 ) -> (
     Result<(TrustedWsStream, Response), tokio_tungstenite::tungstenite::Error>,
     Option<[u8; 32]>,
@@ -124,9 +152,14 @@ async fn dial_ws_trusted_observed(
     // The process-wide dial budget (`fauna_ws_substrate::dial_budget`): every
     // bearer dial to a nest waits its turn here, and a `429` it earns holds the
     // gate for every other dial to that nest. Taken once for the domain dial
-    // and its hint fallback together: they are one logical dial of one nest.
+    // and its hint fallback together: they are one logical dial of one nest —
+    // unless the caller already took it ([`take_dial_turn`]), to read its
+    // bearer after the wait.
     let budget_key = fauna_ws_substrate::dial_budget::nest_key(request.uri());
-    fauna_ws_substrate::dial_budget::acquire(&budget_key).await;
+    match turn {
+        Some(DialTurn { nest }) => debug_assert_eq!(nest, budget_key, "a turn is one nest's"),
+        None => fauna_ws_substrate::dial_budget::acquire(&budget_key).await,
+    }
     // The reach hint's dial rule, session side (`fauna_ws_substrate::reach_hint`):
     // the domain first, always; the hint only when the domain failed to reach
     // anything; and a domain success spends the hint. The hint request is the
@@ -311,9 +344,30 @@ pub async fn dial_ws_trusted_with_graduate_retry(
     request: Request,
     ws_config: WebSocketConfig,
 ) -> Result<(TrustedWsStream, Response), TrustedDialError> {
+    dial_graduate_retry(request, ws_config, None).await
+}
+
+/// [`dial_ws_trusted_with_graduate_retry`] spending a turn the caller took
+/// first ([`take_dial_turn`]) — so a bearer it read after the wait is the one
+/// the dial presents. The stale-pin retry, a second dial, waits its own turn.
+#[allow(clippy::result_large_err)] // same rationale as `dial_ws_trusted`
+pub async fn dial_ws_trusted_with_graduate_retry_in_turn(
+    turn: DialTurn,
+    request: Request,
+    ws_config: WebSocketConfig,
+) -> Result<(TrustedWsStream, Response), TrustedDialError> {
+    dial_graduate_retry(request, ws_config, Some(turn)).await
+}
+
+#[allow(clippy::result_large_err)] // same rationale as `dial_ws_trusted`
+async fn dial_graduate_retry(
+    request: Request,
+    ws_config: WebSocketConfig,
+    turn: Option<DialTurn>,
+) -> Result<(TrustedWsStream, Response), TrustedDialError> {
     let pin = resolve_graduated_pin(&request);
     let retry_request = is_wss(&request).then(|| clone_request(&request));
-    let (dialed, served) = dial_ws_trusted_observed(request, ws_config, pin).await;
+    let (dialed, served) = dial_ws_trusted_observed(request, ws_config, pin, turn).await;
     match dialed {
         Ok(ok) => Ok(ok),
         Err(first_err) => {

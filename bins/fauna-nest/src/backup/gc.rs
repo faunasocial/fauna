@@ -26,6 +26,10 @@ pub struct PostBodySource<'a> {
 pub struct GcResult {
     pub dry_run: bool,
     pub deleted_blobs: u64,
+    /// Deletion candidates the late-reference journal kept: a reference to
+    /// them was recorded while this sweep ran (`backup-restore.md` § 9 step
+    /// 5b).
+    pub late_references_kept: usize,
     pub deleted_bytes: u64,
     pub live_snapshots: usize,
     pub referenced_manifests: usize,
@@ -292,6 +296,10 @@ async fn do_gc(
         result.expired_custody_generations = expired;
     }
 
+    // 5b's journal opens BEFORE the mark reads its first source, so a
+    // reference either committed before the mark read it or is journaled
+    // (`backup-restore.md` § 9 step 5b).
+    let journal = super::gc_late_refs::LateReferenceJournal::open(db).await?;
     let reach = collect_reachable_hashes(
         db,
         blob_store,
@@ -359,15 +367,19 @@ async fn do_gc(
             "GC fail-closed: undecodable ChunkManifest reference(s) or unreadable post \
              bod(ies) — skipping the delete phase (no blob deleted this run)"
         );
+        journal.close().await?;
         return Ok(result);
     }
 
     do_gc_delete_phase(
         db,
         blob_store,
+        records,
+        encryption_key,
         grace_period_secs,
         dry_run,
         referenced,
+        journal,
         result,
     )
     .await
@@ -461,7 +473,20 @@ pub async fn drop_folder_chunk_bytes(
         let Ok(manifest) = decode_manifest(&raw_bytes, encryption_key) else {
             continue; // a rail blob / non-manifest reference — nothing to walk
         };
-        for key in &manifest.store_keys() {
+        // Through the one walk: a paged root's store keys live in its pages.
+        // The pages themselves are manifest-class blobs the folder keeps (they
+        // ARE its metadata), so only the store keys are candidates. A page
+        // that cannot be walked drops nothing rather than a drop computed from
+        // an incomplete key set.
+        let src = crate::manifest_walk::StorePages {
+            store: blob_store,
+            at_rest_key: encryption_key,
+        };
+        let keys = crate::manifest_walk::store_keys(&manifest, &src)
+            .await
+            .map_err(|e| anyhow::anyhow!("residency drop fail-closed: {e} — nothing deleted"))?
+            .store_keys;
+        for key in &keys {
             let digest = key.digest().to_vec();
             if !reach.referenced.contains(&digest) {
                 candidates.insert(digest);
@@ -913,6 +938,39 @@ pub(crate) async fn collect_reachable_hashes(
     // Pin the metadata-only folders' manifests WITHOUT chunk-walking them —
     // the residency partition above. A hash also referenced by a full source
     // is in `classified` too and walks through that source.
+    //
+    // A paged root's PAGES are part of the manifest the folder keeps, so they
+    // are pinned beside it — from the page list the root itself carries, with
+    // no page fetched and no store key walked. A root that cannot be read
+    // this run fail-closes (its pages might otherwise be swept from under
+    // kept metadata); bytes that do not decode as a manifest name no page.
+    for mh in meta_pin_only_sync.iter().chain(&meta_pin_only_snapshots) {
+        let Ok(hash_arr) = <[u8; 32]>::try_from(mh.as_slice()) else {
+            continue;
+        };
+        match blob_store
+            .get(&ContentHash::from_digest_raw(hash_arr))
+            .await
+        {
+            Ok(Some(raw)) => {
+                if let Ok(manifest) = decode_manifest(&raw, encryption_key) {
+                    for page in manifest.pages.iter().flatten() {
+                        referenced.insert(page.hash.digest().to_vec());
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                manifest_decode_failures += 1;
+                tracing::error!(
+                    manifest = hex::encode(hash_arr),
+                    error = %e,
+                    "failed to read a metadata-only folder's manifest during GC — a paged \
+                     root's pages cannot be pinned; this run's sweep will be skipped"
+                );
+            }
+        }
+    }
     referenced.extend(meta_pin_only_sync);
     referenced.extend(meta_pin_only_snapshots);
     referenced.extend(meta_pin_only_thumbnails);
@@ -1042,8 +1100,43 @@ pub(crate) async fn collect_reachable_hashes(
                             // delete it (data loss). `store_keys()` is the plaintext
                             // hash for unencrypted chunks, the ciphertext hash for
                             // encrypted ones.
-                            for ch in &manifest.store_keys() {
-                                referenced.insert(ch.digest().to_vec());
+                            //
+                            // Through the one walk (`file-sync.md` § Paged
+                            // manifests): a paged root's page blobs join the
+                            // referenced set and so does every store key its
+                            // pages name (`backup-restore.md` § 9 step 4). An
+                            // absent or corrupt page is an unresolved
+                            // reference — its chunks cannot be enumerated, so
+                            // this run fail-closes exactly as for a corrupt
+                            // manifest, never sweeps past it. (The root door
+                            // admits a root only with its pages at rest, so
+                            // only at-rest corruption reaches this arm.)
+                            let src = crate::manifest_walk::StorePages {
+                                store: blob_store,
+                                at_rest_key: encryption_key,
+                            };
+                            match crate::manifest_walk::store_keys(&manifest, &src).await {
+                                Ok(keys) => {
+                                    for h in keys.page_hashes.iter().chain(&keys.store_keys) {
+                                        referenced.insert(h.digest().to_vec());
+                                    }
+                                }
+                                Err(e) => {
+                                    manifest_decode_failures += 1;
+                                    let detail = match &e {
+                                        crate::manifest_walk::WalkError::Source(s) => {
+                                            format!("{e}: {s:#}")
+                                        }
+                                        _ => e.to_string(),
+                                    };
+                                    tracing::error!(
+                                        manifest = hex::encode(hash_arr),
+                                        error = %detail,
+                                        "a paged manifest root's pages cannot be walked — an \
+                                         absent or corrupt page; its chunks cannot be \
+                                         enumerated and this run's sweep will be skipped"
+                                    );
+                                }
                             }
                         }
                         // The bytes are hash-intact under their content address
@@ -1162,15 +1255,120 @@ pub(crate) async fn collect_reachable_hashes(
     })
 }
 
+/// How many times the delete phase drains a non-empty late-reference journal
+/// before it stops deleting for the run (step 5b). Each drain resolves what
+/// landed since the last, so only a reference stream outrunning the deletes
+/// reaches it — and stopping is the safe direction.
+const LATE_REFERENCE_MAX_DRAINS: usize = 10_000;
+
+/// Step 5b: every blob the references journaled mid-sweep name — the hashes
+/// themselves, the blobs inside a journaled post or profile, and a journaled
+/// manifest's pages and chunk store keys (walked as step 4 walks, over-pinning
+/// a metadata-only folder's chunks for one cycle, the safe direction). `None`
+/// when a post body or a manifest cannot be read: what it names cannot be
+/// enumerated, so the run deletes nothing more, as step 6 fail-closes.
+async fn resolve_late_references(
+    db: &Arc<CacheDb>,
+    blob_store: &Arc<dyn BlobStoreBackend>,
+    records: PostBodySource<'_>,
+    encryption_key: Option<&fauna_core::crypto::BackupKey>,
+    late: super::gc_late_refs::LateRefs,
+    result: &mut GcResult,
+) -> Result<Option<HashSet<[u8; 32]>>> {
+    let mut kept = late.hashes;
+    for (id, schema, payload) in &late.records {
+        if schema.starts_with("post/") {
+            match crate::segments::post::load_post_body(records.segments, db, id).await {
+                Ok(Some(body)) => {
+                    if let Some(post) = crate::db::posts::decode_stored_post(&body) {
+                        kept.extend(post.blob_refs().iter().map(|h| h.digest()));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    result.record_read_failures += 1;
+                    tracing::error!(
+                        post = hex::encode(id),
+                        error = %e,
+                        "failed to READ a post stored during GC — its blobs cannot be \
+                         enumerated; deleting nothing more this run"
+                    );
+                    return Ok(None);
+                }
+            }
+        } else if schema == "profile"
+            && let Ok((profile, _)) = fauna_core::encoding::decode_profile(payload)
+        {
+            kept.extend(
+                profile
+                    .avatar
+                    .into_iter()
+                    .chain(profile.banner)
+                    .map(|h| h.digest()),
+            );
+        }
+    }
+    let named: Vec<[u8; 32]> = kept.iter().copied().collect();
+    for h in named {
+        let is_manifest = db
+            .get_blob_metadata(&h)
+            .await?
+            .is_some_and(|meta| meta.content_type == "manifest");
+        if !is_manifest {
+            continue;
+        }
+        let walked = match blob_store.get(&ContentHash::from_digest_raw(h)).await {
+            Ok(None) => continue,
+            Ok(Some(raw)) => match decode_manifest(&raw, encryption_key) {
+                Ok(manifest) => {
+                    let src = crate::manifest_walk::StorePages {
+                        store: blob_store,
+                        at_rest_key: encryption_key,
+                    };
+                    crate::manifest_walk::store_keys(&manifest, &src)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match walked {
+            Ok(keys) => kept.extend(
+                keys.page_hashes
+                    .iter()
+                    .chain(&keys.store_keys)
+                    .map(|k| k.digest()),
+            ),
+            Err(e) => {
+                result.manifest_decode_failures += 1;
+                tracing::error!(
+                    manifest = hex::encode(h),
+                    error = %e,
+                    "failed to walk a manifest recorded during GC — its chunks cannot be \
+                     enumerated; deleting nothing more this run"
+                );
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(kept))
+}
+
 /// Steps 4–7 of the GC: sweep every `blob_metadata` hash not in `referenced`
-/// (respecting the creation-grace window), delete from the store, then drop
-/// the metadata of what was actually removed.
+/// (respecting the creation-grace window) and not named by a reference that
+/// landed while the sweep ran (step 5b, `journal`), deleting each from the
+/// store and then its metadata.
+#[allow(clippy::too_many_arguments)]
 async fn do_gc_delete_phase(
     db: &Arc<CacheDb>,
     blob_store: &Arc<dyn BlobStoreBackend>,
+    records: PostBodySource<'_>,
+    encryption_key: Option<&fauna_core::crypto::BackupKey>,
     grace_period_secs: i64,
     dry_run: bool,
     referenced: HashSet<Vec<u8>>,
+    journal: super::gc_late_refs::LateReferenceJournal,
     mut result: GcResult,
 ) -> Result<GcResult> {
     // 4. Get all blobs in blob_metadata
@@ -1181,8 +1379,7 @@ async fn do_gc_delete_phase(
 
     // 5. Find unreferenced blobs (respecting grace period)
     let grace_cutoff = crate::db::now_epoch_secs() - grace_period_secs;
-    let mut to_delete: Vec<Vec<u8>> = Vec::new();
-    let mut to_delete_bytes: u64 = 0;
+    let mut to_delete: Vec<([u8; 32], u64)> = Vec::new();
 
     for blob_hash in &all_blobs {
         if !referenced.contains(blob_hash)
@@ -1194,8 +1391,7 @@ async fn do_gc_delete_phase(
                         result.skipped_grace_period += 1;
                         continue;
                     }
-                    to_delete_bytes += meta.size_bytes as u64;
-                    to_delete.push(blob_hash.clone());
+                    to_delete.push((hash_arr, meta.size_bytes as u64));
                 }
                 Ok(None) => {
                     tracing::debug!(
@@ -1214,35 +1410,82 @@ async fn do_gc_delete_phase(
         }
     }
 
-    if dry_run {
-        // In dry-run mode, report what would be deleted without actually deleting
-        result.deleted_blobs = to_delete.len() as u64;
-        result.deleted_bytes = to_delete_bytes;
-    } else {
-        // 6. Delete unreferenced blobs from store, tracking successes
-        let mut successfully_deleted: Vec<Vec<u8>> = Vec::new();
-        for hash_bytes in &to_delete {
-            if let Ok(hash_arr) = <[u8; 32]>::try_from(hash_bytes.as_slice()) {
-                let hash = ContentHash::from_digest_raw(hash_arr);
-                match blob_store.delete(&hash).await {
-                    Ok(()) => {
-                        successfully_deleted.push(hash_bytes.clone());
-                    }
-                    Err(e) => {
-                        tracing::warn!("failed to delete blob {}: {e}", hex::encode(hash_arr));
-                    }
-                }
+    // 5b. Keep what a reference landing mid-sweep names. Drain the journal,
+    // resolve what it holds to blobs (a record's blobs, a manifest's chunks)
+    // and drop those from the candidates; each blob is then deleted in the
+    // same hold of the one connection as a drain that found nothing, so a
+    // reference committed before a blob's delete always keeps it.
+    let mut late = journal.drain().await?;
+    let mut drains = 0usize;
+    let mut next = 0usize;
+    let mut deleted_blobs = 0u64;
+    let mut deleted_bytes = 0u64;
+    loop {
+        if !late.is_empty() {
+            drains += 1;
+            let kept = if drains > LATE_REFERENCE_MAX_DRAINS {
+                tracing::error!(
+                    drains,
+                    "GC: references kept landing through the whole delete phase — \
+                     deleting nothing more this run"
+                );
+                None
+            } else {
+                resolve_late_references(
+                    db,
+                    blob_store,
+                    records,
+                    encryption_key,
+                    std::mem::take(&mut late),
+                    &mut result,
+                )
+                .await?
+            };
+            let Some(kept) = kept else {
+                journal.close().await?;
+                result.deleted_blobs = deleted_blobs;
+                result.deleted_bytes = deleted_bytes;
+                return Ok(result);
+            };
+            let before = to_delete.len();
+            let rest = to_delete.split_off(next);
+            to_delete.extend(rest.into_iter().filter(|(h, _)| !kept.contains(h)));
+            result.late_references_kept += before - to_delete.len();
+        }
+        let Some(&(hash_arr, size)) = to_delete.get(next) else {
+            break;
+        };
+        let conn = db.conn().await;
+        late = journal.drain_on(&conn)?;
+        if !late.is_empty() {
+            continue;
+        }
+        next += 1;
+        if dry_run {
+            // Report what would be deleted without deleting.
+            deleted_blobs += 1;
+            deleted_bytes += size;
+            continue;
+        }
+        // 6. Delete the bytes, then (7.) the metadata of what was actually
+        // removed — inside the same hold, so nothing records a reference to
+        // the blob between the drain above and its delete.
+        let hash = ContentHash::from_digest_raw(hash_arr);
+        match blob_store.delete(&hash).await {
+            Ok(()) => {
+                deleted_blobs +=
+                    crate::db::blobs::delete_blob_metadata_rows(&conn, &[hash_arr.to_vec()])
+                        .context("deleting blob metadata")?;
+                deleted_bytes += size;
+            }
+            Err(e) => {
+                tracing::warn!("failed to delete blob {}: {e}", hex::encode(hash_arr));
             }
         }
-
-        // 7. Only delete metadata for blobs we actually removed from the store
-        let deleted = db
-            .delete_blob_metadata_batch(&successfully_deleted)
-            .await
-            .context("deleting blob metadata")?;
-        result.deleted_blobs = deleted;
-        result.deleted_bytes = to_delete_bytes;
     }
+    journal.close().await?;
+    result.deleted_blobs = deleted_blobs;
+    result.deleted_bytes = deleted_bytes;
 
     tracing::info!(
         live_snapshots = result.live_snapshots,
@@ -2397,6 +2640,7 @@ mod tests {
             stored_hashes: None,
             sealed_hashes: None,
             min_reader: None,
+            pages: None,
         };
         let manifest_bytes = fauna_core::encoding::canonical_encode(&manifest).unwrap();
         let manifest_hash = ContentHash::of_raw(&manifest_bytes);
@@ -2478,6 +2722,7 @@ mod tests {
             stored_hashes: None,
             sealed_hashes: None,
             min_reader: None,
+            pages: None,
         };
         let bytes = fauna_core::encoding::canonical_encode(&manifest).unwrap();
         let manifest_hash = ContentHash::of_raw(&bytes);
@@ -3010,6 +3255,7 @@ mod tests {
             stored_hashes: None,
             sealed_hashes: None,
             min_reader: None,
+            pages: None,
         };
         let manifest_bytes = fauna_core::encoding::canonical_encode(&manifest).unwrap();
         let manifest_hash = ContentHash::of_raw(&manifest_bytes);
@@ -3298,6 +3544,7 @@ mod tests {
             stored_hashes: None,
             sealed_hashes: None,
             min_reader: None,
+            pages: None,
         };
         let manifest_bytes = fauna_core::encoding::canonical_encode(&manifest).unwrap();
         let manifest_compressed = fauna_core::compress::compress_chunk(&manifest_bytes);
@@ -3425,6 +3672,7 @@ mod tests {
                 stored_hashes: None,
                 sealed_hashes: None,
                 min_reader: None,
+                pages: None,
             };
             let bytes = fauna_core::encoding::canonical_encode(&manifest).unwrap();
             let hash = ContentHash::of_raw(&bytes);
@@ -3745,5 +3993,428 @@ mod tests {
             !excluded.referenced.contains(full_thumb.digest().as_slice()),
             "an excluded set's thumbnail pins nothing, exactly as its manifests pin nothing"
         );
+    }
+
+    // ── paged manifests (`backup-restore.md` § 9 step 4) ──────────────────
+
+    /// A paged file recorded in `folder` under `name`, seeded through the
+    /// shared fixture (small paging rule, every blob with its metadata row).
+    async fn record_paged_file(
+        db: &Arc<CacheDb>,
+        store: &Arc<dyn BlobStoreBackend>,
+        owner: &[u8; 32],
+        folder_id: i64,
+        name: &str,
+        seed: u8,
+    ) -> crate::manifest_walk::tests::PagedFile {
+        let content: Vec<u8> = (0..240u32)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+            .collect();
+        let file =
+            crate::manifest_walk::tests::seed_paged_file(store, Some(db), None, &content, 16, None)
+                .await;
+        let ph: [u8; 32] = *blake3::hash(name.as_bytes()).as_bytes();
+        db.record_sync_change(
+            owner,
+            &ph,
+            Some(&file.root.digest()),
+            content.len() as i64,
+            "modify",
+            Some(folder_id),
+            None,
+            Some(name),
+        )
+        .await
+        .unwrap();
+        file
+    }
+
+    /// A live change record naming a paged root keeps the root, every page
+    /// and every chunk the pages name; once the record is superseded past
+    /// grace, the root, its pages and its exclusive chunks are reclaimed.
+    #[tokio::test]
+    async fn gc_keeps_a_live_paged_root_whole_and_reclaims_it_once_superseded() {
+        let db = Arc::new(CacheDb::open_in_memory().unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn BlobStoreBackend> = Arc::new(DiskBlobStore::new(tmp.path()).unwrap());
+        let (_segs_dir, segs) = post_segments();
+        let owner = [0x61u8; 32];
+        db.create_folder("paged", &owner).await.unwrap();
+        let fs = db.get_folder("paged").await.unwrap().unwrap();
+
+        let old = record_paged_file(&db, &store, &owner, fs.id, "big.img", 1).await;
+        let all_old: Vec<ContentHash> = std::iter::once(old.root)
+            .chain(old.pages.iter().copied())
+            .chain(old.chunks.iter().copied())
+            .collect();
+
+        let kept = garbage_collect(&db, &store, records(&segs), 0, None, false)
+            .await
+            .unwrap();
+        assert_eq!(kept.manifest_decode_failures, 0);
+        assert_eq!(
+            kept.deleted_blobs, 0,
+            "a live root keeps everything it names"
+        );
+        for h in &all_old {
+            assert!(store.exists(h).await.unwrap(), "{h:?} kept");
+        }
+
+        let new = record_paged_file(&db, &store, &owner, fs.id, "big.img", 2).await;
+        let ph: [u8; 32] = *blake3::hash(b"big.img").as_bytes();
+        db.supersede_sync_changes_for_path(
+            fs.id,
+            &ph,
+            &new.root.digest(),
+            Some(&old.root.digest()),
+        )
+        .await
+        .unwrap();
+        let reclaimed = garbage_collect(&db, &store, records(&segs), 0, None, false)
+            .await
+            .unwrap();
+        assert_eq!(reclaimed.manifest_decode_failures, 0);
+        let shared: HashSet<ContentHash> = new.chunks.iter().copied().collect();
+        for h in &all_old {
+            assert_eq!(
+                store.exists(h).await.unwrap(),
+                shared.contains(h),
+                "{h:?}: the superseded root, its pages and its exclusive chunks are reclaimed"
+            );
+        }
+        for h in std::iter::once(&new.root)
+            .chain(&new.pages)
+            .chain(&new.chunks)
+        {
+            assert!(store.exists(h).await.unwrap(), "the head file survives");
+        }
+    }
+
+    /// An absent or corrupt page is an unresolved reference: the run deletes
+    /// nothing at all — not even an unrelated orphan — rather than sweep the
+    /// chunks it could not enumerate.
+    #[tokio::test]
+    async fn gc_fails_closed_on_a_missing_or_corrupt_page() {
+        for corrupt in [false, true] {
+            let db = Arc::new(CacheDb::open_in_memory().unwrap());
+            let tmp = tempfile::tempdir().unwrap();
+            let store: Arc<dyn BlobStoreBackend> =
+                Arc::new(DiskBlobStore::new(tmp.path()).unwrap());
+            let (_segs_dir, segs) = post_segments();
+            let owner = [0x62u8; 32];
+            db.create_folder("paged", &owner).await.unwrap();
+            let fs = db.get_folder("paged").await.unwrap().unwrap();
+            let file = record_paged_file(&db, &store, &owner, fs.id, "big.img", 3).await;
+            let orphan = ContentHash::from_digest_raw([0xB7u8; 32]);
+            store.put(&orphan, b"orphan").await.unwrap();
+            db.put_blob_metadata(&orphan.digest(), 6, "chunk", None, None)
+                .await
+                .unwrap();
+
+            // The store is first-writer-wins: corrupting a page is a delete
+            // and a write of other bytes under its address.
+            store.delete(&file.pages[1]).await.unwrap();
+            if corrupt {
+                let junk = crate::backup::encode_blob(b"not this page", None, false).unwrap();
+                store.put(&file.pages[1], &junk).await.unwrap();
+            }
+            let result = garbage_collect(&db, &store, records(&segs), 0, None, false)
+                .await
+                .unwrap();
+            assert!(result.manifest_decode_failures > 0, "corrupt={corrupt}");
+            assert_eq!(
+                result.deleted_blobs, 0,
+                "corrupt={corrupt}: nothing deleted"
+            );
+            assert!(store.exists(&orphan).await.unwrap());
+            for h in &file.chunks {
+                assert!(store.exists(h).await.unwrap());
+            }
+        }
+    }
+
+    /// A metadata-only folder keeps its manifests whole — a paged root's
+    /// pages are part of what it keeps — while none of its chunks is reached.
+    #[tokio::test]
+    async fn gc_pins_a_metadata_only_folders_root_pages_but_not_its_chunks() {
+        let db = Arc::new(CacheDb::open_in_memory().unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn BlobStoreBackend> = Arc::new(DiskBlobStore::new(tmp.path()).unwrap());
+        let (_segs_dir, segs) = post_segments();
+        let owner = [0x63u8; 32];
+        db.create_folder("meta", &owner).await.unwrap();
+        let fs = db.get_folder("meta").await.unwrap().unwrap();
+        let file = record_paged_file(&db, &store, &owner, fs.id, "big.img", 4).await;
+        assert!(
+            db.update_folder_for_user(
+                "meta",
+                &owner,
+                crate::db::FolderUpdate {
+                    residency: Some(Some("metadata_only")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+        );
+
+        let reach = collect_reachable_hashes(&db, &store, records(&segs), 0, None, &[])
+            .await
+            .unwrap();
+        assert!(reach.referenced.contains(file.root.digest().as_slice()));
+        for p in &file.pages {
+            assert!(
+                reach.referenced.contains(p.digest().as_slice()),
+                "page pinned"
+            );
+        }
+        for c in &file.chunks {
+            assert!(
+                !reach.referenced.contains(c.digest().as_slice()),
+                "chunk not reached"
+            );
+        }
+    }
+
+    /// The upload→record race at zero grace (`backup-restore.md` § 9 step 5b,
+    /// 0.1.7 reds 67-68): the `__index` rail uploads bytes first (`PUT
+    /// /api/v1/blob/{cid}` writes the `blob_metadata` row) and records the
+    /// reference second (`fauna.index.record`). A sweep whose mark ran
+    /// between the two and whose delete phase ran after deleted bytes a live
+    /// `__index` row named. The reference landing mid-sweep must win.
+    #[tokio::test]
+    async fn gc_keeps_an_index_blob_whose_reference_lands_between_mark_and_delete() {
+        let db = Arc::new(CacheDb::open_in_memory().unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(DiskBlobStore::new(tmp.path()).unwrap());
+        let dyn_store: Arc<dyn BlobStoreBackend> = store.clone();
+        let (_segs_dir, segs) = post_segments();
+        let actor = [0x71u8; 32];
+
+        // The upload half: bytes + metadata, nothing names them yet. A control
+        // orphan uploaded the same instant: grace 0 still reclaims it.
+        let seg = put_blob(&db, &store, b"sealed index segment bytes").await;
+        let orphan = put_blob(&db, &store, b"an upload nothing ever names").await;
+
+        // The sweep's mark runs before the reference lands …
+        let journal = super::super::gc_late_refs::LateReferenceJournal::open(&db)
+            .await
+            .unwrap();
+        let reach = collect_reachable_hashes(&db, &dyn_store, records(&segs), 0, None, &[])
+            .await
+            .unwrap();
+        assert!(!reach.referenced.contains(seg.digest().as_slice()));
+        // … the record half lands mid-sweep …
+        db.record_index_blob_change(&actor, "seg/000001", &seg.digest(), 26)
+            .await
+            .unwrap();
+        // … and the delete phase runs at grace 0.
+        let result = do_gc_delete_phase(
+            &db,
+            &dyn_store,
+            records(&segs),
+            None,
+            0,
+            false,
+            reach.referenced,
+            journal,
+            GcResult::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            store.exists(&seg).await.unwrap(),
+            "a reference recorded during the sweep must keep its bytes"
+        );
+        assert!(db.get_blob_metadata(&seg.digest()).await.unwrap().is_some());
+        assert_eq!(result.late_references_kept, 1, "{result:?}");
+        assert!(
+            !store.exists(&orphan).await.unwrap(),
+            "the zero-grace sweep still reclaims what nothing names"
+        );
+        assert_eq!(result.deleted_blobs, 1, "{result:?}");
+
+        // The journal closed with the sweep: the next sweep's own mark pins
+        // the recorded blob, and the connection carries no leftover trigger.
+        let after = garbage_collect(&db, &dyn_store, records(&segs), 0, None, false)
+            .await
+            .unwrap();
+        assert_eq!(after.deleted_blobs, 0, "{after:?}");
+        assert_eq!(after.late_references_kept, 0);
+        assert!(store.exists(&seg).await.unwrap());
+        let conn = db.conn().await;
+        let leftovers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE name LIKE 'gc_late_refs_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            leftovers, 0,
+            "every journal object is dropped at the sweep's end"
+        );
+    }
+
+    /// The composer's twin of the race above: a photo uploaded, then the post
+    /// naming it stored while the sweep runs. The post's blobs are inside its
+    /// body, so the late-reference pass reads the post the journal names.
+    #[tokio::test]
+    async fn gc_keeps_a_photo_whose_post_lands_between_mark_and_delete() {
+        let db = Arc::new(CacheDb::open_in_memory().unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(DiskBlobStore::new(tmp.path()).unwrap());
+        let dyn_store: Arc<dyn BlobStoreBackend> = store.clone();
+        let (_segs_dir, segs) = post_segments();
+
+        let photo = put_blob(&db, &store, b"a photo attached at submit").await;
+        let thumb = put_blob(&db, &store, b"its thumbnail").await;
+
+        let journal = super::super::gc_late_refs::LateReferenceJournal::open(&db)
+            .await
+            .unwrap();
+        let reach = collect_reachable_hashes(&db, &dyn_store, records(&segs), 0, None, &[])
+            .await
+            .unwrap();
+        seed_post(
+            &db,
+            &segs,
+            &post_with_body(0x72, photo_body(photo, Some(thumb))),
+        )
+        .await;
+
+        let result = do_gc_delete_phase(
+            &db,
+            &dyn_store,
+            records(&segs),
+            None,
+            0,
+            false,
+            reach.referenced,
+            journal,
+            GcResult::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            store.exists(&photo).await.unwrap(),
+            "the post's photo survives"
+        );
+        assert!(store.exists(&thumb).await.unwrap(), "and its thumbnail");
+        assert_eq!(result.deleted_blobs, 0, "{result:?}");
+        assert_eq!(result.late_references_kept, 2, "{result:?}");
+    }
+
+    /// A file-sync manifest recorded mid-sweep keeps its manifest blob AND
+    /// the chunk only it names: the journal sees the `sync_changes` row's
+    /// manifest hash, and the pass walks that manifest as the mark does.
+    #[tokio::test]
+    async fn gc_keeps_a_manifests_chunks_when_its_change_lands_between_mark_and_delete() {
+        let db = Arc::new(CacheDb::open_in_memory().unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(DiskBlobStore::new(tmp.path()).unwrap());
+        let dyn_store: Arc<dyn BlobStoreBackend> = store.clone();
+        let (_segs_dir, segs) = post_segments();
+        let actor = [0x73u8; 32];
+        db.create_folder("late", &actor).await.unwrap();
+        let fs = db.get_folder("late").await.unwrap().unwrap();
+
+        let chunk = ContentHash::of_raw(b"file chunk");
+        store.put(&chunk, b"file chunk").await.unwrap();
+        db.put_blob_metadata(&chunk.digest(), 10, "chunk", None, None)
+            .await
+            .unwrap();
+        let manifest = fauna_core::chunk::ChunkManifest {
+            file_hash: ContentHash::of_raw(b"file"),
+            total_size: 10,
+            chunk_hashes: vec![chunk],
+            chunk_sizes: vec![10],
+            stored_hashes: None,
+            sealed_hashes: None,
+            min_reader: None,
+            pages: None,
+        };
+        let manifest_bytes = fauna_core::encoding::canonical_encode(&manifest).unwrap();
+        let manifest_hash = ContentHash::of_raw(&manifest_bytes);
+        store.put(&manifest_hash, &manifest_bytes).await.unwrap();
+        db.put_blob_metadata(
+            &manifest_hash.digest(),
+            manifest_bytes.len() as i64,
+            "manifest",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let journal = super::super::gc_late_refs::LateReferenceJournal::open(&db)
+            .await
+            .unwrap();
+        let reach = collect_reachable_hashes(&db, &dyn_store, records(&segs), 0, None, &[])
+            .await
+            .unwrap();
+        assert!(!reach.referenced.contains(chunk.digest().as_slice()));
+        db.record_sync_change(
+            &actor,
+            &fauna_core::sync::path_hash("f.txt"),
+            Some(&manifest_hash.digest()),
+            10,
+            "create",
+            Some(fs.id),
+            None,
+            Some("f.txt"),
+        )
+        .await
+        .unwrap();
+
+        let result = do_gc_delete_phase(
+            &db,
+            &dyn_store,
+            records(&segs),
+            None,
+            0,
+            false,
+            reach.referenced,
+            journal,
+            GcResult::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            store.exists(&manifest_hash).await.unwrap(),
+            "the manifest survives"
+        );
+        assert!(
+            store.exists(&chunk).await.unwrap(),
+            "and the chunk only it names"
+        );
+        assert_eq!(result.deleted_blobs, 0, "{result:?}");
+    }
+
+    /// A sweep dropped with its journal open (cancelled mid-walk, as the
+    /// dispatcher does on a timeout) leaves no trigger journaling behind it.
+    #[tokio::test]
+    async fn a_dropped_late_reference_journal_closes_itself() {
+        let db = Arc::new(CacheDb::open_in_memory().unwrap());
+        let journal = super::super::gc_late_refs::LateReferenceJournal::open(&db)
+            .await
+            .unwrap();
+        drop(journal);
+        let mut left = i64::MAX;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            let conn = db.conn().await;
+            left = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_temp_master WHERE name LIKE 'gc_late_refs_%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if left == 0 {
+                break;
+            }
+        }
+        assert_eq!(left, 0, "the dropped journal's triggers and table are gone");
     }
 }

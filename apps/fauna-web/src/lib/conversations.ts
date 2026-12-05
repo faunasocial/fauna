@@ -54,6 +54,7 @@ import {
   signedInIdentity,
 } from './store';
 import { guardSingletonBuild } from './singleton-build';
+import { RestoreTails } from './restore-tail';
 import { StageOneSlot, type StageOneEntry } from './stage-one';
 import { registerActorScopedReset, sameActorSince } from './actorScope';
 import { accountsList, accountsTabSessionMaterial } from './accounts';
@@ -108,6 +109,7 @@ import {
   stopAccountRuntime,
 } from './account-runtime';
 import { runAtLaterEdge } from './launch-pass';
+import { countedFace, trackRpc } from './rpc-in-flight';
 import { wireArchiveLinks } from './archive-links';
 
 /** A row mirroring the manager snapshot's `ThreadSummary`, in the shape the e2e
@@ -171,6 +173,10 @@ export const unopenableMailCount: Writable<number> = writable(0);
 
 let manager: WasmConversationsManager | null = null;
 let managerPromise: Promise<WasmConversationsManager> | null = null;
+
+/** Each build's restore tail (`#lib/restore-tail`): the MLS restore and the
+ *  passes ordered after it, which the build starts and does not await. */
+const restoreTails = new RestoreTails<WasmConversationsManager>();
 
 /** The conversations build's STAGE ONE, one account at a time
  *  (`account-client-lifecycle.md` § The client-side lifecycle → *The trigger
@@ -285,6 +291,8 @@ function selfAddressFor(id: { handle?: string; domain?: string }): string {
  *  the engine can actually confirm the join). Never build here — `null` is the
  *  honest answer, and the next 15s refresh re-asks. */
 export function conversationsManagerIfReady(): WasmConversationsManager | null {
+  // The same counted face in a test build as `getConversationsManager`'s.
+  if (__FAUNA_E2E_AUTOMATION__ && manager) return countedFace(manager);
   return manager;
 }
 
@@ -353,7 +361,8 @@ function noteContactsRevision(): void {
  *  seams wait out the start themselves, and a tab that does not hold the
  *  MLS-writing role (the build refuses) simply stays without a runtime. */
 function ensureAccountRuntime(): void {
-  getConversationsManager().catch(() => {});
+  // Uncounted (`getConversationsManager` says why): no gesture awaits it.
+  buildConversationsManager().catch(() => {});
 }
 
 // A page mounts before `startReceivePoll` first runs, so a port call can be
@@ -471,7 +480,192 @@ async function buildStageOne(
   return built;
 }
 
+/** The conversations manager, for a caller that awaits it on a user's behalf
+ *  — a page, a handler, a one-shot wrapper below. In a test build the await
+ *  and every promise a method of the returned manager hands back are counted
+ *  as in flight for the e2e barrier (`#lib/rpc-in-flight`): a handler that
+ *  awaits the manager paints its outcome only once that work settles, and the
+ *  work reaches the nest through wasm, never through `#lib/rpc`'s counted
+ *  `call` (the web actuation sweep's `nostr-link-button` settle race,
+ *  2026-11-20). The session-long loops — the receive poll and the account
+ *  runtime's start — use `buildConversationsManager` and the raw `manager`
+ *  instead, as `#lib/rpc`'s `callLoop` keeps the critical-alert sweep out: a
+ *  counted loop would hold every barrier to its bound. A production build
+ *  hands back the manager itself. */
 export function getConversationsManager(): Promise<WasmConversationsManager> {
+  if (!__FAUNA_E2E_AUTOMATION__) return buildRestoredConversationsManager();
+  return trackRpc(() => buildRestoredConversationsManager()).then((m) => countedFace(m));
+}
+
+/** The build, then its restore tail: what every on-behalf caller is handed, so
+ *  a send, a folder write or a key-package mint never seals on — or mints into
+ *  — an engine whose replica has not been restored yet (`devices.md`
+ *  § Cross-device MLS group-state sync, §5: a late restore clobbers
+ *  post-launch engine state). While the replica read stays cut off the caller
+ *  waits, as it waited on the build before the restore left it; the offline
+ *  outbox's own sealing send answers retry instead
+ *  (`WebMlsIntentSender::restore_settled`). */
+function buildRestoredConversationsManager(): Promise<WasmConversationsManager> {
+  return buildConversationsManager().then(async (m) => {
+    await restoreTails.wait(m);
+    // An actor switch or a memo clear inside the wait retired this build
+    // (its tail returned, or its waiters were let go): never hand the
+    // departing engine on — the rejection the build itself gave before the
+    // restore left it.
+    if (manager !== m) {
+      throw new Error('conversations manager: superseded mid-restore (actor switch or retired build)');
+    }
+    return m;
+  });
+}
+
+/** The restore tail of one conversations build (`#lib/restore-tail`): what the
+ *  build used to await after installing its manager, in the same order. It
+ *  works on `built` alone and re-checks `stillOurs` before each pass — a
+ *  superseded build's tail returns instead of writing MLS state over its
+ *  replacement's; the one call already in flight cannot be stopped.
+ *
+ *  Cross-device MLS group-state sync (devices.md § Cross-device MLS group-state
+ *  sync): restore the openMLS `provider` + per-channel `history/<ch>` replicas and
+ *  wire the device-owned-epoch gate/cursor BEFORE the first `pollConversations` —
+ *  `startReceivePoll` waits on this tail before its first cycle, and the MLS pass
+ *  (`pollFaunaMlsOnce`) skips while it is pending, so a push or reconnect wake
+ *  cannot run it early either. So a second browser (same secret, empty local
+ *  engine) reads its OWN pre-existing conversation history — which log replay can
+ *  never reconstruct (own-leaf messages are not sender-decryptable) — and resumes
+ *  each channel from its restored watermark. The wasm restore retries a transport
+ *  fault with backoff, indefinitely (the *launch resilience* status entry), which
+ *  is why this runs off the build: under the build it met the 45 s settle
+ *  deadline, and a launch outage longer than that killed the build. A permanent
+ *  failure is logged + swallowed, leaving the tab single-device; the wasm save
+ *  gate stays closed until a restore *succeeds*, so a later `saveMlsState` can't
+ *  clobber the real nest-stored replica. */
+async function restoreTail(
+  id: ConversationsIdentity,
+  built: WasmConversationsManager,
+  stillOurs: () => boolean,
+): Promise<void> {
+  try {
+    await built.restoreMlsState();
+    if (stillOurs()) refreshConversations();
+  } catch (e) {
+    logMessage('warn', 'fauna_web::conversations', `restore mls state failed: ${e}`);
+  }
+  if (!stillOurs()) return;
+  // Launch-time crash recovery for interrupted folder member removals
+  // (`FoldersAuthor::resume_pending_removals`) — web's leg of the same call linux
+  // drives from `conv_backend.rs` and apple/android/windows inherit from the
+  // `fauna-ffi` session factory. It makes rotate-on-removal's forward-secrecy
+  // guarantee actually complete after a crash between the staged rotation and its
+  // publish (`mls-group-key-material.md` § M2 Rotate-on-removal).
+  //
+  // Ordering is load-bearing: it runs AFTER `restoreMlsState`, because the removal
+  // gate IS the backend and the restore is what injects its `CommitGate` — resuming
+  // earlier would see `NoGate` and defer every gated sentinel to the next launch. A
+  // tab reload between a sentinel write and its send is precisely how web poisons one
+  // (`persist_group_state` is a no-op on wasm), so web is the plane that needs this
+  // most. Logged + swallowed: a stuck removal must not stop the page opening.
+  //
+  // ⚠ And it needs a SECOND edge: the folder-key custody it reads rests in the
+  // account runtime the build's stage one started, which nothing here awaits. So the pass
+  // runs at whichever edge is later (`#lib/launch-pass`) — in line when the
+  // runtime has started, else once its start settles, beside the receive
+  // poll, without holding the manager back. It used to run here regardless,
+  // fail "the account runtime is not running" on every launch the runtime
+  // lost the race, and leave the removed member keyed until one that won. The
+  // same wasm call re-runs the foreign-home seed `restoreMlsState` ran over
+  // that same unreadable custody.
+  //
+  // The recording device (the same id `foldersServeSet` passes) also resumes an
+  // interrupted served-set walk in the same pass (`webdav-server.md` § Key model (c)).
+  await runAtLaterEdge({
+    started: accountRuntimeStarted,
+    settled: accountRuntimeSettled,
+    stillWanted: stillOurs,
+    pass: async () => {
+      try {
+        const resumed = await built.foldersResumePendingRemovals(
+          id.secretHex,
+          getDeviceId(id.actorId),
+        );
+        // Logged every launch, zero included: the line is the witness that
+        // the pass ran at all, which a swallowed failure used to hide for
+        // as long as nobody read the console (`test_web_boot_effect_loop.py`).
+        logMessage(
+          'info',
+          'fauna_web::conversations',
+          `folders: launch pass ran — ${resumed} crash-staged member removal(s) resumed`,
+        );
+      } catch (e) {
+        logMessage(
+          'warn',
+          'fauna_web::conversations',
+          `folders: resume pending removals failed at launch: ${e}`,
+        );
+      }
+    },
+    skipped: (why) =>
+      logMessage('warn', 'fauna_web::conversations', `folders: launch pass skipped — ${why}`),
+  });
+  if (!stillOurs()) return;
+  // The `Archive` rail (`archive-import.md` § What each category becomes):
+  // the imported archives' threads, read from the archive folders whose keys
+  // rest in the account runtime — so registered and first read at the later
+  // of the two edges, like the folder pass above. The conversations page
+  // re-reads on every visit (`refreshArchiveThreadsIfReady`). Not awaited: a
+  // read failing must never hold the page back.
+  void runAtLaterEdge({
+    started: accountRuntimeStarted,
+    settled: accountRuntimeSettled,
+    stillWanted: stillOurs,
+    pass: async () => {
+      try {
+        await registerArchiveThreads(id.secretHex, built, getDeviceId(id.actorId));
+        await built.refreshArchiveThreads();
+        refreshConversations();
+      } catch (e) {
+        logMessage('warn', 'fauna_web::conversations', `archive threads: ${e}`);
+      }
+      // Phase two's links (`archive-import.md` § Linking and merging): the
+      // backend's archive-signal sink over the same seam, driven once and
+      // then on `#lib/archive-links`' tick. Its own try: a failed link
+      // wiring must not cost the rail, nor the rail the links.
+      if (!stillOurs()) return;
+      try {
+        await wireArchiveLinks(id.secretHex, built, getDeviceId(id.actorId));
+      } catch (e) {
+        logMessage('warn', 'fauna_web::conversations', `archive links: ${e}`);
+      }
+    },
+    skipped: (why) =>
+      logMessage('warn', 'fauna_web::conversations', `archive threads skipped — ${why}`),
+  });
+  // Login-time key-package replenish (the one-time pool + the mandatory
+  // last-resort KP), so peers can add us after the pool drains — the SAME
+  // manager surface linux (`conv_backend.rs` login task) and windows
+  // (`mgr.EnsureKeypackages`) drive; the settings page's manual "refresh keys"
+  // reuses it (devices.md § Cross-device MLS group-state sync, slice 6 — the
+  // legacy standalone `mls_init_engine` plane is retired). Best-effort +
+  // idempotent, off the builder's critical path. Ordering matters twice on
+  // web (in-memory engine, the nest replica IS the persistence): mint AFTER
+  // the restore (into the restored provider, not a to-be-replaced one), and
+  // schedule the replica save right after so the fresh private init keys
+  // survive a reload — an unsaved mint would leave peers holding key packages
+  // whose init keys no longer exist anywhere.
+  // The chain outlives the tail, so it checks too — the build has settled by
+  // then and stays wanted, but a switch can still land between the two mints.
+  void built
+    .ensureKeypackages(KEYPACKAGE_TARGET)
+    .then(() => (stillOurs() ? built.ensureLastResortKeypackage() : undefined))
+    .then(() => scheduleMlsSave())
+    .catch((e) => {
+      logMessage('warn', 'fauna_web::conversations', `login keypackage replenish failed: ${e}`);
+    });
+}
+
+/** The memoized build behind `getConversationsManager`, uncounted — for the
+ *  session-long callers named there. */
+function buildConversationsManager(): Promise<WasmConversationsManager> {
   if (managerPromise) return managerPromise;
   const id = get(identity);
   if (!id?.secretHex) {
@@ -508,11 +702,13 @@ export function getConversationsManager(): Promise<WasmConversationsManager> {
       throw new Error('conversations manager: build abandoned by its settle deadline');
     }
     pastTheWait = true;
-    // Installed where the one-stage build installed it — ahead of the network
-    // tail, which works on `built` alone — so a page reads the manager at the
-    // same edge as before; the promise this build returns still resolves only
-    // once the tail's restore has run, so the receive poll and every sender
-    // awaiting it see a restored engine.
+    // Installed ahead of the restore tail, which works on `built` alone. The
+    // build itself resolves right after it STARTS that tail (below): the tail's
+    // restore stays pending for as long as the replica read meets a transport
+    // fault, which no settle deadline may cut short. Whoever needs a RESTORED
+    // engine waits on the tail instead (`restoreTails`): the receive rail
+    // before any MLS pass, and `getConversationsManager`, the getter every
+    // caller acting on the user's behalf goes through.
     manager = built;
     // The private overlay's face is this manager's from now: open pages
     // re-read their names and build their editor over it.
@@ -528,8 +724,6 @@ export function getConversationsManager(): Promise<WasmConversationsManager> {
     // put a second engine for this account in this same tab. The one call
     // already in flight cannot be stopped; the next one can.
     const stillOurs = (): boolean => stillThisActor() && stillWanted();
-    const superseded = (): Error =>
-      new Error('conversations manager: superseded mid-restore (actor switch or settle deadline)');
     // Draft-persistence v2 (file-sync.md § Drafts Sync): restore the owner's
     // persisted conversations drafts once, before any save can run — so the
     // composer's in-progress drafts survive an app restart and appear on the
@@ -545,132 +739,10 @@ export function getConversationsManager(): Promise<WasmConversationsManager> {
       () => refreshConversations(),
       (e: unknown) => logMessage('warn', 'fauna_web::conversations', `restore drafts failed: ${e}`),
     );
-    // Cross-device MLS group-state sync (devices.md § Cross-device MLS group-state
-    // sync): restore the openMLS `provider` + per-channel `history/<ch>` replicas and
-    // wire the device-owned-epoch gate/cursor BEFORE the first `pollConversations`
-    // (the caller, `startReceivePoll`, awaits this whole builder before its first
-    // poll). So a second browser (same secret, empty local engine) reads its OWN
-    // pre-existing conversation history — which log replay can never reconstruct
-    // (own-leaf messages are not sender-decryptable) — and resumes each channel from
-    // its restored watermark. A load failure is logged + swallowed, leaving the tab
-    // single-device; the wasm save gate stays closed until a restore *succeeds*, so a
-    // later `saveMlsState` can't clobber the real nest-stored replica.
-    try {
-      await built.restoreMlsState();
-      refreshConversations();
-    } catch (e) {
-      logMessage('warn', 'fauna_web::conversations', `restore mls state failed: ${e}`);
-    }
-    if (!stillOurs()) throw superseded();
-    // Launch-time crash recovery for interrupted folder member removals
-    // (`FoldersAuthor::resume_pending_removals`) — web's leg of the same call linux
-    // drives from `conv_backend.rs` and apple/android/windows inherit from the
-    // `fauna-ffi` session factory. It makes rotate-on-removal's forward-secrecy
-    // guarantee actually complete after a crash between the staged rotation and its
-    // publish (`mls-group-key-material.md` § M2 Rotate-on-removal).
-    //
-    // Ordering is load-bearing: it runs AFTER `restoreMlsState`, because the removal
-    // gate IS the backend and the restore is what injects its `CommitGate` — resuming
-    // earlier would see `NoGate` and defer every gated sentinel to the next launch. A
-    // tab reload between a sentinel write and its send is precisely how web poisons one
-    // (`persist_group_state` is a no-op on wasm), so web is the plane that needs this
-    // most. Logged + swallowed: a stuck removal must not stop the page opening.
-    //
-    // ⚠ And it needs a SECOND edge: the folder-key custody it reads rests in the
-    // account runtime started above, which this build never awaits. So the pass
-    // runs at whichever edge is later (`#lib/launch-pass`) — in line when the
-    // runtime has started, else once its start settles, beside the receive
-    // poll, without holding the manager back. It used to run here regardless,
-    // fail "the account runtime is not running" on every launch the runtime
-    // lost the race, and leave the removed member keyed until one that won. The
-    // same wasm call re-runs the foreign-home seed `restoreMlsState` ran over
-    // that same unreadable custody.
-    //
-    // The recording device (the same id `foldersServeSet` passes) also resumes an
-    // interrupted served-set walk in the same pass (`webdav-server.md` § Key model (c)).
-    await runAtLaterEdge({
-      started: accountRuntimeStarted,
-      settled: accountRuntimeSettled,
-      stillWanted: stillOurs,
-      pass: async () => {
-        try {
-          const resumed = await built.foldersResumePendingRemovals(
-            id.secretHex,
-            getDeviceId(id.actorId),
-          );
-          // Logged every launch, zero included: the line is the witness that
-          // the pass ran at all, which a swallowed failure used to hide for
-          // as long as nobody read the console (`test_web_boot_effect_loop.py`).
-          logMessage(
-            'info',
-            'fauna_web::conversations',
-            `folders: launch pass ran — ${resumed} crash-staged member removal(s) resumed`,
-          );
-        } catch (e) {
-          logMessage(
-            'warn',
-            'fauna_web::conversations',
-            `folders: resume pending removals failed at launch: ${e}`,
-          );
-        }
-      },
-      skipped: (why) =>
-        logMessage('warn', 'fauna_web::conversations', `folders: launch pass skipped — ${why}`),
-    });
-    if (!stillOurs()) throw superseded();
-    // The `Archive` rail (`archive-import.md` § What each category becomes):
-    // the imported archives' threads, read from the archive folders whose keys
-    // rest in the account runtime — so registered and first read at the later
-    // of the two edges, like the folder pass above. The conversations page
-    // re-reads on every visit (`refreshArchiveThreadsIfReady`). Not awaited: a
-    // read failing must never hold the page back.
-    void runAtLaterEdge({
-      started: accountRuntimeStarted,
-      settled: accountRuntimeSettled,
-      stillWanted: stillOurs,
-      pass: async () => {
-        try {
-          await registerArchiveThreads(id.secretHex, built, getDeviceId(id.actorId));
-          await built.refreshArchiveThreads();
-          refreshConversations();
-        } catch (e) {
-          logMessage('warn', 'fauna_web::conversations', `archive threads: ${e}`);
-        }
-        // Phase two's links (`archive-import.md` § Linking and merging): the
-        // backend's archive-signal sink over the same seam, driven once and
-        // then on `#lib/archive-links`' tick. Its own try: a failed link
-        // wiring must not cost the rail, nor the rail the links.
-        if (!stillOurs()) return;
-        try {
-          await wireArchiveLinks(id.secretHex, built, getDeviceId(id.actorId));
-        } catch (e) {
-          logMessage('warn', 'fauna_web::conversations', `archive links: ${e}`);
-        }
-      },
-      skipped: (why) =>
-        logMessage('warn', 'fauna_web::conversations', `archive threads skipped — ${why}`),
-    });
-    // Login-time key-package replenish (the one-time pool + the mandatory
-    // last-resort KP), so peers can add us after the pool drains — the SAME
-    // manager surface linux (`conv_backend.rs` login task) and windows
-    // (`mgr.EnsureKeypackages`) drive; the settings page's manual "refresh keys"
-    // reuses it (devices.md § Cross-device MLS group-state sync, slice 6 — the
-    // legacy standalone `mls_init_engine` plane is retired). Best-effort +
-    // idempotent, off the builder's critical path. Ordering matters twice on
-    // web (in-memory engine, the nest replica IS the persistence): mint AFTER
-    // the restore (into the restored provider, not a to-be-replaced one), and
-    // schedule the replica save right after so the fresh private init keys
-    // survive a reload — an unsaved mint would leave peers holding key packages
-    // whose init keys no longer exist anywhere.
-    // The chain outlives the build, so it checks too — the build has settled by
-    // then and stays wanted, but a switch can still land between the two mints.
-    void built
-      .ensureKeypackages(KEYPACKAGE_TARGET)
-      .then(() => (stillOurs() ? built.ensureLastResortKeypackage() : undefined))
-      .then(() => scheduleMlsSave())
-      .catch((e) => {
-        logMessage('warn', 'fauna_web::conversations', `login keypackage replenish failed: ${e}`);
-      });
+    // THE RESTORE TAIL — started here, NOT awaited by the build (`#lib/restore-tail`
+    // says why). Its settling is what the receive rail and every on-behalf caller
+    // wait for, so the order below is unchanged from when the build awaited it.
+    void restoreTails.begin(built, () => restoreTail(id, built, stillOurs));
     return built;
   };
   // The engine-role refusal above already clears the memo, with the reasoning
@@ -689,9 +761,11 @@ export function getConversationsManager(): Promise<WasmConversationsManager> {
   //
   // ⚠ AND THE OTHER HALF, which none of the above reaches: a build that never
   // SETTLES is memoized exactly as durably as a rejected one, and `.catch`
-  // never fires for a promise with no terminal state. This is the longest build
-  // in the SPA — the MLS restore and the folder passes ride it — so it has the
-  // most wasm task-deaths to lose its own deadlines to. `guardSingletonBuild`
+  // never fires for a promise with no terminal state. This is among the longest
+  // builds in the SPA — the role lock, the connection wait — so it has many wasm
+  // task-deaths to lose its own deadlines to. (The MLS restore and the folder
+  // passes no longer ride it: the restore stays pending through a replica
+  // outage by design, so it runs as the restore tail, under no deadline.) `guardSingletonBuild`
   // adds the external 45 s settle deadline that survives the task's death and
   // routes into this same clear — and hands the build the `stillWanted` its
   // tail checks, because a deadline can abandon a build it cannot stop.
@@ -702,6 +776,7 @@ export function getConversationsManager(): Promise<WasmConversationsManager> {
     if (pastTheWait) stageOne.retire(ownStageOne);
     if (managerPromise !== guarded) return;
     managerPromise = null;
+    if (manager) restoreTails.abandon(manager);
     // Retract the slot with the memo (`feed.ts` says why) — and here it has
     // teeth: this build installs BEFORE its long tail, so it is the one most
     // likely abandoned after installing, and `startReceivePoll` rebuilds only
@@ -726,6 +801,10 @@ export function getConversationsManager(): Promise<WasmConversationsManager> {
  *  tick and rebuilds against whatever identity is current, so no separate
  *  restart is needed. The next `getConversationsManager()` call builds fresh. */
 export function resetConversationsManager(): void {
+  // Release whoever waits on the departing build's restore tail: the tail
+  // re-checks its actor before each pass and returns, but its in-flight
+  // restore may stay pending for as long as the nest is unreachable.
+  if (manager) restoreTails.abandon(manager);
   manager = null;
   managerPromise = null;
   stageOne.clear();
@@ -737,10 +816,10 @@ export function resetConversationsManager(): void {
   // until the incoming account's manager is built.
   seenOverlay = null;
   contactsRevision.update((n) => n + 1);
-  // The banner log is this actor's, like the threads above: the rebuilt manager
-  // carries a fresh `MessageNotificationTracker`, so the incoming identity's
-  // restored threads seed silently rather than raising a banner apiece, and the
-  // outgoing identity's fired list must not be read as the new one's.
+  // The rebuilt manager carries a fresh `MessageNotificationTracker`, so the
+  // incoming identity's restored threads seed silently rather than raising a
+  // banner apiece; the departing tracker's seed goes with it. The fired log
+  // stays: it is the process's, append-only (`#lib/message-banner` says why).
   resetMessageBanners();
   // Hand the MLS-writing role back. Load-bearing on the actor-switch path this
   // function exists for: the role is keyed per account, so a tab that kept the
@@ -1038,9 +1117,15 @@ export async function trainModerationCorrection(
   source: 'Server' | 'Local',
 ): Promise<void> {
   if (source === 'Local') {
+    // Train FIRST, then drop the flag (`moderation.md` § Errors & edge cases):
+    // a degraded outcome (mail not enabled, no sealed-at-rest) resolves and
+    // stays silent; a dispatch that FAILED rejects here — the caller says it on
+    // `error-message` and the flag stays, so the correction can be tried again
+    // rather than lost. The text is read before the flag goes. The tui twin is
+    // `Op::Correct` in `apps/fauna-tui/src/moderation.rs`.
     const text = messageBody(contentId);
+    if (text && text.trim() !== '') await trainSpamModelClientSide(secretHex, text, false);
     moderationRemoveLocalDetection(contentId);
-    if (text) await trainSpamModelClientSide(secretHex, text, false);
     return;
   }
   if (!settingsMachine) settingsMachine = await mailSettingsMachine(secretHex);
@@ -1327,9 +1412,13 @@ async function drainFeed(
   return cursor;
 }
 
-async function pollOnce(secretHex: string): Promise<void> {
-  if (!manager) return;
-  if (!(await ensureRecipientSecret(secretHex))) return;
+/** One mail pass. Resolves whether both feeds were read without an error —
+ *  `true` with no mail keys yet (no feed to walk is a completed walk, as the
+ *  native `poll_mail_feeds` answers); throws on an INBOX read failure. */
+async function pollOnce(secretHex: string): Promise<boolean> {
+  if (!manager) return false;
+  if (!(await ensureRecipientSecret(secretHex))) return true;
+  let sentRead = true;
   // On-device spam scoring: enable/refresh the scorer BEFORE the INBOX drain so
   // each message is scored at ingest (best-effort — a failure here must never
   // degrade mail delivery, so it just disables scoring this pass).
@@ -1362,6 +1451,7 @@ async function pollOnce(secretHex: string): Promise<void> {
       'sent',
     );
   } catch (e) {
+    sentRead = false;
     logMessage('debug', 'fauna_web::conversations', `sent feed drain failed (best-effort): ${e}`);
   }
   // Mail attachments the store's budget evicted and a render has since asked
@@ -1381,6 +1471,7 @@ async function pollOnce(secretHex: string): Promise<void> {
   // newest first up to the MDA's cap, then the disposition flushed once more
   // so a filed copy is watermarked and moved.
   await rescoreHeldMail(secretHex);
+  return sentRead;
 }
 
 /** The app's spam catch-up — the web twin of the shared driver's
@@ -1586,6 +1677,12 @@ async function flushSpamScoring(secretHex: string): Promise<void> {
  *  logged, never thrown, so it can't block the SMTP rail in the same pass. */
 async function pollFaunaMlsOnce(): Promise<void> {
   if (!manager) return;
+  // Restore-before-first-poll (devices.md § Cross-device MLS group-state sync,
+  // §5): no MLS pass on an engine whose restore tail is still pending — a push
+  // or reconnect wake reaches the pump without the ticker's wait below, and a
+  // pass would walk every channel from seq 0 on an un-restored engine.
+  if (!restoreTails.settled(manager)) return;
+  const epoch = manager.identityEpoch();
   try {
     // drainInbox first (queued Welcomes → group join, plus the folder contact
     // gate's auto-join arm), then pull channel ciphertext on the newly-bound +
@@ -1597,6 +1694,9 @@ async function pollFaunaMlsOnce(): Promise<void> {
     // channel walk. Without it no invitation ever stands on web. Never rejects.
     await manager.refreshRoomInvitations();
     await manager.pollConversations();
+    // The drain above did not throw; the channel walk says for itself whether
+    // every channel's read came back (a partial failure still resolves).
+    if (manager.lastConvPollRead()) noteRailRead('conv', epoch);
     // Re-read the contact roster the recipient suggestions draw on — the web
     // twin of the native receive loop's backstop-tick `full_sweep!` arm
     // (`conversations.md` § Where logic lives → *Recipient suggestions*). Never rejects.
@@ -1650,14 +1750,43 @@ export const receiveRailStalled: Writable<boolean> = writable(false);
  *  secret becomes derivable), so enabling mail after load is picked up without a
  *  reload. Self-contained error handling, as the pump requires. */
 async function pollMailOnce(): Promise<void> {
+  if (!manager) return;
+  const epoch = manager.identityEpoch();
   const id = get(identity);
-  if (!id?.secretHex) return;
+  if (!id?.secretHex) {
+    // No identity secret: no mail feed and no bridged inbox to walk — a
+    // completed walk, as the native sweep counts a session without them.
+    noteRailRead('mail', epoch);
+    return;
+  }
+  let mailRead = false;
   try {
-    await pollOnce(id.secretHex);
+    mailRead = await pollOnce(id.secretHex);
   } catch {
     // Transient (disconnect / mail not enabled) — the ticker retries.
   }
-  await pollBridgedOnce(id.secretHex);
+  const bridgedRead = await pollBridgedOnce(id.secretHex);
+  if (mailRead && bridgedRead) noteRailRead('mail', epoch);
+}
+
+// ── The room list's `loaded` bit — the native `full_sweep!`'s mark ──────────
+//
+// The page paints its empty state only once the room list has LOADED
+// (`ConversationsSnapshot.loaded`; `ui/README.md` § List pages: loading is not
+// empty): every rail read without an error under one identity. Web's sweep is
+// two pump rails, so each records the identity epoch it last read cleanly
+// under, and the second to arrive under the current epoch marks the manager.
+// A failed read records nothing, so a failed first read keeps the page
+// unloaded (rule 2); the shared mark itself ignores a stale epoch.
+const railReadEpoch: { conv: number | null; mail: number | null } = { conv: null, mail: null };
+
+function noteRailRead(rail: 'conv' | 'mail', epoch: number): void {
+  railReadEpoch[rail] = epoch;
+  if (!manager) return;
+  if (railReadEpoch.conv === epoch && railReadEpoch.mail === epoch) {
+    manager.markRoomsLoaded(epoch);
+    refreshConversations();
+  }
 }
 
 /** The bridged rail's pass — the rooms and inbox of every bridge serving the
@@ -1667,8 +1796,8 @@ async function pollMailOnce(): Promise<void> {
  *  it opens under the same recipient keys — but it is NOT gated on them: with
  *  mail off the rooms still list and paint, and only the inbox read waits.
  *  Never rejects. */
-async function pollBridgedOnce(secretHex: string): Promise<void> {
-  if (!manager) return;
+async function pollBridgedOnce(secretHex: string): Promise<boolean> {
+  if (!manager) return false;
   try {
     await ensureRecipientSecret(secretHex);
   } catch {
@@ -1677,8 +1806,10 @@ async function pollBridgedOnce(secretHex: string): Promise<void> {
   try {
     await manager.pollBridged();
     refreshConversations();
+    return true;
   } catch (e) {
     logMessage('debug', 'fauna_web::conversations', `bridged receive poll failed (transient): ${e}`);
+    return false;
   }
 }
 
@@ -1865,8 +1996,16 @@ export async function startReceivePoll(): Promise<void> {
         // self-address cell picks it up when it lands (the identity
         // subscription above), so DM delivery is never delayed by identity
         // resolution.
-        if (!manager) {
-          await getConversationsManager();
+        // Uncounted: the session-long loop (`getConversationsManager`).
+        const already = manager;
+        const built = already ?? (await buildConversationsManager());
+        // The build resolves before its restore tail settles (`restoreTail`);
+        // the first cycle over a build waits for it, so the MLS pass resumes
+        // each channel from its restored watermark. Checked every tick, not
+        // only on the one that built: another caller may have built the
+        // manager first. Released at once when the build is retired.
+        if (!already || !restoreTails.settled(built)) {
+          await restoreTails.wait(built);
           refreshConversations();
         }
       } catch (e) {
@@ -2153,10 +2292,18 @@ function setWebdavServeReply(reply: WebdavServeReply | undefined): void {
   }
 }
 
-/** The conversations manager with its test seams, asserted present. */
-async function conversationsSeams(): Promise<WasmConversationsManager & ConversationsTestSeams> {
+/** The conversations manager with its test seams, asserted present — restored
+ *  (`getConversationsManager`), unless `restored` is false: the backend
+ *  (re)installs, which seal nothing and must not wait out a launch outage of
+ *  the replica read — a fixture that waited on them could never reach the
+ *  step that ends the outage. */
+async function conversationsSeams(
+  restored = true,
+): Promise<WasmConversationsManager & ConversationsTestSeams> {
   return testSeams<WasmConversationsManager, ConversationsTestSeams>(
-    await getConversationsManager(),
+    restored
+      ? await getConversationsManager()
+      : await trackRpc(() => buildConversationsManager()).then((m) => countedFace(m)),
     'installMockBackendsForTest',
     'WasmConversationsManager',
   );
@@ -2382,15 +2529,21 @@ async function handleConversationsCommand(action: string, p: any): Promise<unkno
       // linux `conv_backend.rs` `request_e2e_activation` + the `e2e_*` drivers.
 
       case 'conversations_enable_real_faunamls': {
-        const m = await conversationsSeams();
+        // Not the restored getter: activation does not wait for the replica
+        // restore (native's shape — its receive loop does), so a device that
+        // launches into a replica outage still activates.
+        const m = await conversationsSeams(false);
         m.reinstallRealFaunaMlsForTest();
         mocksInstalled = false;
         // Login-time replenish so peers can fetch a package to add us to a group.
         // Fire-and-forget + best-effort + idempotent, mirroring linux `activate`
         // (which spawns the publish rather than blocking activation) — keeps
-        // `enable` off the key-package round-trip's critical path.
-        void m
-          .ensureKeypackages(KEYPACKAGE_TARGET)
+        // `enable` off the key-package round-trip's critical path. After the
+        // restore, like the build's own mint: into the restored provider.
+        // (`m` is the counted face in a test build, never the key the tails are
+        // held under — so the wait goes through the restored build itself.)
+        void buildRestoredConversationsManager()
+          .then(() => m.ensureKeypackages(KEYPACKAGE_TARGET))
           .then(() => m.ensureLastResortKeypackage())
           .catch((e) => {
             console.warn('ensure keypackages (enable real faunamls):', e);
@@ -2404,7 +2557,7 @@ async function handleConversationsCommand(action: string, p: any): Promise<unkno
         // replaced the mock for the rest of the session-cached page, so a snapshot
         // test running after the real-wire test would otherwise hit the real
         // backend. Mirrors linux `disable_e2e_real_backend`.
-        const m = await conversationsSeams();
+        const m = await conversationsSeams(false);
         m.installMockBackendsForTest();
         mocksInstalled = true;
         convRealBackendActive.set(false);

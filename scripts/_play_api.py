@@ -190,3 +190,32 @@ def normalise_sha256(value: str) -> str:
         if len(raw) != 32:
             return v
     return ":".join(f"{b:02X}" for b in raw)
+
+
+def apks_url(package: str, version_code: int) -> str:
+    """The generated-APK listing of one version code of the app."""
+    return f"{API}/applications/{urllib.parse.quote(package)}/generatedApks/{version_code}"
+
+
+def list_generated(token: str, package: str, version_code: int) -> dict:
+    """`generatedapks.list`: the version code's generated APKs, grouped by the key Play
+    signs them with — a read, shared by the fleet's reader and the release's Play leg."""
+    status, body = http("GET", apks_url(package, version_code),
+                        {"Authorization": f"Bearer {token}"})
+    return json.loads(_check(status, body, f"generatedApks list {version_code}"))
+
+
+def served_certificates(listing: dict) -> list[str]:
+    """The SHA-256 of every certificate Play signs the version's APKs with, normalised
+    and sorted (Play may sign with more than one key — its classic and its quantum-safe
+    certificate). An empty listing, or a group with no certificate, is a PlayError."""
+    groups = listing.get("generatedApks") or []
+    if not groups:
+        raise PlayError("the listing has no generated APKs for that version code")
+    certs = set()
+    for g in groups:
+        cert = g.get("certificateSha256Hash")
+        if not cert:
+            raise PlayError("a generated-APK group carries no certificateSha256Hash")
+        certs.add(normalise_sha256(cert))
+    return sorted(certs)

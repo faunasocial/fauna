@@ -1,0 +1,23 @@
+[package]
+name = "fauna-client-settings-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Settings search — the home of the long tail (docs/goal/ui/README.md
+# § Placement, cost and explanation, rule 9): the index of every settings-tier
+# control and Settings sub-page, and the match that ranks them for a typed
+# query. Pure: no I/O, no async, wasm32-clean, so every app links the same
+# answer (tui and linux directly, the rest through their binding layer).
+
+[features]
+# One feature per gated-feature registry member whose ids the index names
+# (src/index-<member>.txt): default-ON, forwarded off by a store-safe build.
+default = ["payments", "p2p-share"]
+payments = []
+p2p-share = []
+
+[dependencies]
+# The English table the default resolver reads, and the key namespace the
+# index's label and explanation columns name. Dependency-free itself.
+fauna-i18n = { path = "../fauna-i18n" }

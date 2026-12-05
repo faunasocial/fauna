@@ -68,7 +68,12 @@
 //! **successor's** session via `fauna.conversations.channel.send`, one of the
 //! raw roster auto-register paths — so MLS carries membership and the nest only
 //! ever sees a member-shaped upload. There is no nest kind for this and none is
-//! needed.
+//! needed. Each commit is **gate-sent** under the channel's commit precondition
+//! against the log the authoring engine has read over the same session
+//! (`fauna.conversations.channel.fetch`), and rebased on a stale refusal: the
+//! sweep writes its two commits alone but is never the channel's only writer
+//! (`succession-propagation.md` § Propagation → *MLS groups*;
+//! `land_commit_gated`, `catch_up`).
 //!
 //! ## Resumability
 //!
@@ -153,9 +158,12 @@ use fauna_core::data::Timestamp;
 use fauna_core::identity::{ActorId, ActorKeypair};
 use fauna_core::recovery::SignedIdentitySuccession;
 use fauna_mls::engine::MlsEngine;
+use fauna_mls::error::MlsError;
 use fauna_mls::succession::{commit_add_successor, commit_remove_old};
 use fauna_mls::types::{ChannelId, ChannelMessage, ChannelMessageBody, GroupMetaMessage};
-use fauna_protocol::conversations::{ChannelEnvelope, ChannelSendReply, ChannelSendRequest};
+use fauna_protocol::conversations::{
+    ChannelEnvelope, ChannelFetchReply, ChannelFetchRequest, ChannelSendReply, ChannelSendRequest,
+};
 use fauna_protocol::{RpcErrorClass, RpcRequester};
 
 use crate::error::{RecoveryError, Result};
@@ -573,9 +581,19 @@ where
             old_actor,
             successor_actor,
         );
-        publish_statement(client, successor_engine, channel_id, statement_bytes).await?;
-        let remove = commit_remove_old(successor_engine, channel_id, old_actor)?;
-        publish_commit(client, channel_id, remove).await?;
+        // A resume reads the log from its start: nothing survives of the
+        // interrupted run's cursor, and the catch-up skips what the successor's
+        // seat already holds.
+        let mut read = 0;
+        remove_old_gated(
+            client,
+            successor_engine,
+            channel_id,
+            old_actor,
+            statement_bytes,
+            &mut read,
+        )
+        .await?;
         return Ok(GroupSweepState::ResumedRemoveOnly);
     }
 
@@ -589,6 +607,12 @@ where
     {
         return Ok(GroupSweepState::NeedsMemberReAdd);
     }
+
+    // How far this sweep has read the channel's log. Every commit below is
+    // gate-sent against it and every rebase advances it (`land_commit_gated`):
+    // the sweep is not the channel's only writer — any member, the succeeded
+    // identity's other devices included, may land a commit while it runs.
+    let mut read = 0;
 
     // ── step 0: on a GOVERNED room, the OLD leaf records its succession ─────
     // A room carrying a policy (`conversation-rooms.md` § Roles and
@@ -611,9 +635,13 @@ where
                 new: *successor_actor,
             })
             .map_err(|e| RecoveryError::Crypto(format!("recording the succession: {e}")))?;
-        let record = old_engine.set_room_policy_staged(channel_id, &recorded)?;
-        publish_commit(client, channel_id, record).await?;
-        old_engine.merge_pending_commit(channel_id)?;
+        land_commit_gated(client, old_engine, channel_id, &mut read, || {
+            Ok((
+                old_engine.set_room_policy_staged(channel_id, &recorded)?,
+                (),
+            ))
+        })
+        .await?;
     }
 
     // ── step 1: the OLD leaf commits add-successor ──────────────────────────
@@ -624,14 +652,20 @@ where
         .into_iter()
         .next()
         .ok_or_else(|| RecoveryError::Crypto("no successor KeyPackage was minted".into()))?;
-    let add = commit_add_successor(old_engine, channel_id, &key_package)?;
-
-    // Publish BEFORE the local join, so that "the successor holds this group"
-    // can never be true while the members are still unaware of the add.
-    publish_commit(client, channel_id, add.commit_bytes).await?;
+    // Staged at the group's tip and gate-sent, and published BEFORE the local
+    // join, so that "the successor holds this group" can never be true while
+    // the members are still unaware of the add. A commit another seat landed
+    // first refuses it, and the old leaf catches up and re-authors — never a
+    // second commit at the same epoch, which members skip as past-epoch while
+    // the successor joins an epoch no member is on.
+    let welcome = land_commit_gated(client, old_engine, channel_id, &mut read, || {
+        let add = commit_add_successor(old_engine, channel_id, &key_package)?;
+        Ok((add.commit_bytes, add.welcome))
+    })
+    .await?;
 
     // ── the successor joins, in-process — the Welcome never hits the wire ────
-    let joined = successor_engine.join_from_welcome(add.welcome)?;
+    let joined = successor_engine.join_from_welcome(welcome)?;
     if joined != *channel_id {
         return Err(RecoveryError::Crypto(format!(
             "successor joined {joined} from a Welcome authored for {channel_id}"
@@ -646,20 +680,198 @@ where
         successor_actor,
     );
 
-    // ── the statement rides between the two commits ─────────────────────────
-    // Authored by the successor at the post-add epoch (members process the add
-    // commit first, so they can open it), and published BEFORE remove-old: a
-    // failure here aborts the group's sweep, which is what keeps "the old leaf
-    // is removed" implying "the statement was offered to the members".
-    publish_statement(client, successor_engine, channel_id, statement_bytes).await?;
-
-    // ── step 2: the NEW leaf commits remove-old ─────────────────────────────
-    // This is the half that ratchets the thief out: every member who processes
-    // it moves to an epoch whose secrets the removed leaf never held.
-    let remove = commit_remove_old(successor_engine, channel_id, old_actor)?;
-    publish_commit(client, channel_id, remove).await?;
+    // ── the statement rides between the two commits, then step 2: the NEW
+    // leaf commits remove-old ───────────────────────────────────────────────
+    // remove-old is the half that ratchets the thief out: every member who
+    // processes it moves to an epoch whose secrets the removed leaf never held.
+    remove_old_gated(
+        client,
+        successor_engine,
+        channel_id,
+        old_actor,
+        statement_bytes,
+        &mut read,
+    )
+    .await?;
 
     Ok(GroupSweepState::Swept)
+}
+
+/// Rebase rounds one sweep commit may take before the group's sweep fails. A
+/// stale refusal clears in one round unless another seat keeps committing on
+/// the same channel; the bound is the commit gate's own
+/// (`fauna_client_mls_sync::commit_gate`), and a group that exhausts it owes the
+/// ceremony like any other failed group — the retry re-runs it.
+const MAX_SWEEP_GATE_ROUNDS: usize = 8;
+
+/// The page the catch-up asks for — the nest's own clamp.
+const CATCH_UP_PAGE: i64 = 500;
+
+/// The commit gate's stale-epoch refusal (`devices.md` § Cross-device MLS
+/// group-state sync): a `Commit` landed on the channel after the sent
+/// `expect_no_commit_since`.
+const STALE_COMMIT: &str = "fauna.conversations.channel.stale";
+
+/// The statement, then remove-old, gate-sent. Each round catches the successor
+/// up first and posts the statement at the group's current epoch: authored by
+/// the successor after the add (members process the add commit first, so they
+/// can open it), and published BEFORE remove-old, so a failure here aborts the
+/// group's sweep — which is what keeps "the old leaf is removed" implying "the
+/// statement was offered to the members". A stale refusal posts it again at
+/// the new epoch, since a member there may not open the earlier copy and the
+/// re-stamp its remove-old needs rides on it; a duplicate is harmless
+/// (consumers verify and apply idempotently).
+async fn remove_old_gated<R>(
+    client: &RecoveryClient<R>,
+    successor_engine: &MlsEngine,
+    channel_id: &ChannelId,
+    old_actor: &ActorId,
+    statement_bytes: &[u8],
+    read: &mut i64,
+) -> Result<()>
+where
+    R: RpcRequester,
+    R::Error: RpcErrorClass,
+{
+    for round in 0..MAX_SWEEP_GATE_ROUNDS {
+        catch_up(client, successor_engine, channel_id, read).await?;
+        publish_statement(client, successor_engine, channel_id, statement_bytes).await?;
+        let remove = commit_remove_old(successor_engine, channel_id, old_actor)?;
+        match publish_commit_gated(client, channel_id, remove, *read).await {
+            Ok(Some(seq)) => {
+                successor_engine.merge_pending_commit(channel_id)?;
+                *read = (*read).max(seq);
+                return Ok(());
+            }
+            Ok(None) => {
+                successor_engine.clear_pending_commit(channel_id)?;
+                tracing::debug!(channel = %channel_id, round, "succession sweep: a commit landed before remove-old; catching up before re-authoring");
+            }
+            Err(e) => {
+                let _ = successor_engine.clear_pending_commit(channel_id);
+                return Err(e);
+            }
+        }
+    }
+    Err(RecoveryError::Crypto(format!(
+        "remove-old on {channel_id} lost the commit race {MAX_SWEEP_GATE_ROUNDS} times"
+    )))
+}
+
+/// Stage a commit at the group's tip and gate-send it, rebasing on a stale
+/// refusal — the sweep's copy of the commit gate's loop (`devices.md`
+/// § Cross-device MLS group-state sync: commits are serialized by
+/// `expect_no_commit_since`; a rejected commit clears its pending, processes the
+/// intervening records and retries). `build` stages the commit and returns its
+/// bytes with what the caller needs on accept (the add's Welcome); the commit
+/// is merged only once the nest accepted it.
+async fn land_commit_gated<R, X>(
+    client: &RecoveryClient<R>,
+    engine: &MlsEngine,
+    channel_id: &ChannelId,
+    read: &mut i64,
+    mut build: impl FnMut() -> Result<(Vec<u8>, X)>,
+) -> Result<X>
+where
+    R: RpcRequester,
+    R::Error: RpcErrorClass,
+{
+    for round in 0..MAX_SWEEP_GATE_ROUNDS {
+        catch_up(client, engine, channel_id, read).await?;
+        let (commit, extra) = build()?;
+        match publish_commit_gated(client, channel_id, commit, *read).await {
+            Ok(Some(seq)) => {
+                engine.merge_pending_commit(channel_id)?;
+                *read = (*read).max(seq);
+                return Ok(extra);
+            }
+            Ok(None) => {
+                engine.clear_pending_commit(channel_id)?;
+                tracing::debug!(channel = %channel_id, round, "succession sweep: a commit landed first; catching up before re-authoring");
+            }
+            Err(e) => {
+                let _ = engine.clear_pending_commit(channel_id);
+                return Err(e);
+            }
+        }
+    }
+    Err(RecoveryError::Crypto(format!(
+        "the sweep's commit on {channel_id} lost the commit race {MAX_SWEEP_GATE_ROUNDS} times"
+    )))
+}
+
+/// Bring `engine` to the channel's tip: walk the log after `read` over the
+/// successor's session and process every `Commit` record, advancing `read`.
+///
+/// What a commit's outcome means here is the inbound rail's taxonomy
+/// (`MlsError`, `devices.md` § Cross-device MLS group-state sync, Rule 2): a
+/// past-epoch commit (this engine's own, or one it already holds), an
+/// intrinsically invalid one and a policy-refused one are skipped — no honest
+/// member advances on them. An application record moves no group state and is
+/// not opened. Two outcomes end the group's sweep: an **own-leaf** commit at
+/// the current epoch — another device of the succeeded identity advanced the
+/// group, and its new epoch lives only in that device's state, which the old
+/// leaf cannot derive from the log — and any failure of this device's own (a
+/// future-epoch hole, a local error). Either way nothing is posted at an epoch
+/// the group has left, and the group reports that it owes the ceremony.
+async fn catch_up<R>(
+    client: &RecoveryClient<R>,
+    engine: &MlsEngine,
+    channel_id: &ChannelId,
+    read: &mut i64,
+) -> Result<()>
+where
+    R: RpcRequester,
+    R::Error: RpcErrorClass,
+{
+    loop {
+        let page: ChannelFetchReply = client
+            .transport()
+            .request(
+                "fauna.conversations.channel.fetch",
+                ChannelFetchRequest {
+                    channel_id: hex32(&channel_id.0),
+                    after: *read,
+                    limit: CATCH_UP_PAGE,
+                    nest_url: None,
+                    extra: Default::default(),
+                },
+            )
+            .await
+            .map_err(RecoveryError::from_transport)?;
+        let mut advanced = false;
+        for entry in page.messages {
+            if entry.seq <= *read {
+                continue;
+            }
+            *read = entry.seq;
+            advanced = true;
+            let Ok(ChannelEnvelope::Commit(commit)) = ChannelEnvelope::from_bytes(&entry.envelope)
+            else {
+                continue;
+            };
+            match engine.process_commit(channel_id, &commit) {
+                Ok(())
+                | Err(
+                    MlsError::PastEpochCommit
+                    | MlsError::InvalidCommit(_)
+                    | MlsError::PolicyRefusedCommit { .. },
+                ) => {}
+                Err(MlsError::OwnLeafCommit { epoch }) => {
+                    return Err(RecoveryError::Crypto(format!(
+                        "another device of the succeeded identity committed on {channel_id} at \
+                         epoch {epoch} (seq {}) — the old leaf cannot author at the group's tip \
+                         without that device's state, so this group owes the ceremony",
+                        entry.seq
+                    )));
+                }
+                Err(other) => return Err(other.into()),
+            }
+        }
+        if !advanced {
+            return Ok(());
+        }
+    }
 }
 
 /// Carry the predecessor's **folder-owner marker** for `channel_id` onto the
@@ -821,19 +1033,24 @@ where
     }
 }
 
-/// Post one MLS commit to a channel over the successor's session.
+/// Gate-send one MLS commit over the successor's session, under the channel's
+/// commit precondition: `Some(seq)` when the nest appended it, `None` when it
+/// refused it stale because a `Commit` landed after `since`.
 ///
-/// `expect_no_commit_since` is deliberately `None`. That precondition serializes
-/// *one identity's own devices* against advancing the same leaf twice in an
-/// epoch (`devices.md` § Cross-device MLS group-state sync); a succession sweep
-/// is the only writer of these two commits, and gating them on a seq the
-/// successor has never fetched would refuse the ceremony rather than protect it.
-/// A duplicate append is harmless — members quiet-skip a past-epoch commit.
-async fn publish_commit<R>(
+/// The precondition is the one every commit on the channel carries
+/// (`devices.md` § Cross-device MLS group-state sync). The sweep writes its two
+/// commits alone, but it is never the channel's only writer: a member's
+/// device-owned-epoch takeover, or a commit from another device of the
+/// succeeded identity in the moments before the statement landed, can reach
+/// the log first, and an ungated append then sits at an epoch every member has
+/// left — members skip it as past-epoch, while the successor joins from its
+/// Welcome onto a branch no member follows.
+async fn publish_commit_gated<R>(
     client: &RecoveryClient<R>,
     channel_id: &ChannelId,
     commit_bytes: Vec<u8>,
-) -> Result<()>
+    since: i64,
+) -> Result<Option<i64>>
 where
     R: RpcRequester,
     R::Error: RpcErrorClass,
@@ -842,19 +1059,22 @@ where
         .to_bytes()
         .map_err(|e| RecoveryError::Crypto(format!("encoding the commit envelope: {e}")))?;
 
-    let _: ChannelSendReply = client
+    let sent: core::result::Result<ChannelSendReply, R::Error> = client
         .transport()
         .request(
             "fauna.conversations.channel.send",
             ChannelSendRequest {
                 channel_id: hex32(&channel_id.0),
                 envelope,
-                expect_no_commit_since: None,
+                expect_no_commit_since: Some(since),
                 attachment_refs: Vec::new(),
                 extra: Default::default(),
             },
         )
-        .await
-        .map_err(RecoveryError::from_transport)?;
-    Ok(())
+        .await;
+    match sent {
+        Ok(reply) => Ok(Some(reply.seq)),
+        Err(e) if e.as_rpc_error().is_some_and(|rpc| rpc.code == STALE_COMMIT) => Ok(None),
+        Err(e) => Err(RecoveryError::from_transport(e)),
+    }
 }

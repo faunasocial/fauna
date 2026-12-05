@@ -44,16 +44,24 @@ struct AdminShellView: View {
         NavigationStack(path: path) {
             AdminDashboardView(vm: vm, reloadToken: appState.navGeneration)
                 .toolbar { adminNavBackItem(placement: .navigationBarLeading) }
+                .faunaShortWindowHeader()
                 .navigationDestination(for: AdminPage.self) { page in
                     pageView(page)
                         // System back (leading) returns to the dashboard switcher;
                         // admin-nav-back (trailing) leaves the shell — both present
                         // on every sub-page (admin.md:30).
                         .toolbar { adminNavBackItem(placement: .navigationBarTrailing) }
+                        // In a short window the bar scrolls away with the page
+                        // (ui/README.md § Navigation model → *Floors*).
+                        .faunaShortWindowHeader()
                 }
         }
-        .task(id: client != nil) {
-            if let api = client?.api { vm.configure(api: api) }
+        // Keyed on the signed-in actor too: it is the take-over offer's viewer.
+        .task(id: "\(client != nil)-\(appState.session.actorId ?? "")") {
+            if let api = client?.api {
+                vm.configure(api: api, viewerActorIdHex: appState.session.actorId,
+                             familyStatus: appState.familyStatus)
+            }
         }
     }
 
@@ -134,7 +142,8 @@ struct AdminShellView: View {
                 .navigationTitle(page.label)
                 .navigationBarTitleDisplayMode(.inline)
         case .aliases:
-            AdminAliasesView(reloadToken: appState.navGeneration)
+            AdminAliasesView(reloadToken: appState.navGeneration,
+                             onOpenDomains: { appState.selectedAdminPage = .dns })
                 .navigationTitle(page.label)
                 .navigationBarTitleDisplayMode(.inline)
         case .dns:

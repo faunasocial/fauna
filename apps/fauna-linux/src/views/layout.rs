@@ -71,8 +71,46 @@ pub fn page_box(spacing: i32) -> gtk::Box {
         .margin_end(24)
         .spacing(spacing)
         .halign(gtk::Align::Center)
-        .width_request(600)
+        // No width request: page content never asks for more than the 320-unit
+        // floor (`docs/goal/ui/README.md` § Navigation model → *Floors*); the
+        // column takes its content's natural width, centred.
         .build()
+}
+
+/// A page's row of actions that wraps onto a second line when the window is
+/// narrower than the row: the page-wide actions a header bar held, which in a
+/// header could never wrap and, beside the window controls, asked for more
+/// than the 320-unit floor (`docs/goal/ui/README.md` § Navigation model →
+/// *Floors*). Each action keeps its own id and handlers; the row's cells take
+/// no focus and no selection, so a press and a keyboard focus land on the
+/// action itself. [`append_action`] adds one.
+pub fn action_row() -> gtk::FlowBox {
+    gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .activate_on_single_click(false)
+        .homogeneous(false)
+        .min_children_per_line(1)
+        .max_children_per_line(16)
+        .column_spacing(6)
+        .row_spacing(6)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(12)
+        .margin_end(12)
+        .build()
+}
+
+/// Add `widget` to an [`action_row`], its cell taking no focus and following
+/// the widget's visibility (a hidden action leaves no gap).
+pub fn append_action(row: &gtk::FlowBox, widget: &impl IsA<gtk::Widget>) {
+    let cell = gtk::FlowBoxChild::new();
+    cell.set_focusable(false);
+    cell.set_child(Some(widget));
+    widget
+        .bind_property("visible", &cell, "visible")
+        .sync_create()
+        .build();
+    row.append(&cell);
 }
 
 #[cfg(test)]

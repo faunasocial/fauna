@@ -37,7 +37,7 @@ pub fn build_folder_wizard_machine(
 
 /// The seat's folder-key custody for a folder create/delete helper — `None` on
 /// a build with no account runtime, where the machines refuse both.
-fn folder_custody() -> Option<Arc<dyn fauna_client_folders::FolderKeyStore>> {
+pub(crate) fn folder_custody() -> Option<Arc<dyn fauna_client_folders::FolderKeyStore>> {
     #[cfg(feature = "account-runtime")]
     {
         Some(crate::account_runtime::folder_key_store())
@@ -58,6 +58,62 @@ fn folder_custody() -> Option<Arc<dyn fauna_client_folders::FolderKeyStore>> {
 #[uniffi::export]
 pub fn conflict_policy_options() -> Vec<ConflictPolicyOption> {
     fauna_folders_machine::conflict_policy_options()
+}
+
+/// `wizard-next-button` on the wizard's current step:
+/// [`fauna_folders_machine::possibility::wizard_next_possibility`] — absent on
+/// Review and Done (`docs/goal/ui/folders.md` § Errors & edge cases,
+/// *Own-tier and mail gates*). `value-format`-gated like the form faces
+/// (`src/forms.rs`): `Possibility` is a bare `fauna_core` type.
+#[cfg(feature = "value-format")]
+#[uniffi::export]
+pub fn folder_wizard_next_possibility(
+    wizard: FolderWizardSnapshot,
+) -> fauna_core::possibility::Possibility {
+    fauna_folders_machine::possibility::wizard_next_possibility(&wizard)
+}
+
+/// `wizard-create-button`:
+/// [`fauna_folders_machine::possibility::wizard_create_possibility`].
+#[cfg(feature = "value-format")]
+#[uniffi::export]
+pub fn folder_wizard_create_possibility(
+    wizard: FolderWizardSnapshot,
+) -> fauna_core::possibility::Possibility {
+    fauna_folders_machine::possibility::wizard_create_possibility(&wizard)
+}
+
+/// `folder-add-button`:
+/// [`fauna_folders_machine::possibility::folder_add_possibility`] over whether
+/// the app holds its devices machine yet — "still loading" until it does. The
+/// paint and the press ask this one answer.
+#[cfg(feature = "value-format")]
+#[uniffi::export]
+pub fn folder_add_possibility(machine_ready: bool) -> fauna_core::possibility::Possibility {
+    fauna_folders_machine::possibility::folder_add_possibility(machine_ready)
+}
+
+/// `folder-member-remove-button`:
+/// [`fauna_folders_machine::possibility::folder_member_remove_possibility`]
+/// over the set's roster channel id — blocked with its reason while none is
+/// known.
+#[cfg(feature = "value-format")]
+#[uniffi::export]
+pub fn folder_member_remove_possibility(
+    channel_id: Option<String>,
+) -> fauna_core::possibility::Possibility {
+    fauna_folders_machine::possibility::folder_member_remove_possibility(channel_id.as_deref())
+}
+
+/// `folder-leave-button` on a member row:
+/// [`fauna_folders_machine::possibility::folder_leave_possibility`] over the
+/// row's MLS group id — absent without one.
+#[cfg(feature = "value-format")]
+#[uniffi::export]
+pub fn folder_leave_possibility(
+    mls_group_id: Option<String>,
+) -> fauna_core::possibility::Possibility {
+    fauna_folders_machine::possibility::folder_leave_possibility(mls_group_id.as_deref())
 }
 
 /// Resolve a *stored* conflict-policy wire value (`"auto"` /
@@ -398,6 +454,32 @@ pub fn residency_hint(current: String) -> LocalizedText {
 /// even though the shared Rust was complete, so an app leg could not reach a
 /// rule that was, in every other sense, already built. A face that silently
 /// re-derives or drops a rule fails the same way.
+#[cfg(all(test, feature = "value-format"))]
+mod row_possibility_face_tests {
+    /// The three row faces forward the shared answers: add waits on the
+    /// machine, remove on a channel id, leave is absent without a group id.
+    #[test]
+    fn the_row_faces_forward_the_shared_answers() {
+        use fauna_core::possibility::Possibility;
+        assert!(!super::folder_add_possibility(false).is_possible());
+        assert!(super::folder_add_possibility(true).is_possible());
+        assert_eq!(
+            super::folder_member_remove_possibility(None)
+                .reason()
+                .map(|r| r.key.clone())
+                .as_deref(),
+            Some("devices.folder_member_remove_no_channel")
+        );
+        assert!(super::folder_member_remove_possibility(Some("ch".into())).is_possible());
+        assert_eq!(super::folder_leave_possibility(None), Possibility::Absent);
+        assert_eq!(
+            super::folder_leave_possibility(Some(String::new())),
+            Possibility::Absent
+        );
+        assert!(super::folder_leave_possibility(Some("g".into())).is_possible());
+    }
+}
+
 #[cfg(test)]
 mod audience_face_tests {
     /// The option set is exactly what the nest accepts from here

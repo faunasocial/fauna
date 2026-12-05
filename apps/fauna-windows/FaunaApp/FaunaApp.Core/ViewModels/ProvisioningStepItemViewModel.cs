@@ -13,8 +13,16 @@ namespace FaunaApp.Core.ViewModels;
 /// </summary>
 public sealed class ProvisioningStepItemViewModel
 {
-    /// <summary>ASCII glyph for the status icon (e.g. ✓, ⟳, ○).</summary>
+    /// <summary>ASCII glyph for the status icon (e.g. ✓, ⟳, ○). While the
+    /// step runs the slot paints <see cref="IsRunning"/>'s spinner instead,
+    /// and the glyph stays the slot's text so drivers read the same.</summary>
     public string Glyph { get; init; } = "";
+
+    /// <summary>True while the step is Running: the checkbox slot paints the
+    /// platform's indeterminate activity indicator (a WinUI ProgressRing) —
+    /// <c>onboarding-provisioning.md</c> § 6 *A running step shows activity,
+    /// never an attempt count*.</summary>
+    public bool IsRunning { get; init; }
 
     /// <summary>Translated step name (Domain / Server / DNS / Online).</summary>
     public string Label { get; init; } = "";

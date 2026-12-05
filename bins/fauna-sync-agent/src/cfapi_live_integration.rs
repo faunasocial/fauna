@@ -160,11 +160,18 @@ struct DbBackedHost {
     /// remote create land exactly as production folds it. Empty for most tests: their
     /// rows are seeded, and an empty fold writes nothing.
     fold_on_repull: Vec<fauna_protocol::sync::SyncChange>,
-    /// How long a `repull` takes before it folds — the nest round-trip, slow (a nest that is
-    /// down answers only once the control plane gives up). `None`: at once.
-    repull_delay: Option<Duration>,
+    /// Holds a `repull` before it folds until the test lets it through — the nest round-trip,
+    /// slow (a nest that is down answers only once the control plane gives up). A hold, never a
+    /// fixed delay, so a test can prove an answer came while the re-pull was still out by order
+    /// alone (convention 14). `None`: at once.
+    repull_hold: Option<Arc<tokio::sync::Notify>>,
     /// Set as a `repull` starts — so a test knows the loop's re-pull is out.
     repulling: Arc<std::sync::atomic::AtomicBool>,
+    /// Holds a local write's upload before it starts until the test lets it through — a large
+    /// file on a slow uplink. A hold, never a fixed delay (convention 14). `None`: at once.
+    upload_hold: Option<Arc<tokio::sync::Notify>>,
+    /// Set as an upload starts — so a test knows the loop's upload is out.
+    uploading: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait::async_trait(?Send)]
@@ -204,6 +211,10 @@ impl LocalWriteHost for DbBackedHost {
     }
 
     async fn upload_file(&self, rel: &str) -> Result<fauna_sync_engine::engine::UploadOutcome> {
+        self.uploading.store(true, Ordering::SeqCst);
+        if let Some(hold) = &self.upload_hold {
+            hold.notified().await;
+        }
         LocalWriteHost::upload_file(&self.engine, rel).await
     }
 
@@ -278,8 +289,8 @@ impl HydrationHost for DbBackedHost {
 
     async fn repull(&self) -> Result<PlaceholderFold> {
         self.repulling.store(true, Ordering::SeqCst);
-        if let Some(delay) = self.repull_delay {
-            tokio::time::sleep(delay).await;
+        if let Some(hold) = &self.repull_hold {
+            hold.notified().await;
         }
         self.engine.fold_changes_for_test(&self.fold_on_repull)
     }
@@ -474,6 +485,15 @@ async fn harness_against_nest(rows: &[(&str, i64)], nest_base_url: &str) -> Harn
     std::fs::create_dir_all(db_path.parent().unwrap()).expect("create db dir");
     {
         let db = SyncDb::open(&db_path).expect("open per-folder db");
+        // A two-way seat its nest once answered `sync` for — the persisted last
+        // authoritative answer the resolver falls back to with no nest here. A seat
+        // that never heard one is unresolved, and an unresolved seat declines a
+        // peer's delete on the on-demand fold (`file-sync.md` § 4). Without it the
+        // boot sweep's first-pass row read (`SyncEngine::row_read_for_first_pass`)
+        // re-resolves this seat `Unresolved` against the dead nest, and the
+        // remote-delete pins see the decline instead of the verdict they test.
+        db.set_cached_sync_mode(fauna_sync_engine::config::SyncMode::Sync.as_cache_str())
+            .expect("seed the seat's last authoritative sync mode");
         for (rel, size) in rows {
             db.upsert_entry(
                 rel,
@@ -523,8 +543,10 @@ impl Harness {
             blobs: Arc::new(std::sync::Mutex::new(blobs)),
             reconnect: watch::channel(0),
             fold_on_repull: Vec::new(),
-            repull_delay: None,
+            repull_hold: None,
             repulling: Default::default(),
+            upload_hold: None,
+            uploading: Default::default(),
         }
     }
 
@@ -889,10 +911,13 @@ pub(crate) fn read_from_another_process(src: &str, dst: &std::path::Path) -> Vec
         .args(["/c", "copy", "/b", src, &dst.to_string_lossy()])
         .output()
         .expect("spawn copy");
+    // `copy` prints its own errors on stdout, so both streams go in the message:
+    // a failure that names nothing cannot be told from a hydration timeout.
     assert!(
         status.status.success(),
-        "copy of the placeholder failed (the OS could not hydrate it): {}",
-        String::from_utf8_lossy(&status.stderr)
+        "copy of the placeholder failed (the OS could not hydrate it): {} {}",
+        String::from_utf8_lossy(&status.stdout).trim(),
+        String::from_utf8_lossy(&status.stderr).trim()
     );
     std::fs::read(dst).expect("read the hydrated copy")
 }
@@ -2650,7 +2675,9 @@ async fn delete_a_placeholder_while_the_service_is_down(dir: &str) -> DownDelete
     let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
     let connect = {
         let (root, db_path, gone_rel) = (h.root.clone(), h.db_path.clone(), gone_rel.clone());
+        let mut once = Some((cmd_tx, connected_tx));
         move || {
+            let (cmd_tx, connected_tx) = once.take().expect("the root connects once");
             // Read the row as the root connects: the boot sweep has run by now.
             let row_at_connect = SyncDb::open(&db_path)
                 .expect("reopen db")
@@ -2658,11 +2685,15 @@ async fn delete_a_placeholder_while_the_service_is_down(dir: &str) -> DownDelete
                 .expect("get entry")
                 .map(|e| e.state);
             let conn = crate::cfapi_host::register_and_connect_product_root(
-                &root, FOLDER, cmd_tx, db_path, false,
+                &root,
+                FOLDER,
+                cmd_tx,
+                db_path.clone(),
+                false,
             )
             .expect("connect #2 over the kept registration");
             let _ = connected_tx.send(row_at_connect);
-            conn
+            crate::bridge::Connected::Up(conn)
         }
     };
     let loop_fut = crate::bridge::serve_hydration_root(
@@ -3280,7 +3311,10 @@ impl FetchHold {
 /// an update that waits on that fetch. Until 2026-10-10 the fold made it on the serve thread,
 /// which then answered nothing until cfapi's 60 s request timeout ran out: another program
 /// opening `other.txt` meanwhile waited the minute out. Now the update is out while the loop
-/// answers the root, so `other.txt` opens at once; and once the fetch is let through, the
+/// answers the root, so `other.txt` opens while the first open still waits on its kept fetch —
+/// proven by that order, not by a clock (convention 14: a 5 s bound stood here until
+/// 2026-11-22, when a loaded box opened it in 19.3 s on a loop that answered it); and once the
+/// fetch is let through, the
 /// placeholder describes the new version and an open reads it whole.
 #[tokio::test]
 async fn a_redescribe_of_a_file_being_fetched_never_holds_up_the_root() {
@@ -3359,14 +3393,20 @@ async fn a_redescribe_of_a_file_being_fetched_never_holds_up_the_root() {
         let other = tokio::task::spawn_blocking(move || read_from_another_process(&p, &dst))
             .await
             .expect("open the other file");
-        // Timed on the wall clock: a loop blocked on this thread blocks `eventually` too.
-        let other_opened_after = nudged.elapsed();
-        eprintln!("[measure] the other file opened {other_opened_after:?} after the nudge");
+        eprintln!(
+            "[measure] the other file opened {:?} after the nudge",
+            nudged.elapsed()
+        );
         assert_eq!(other, OTHER_BODY, "the other file is served whole");
+        // By order, never by the clock (convention 14): the kept fetch is still held, so the
+        // first open is still waiting on it. A loop whose update waited on that fetch answered
+        // nothing until the OS gave the fetch up at its 60 s request timeout — which fails the
+        // first open, so that open is over before this one could be served.
         assert!(
-            other_opened_after < Duration::from_secs(5),
-            "another file opens at once while the fold's update waits on a fetch, not after \
-             {other_opened_after:?}: the update is made off the thread that answers the root"
+            !first_open.is_finished(),
+            "another file opens while the fold's update still waits on the kept fetch: the \
+             first open is already over, so the root was answered only once the OS gave that \
+             fetch up — the update is made off the thread that answers the root"
         );
 
         gate.release();
@@ -3404,11 +3444,14 @@ async fn a_redescribe_of_a_file_being_fetched_never_holds_up_the_root() {
 /// **An open is answered while the loop uploads another file** (`on-demand-files.md` § *A
 /// placeholder describes the version its row resolves*, the rule *Nothing the serve loop waits
 /// on holds up the root*). A program edits the hydrated `notes.txt`, and the loop's upload of
-/// it is inside a chunk POST the nest answers 8 s late — a large file on a slow uplink. Another
-/// program opening the cloud-only `other.txt` meanwhile is served at once. Until the rule was
-/// built the loop polled the platform only between its arms, so the open waited out the rest of
-/// the upload — the late POST and the change record after it, which this harness's control
-/// plane cannot answer (`drive_until_asserted`): measured red at 13.0 s.
+/// it is out and held — a large file on a slow uplink. Another program opening the cloud-only
+/// `other.txt` meanwhile is served, and the upload is let through only once that open is back.
+/// Until the rule was built the loop polled the platform only between its arms, so the open
+/// waited out the rest of the upload — measured red at 13.0 s. The proof is order alone
+/// (convention 14): a loop that waits on the upload never answers this open, so the OS gives
+/// the fetch up at its 60 s request timeout and the copy fails. A 5 s wall-clock bound stood
+/// here until 2026-11-22, when a loaded box (win at half its billed cores) opened its siblings'
+/// files in 7.0 s and 19.3 s on loops that answered them.
 #[tokio::test]
 async fn an_open_of_a_cloud_only_file_is_answered_while_the_loop_uploads_another() {
     const EDITED_REL: &str = "notes.txt";
@@ -3416,10 +3459,9 @@ async fn an_open_of_a_cloud_only_file_is_answered_while_the_loop_uploads_another
     const ORIGINAL: &[u8] = b"hello world";
     const EDITED: &[u8] = b"the user typed this instead";
     const OTHER_BODY: &[u8] = b"another file\n";
-    const CHUNK_DELAY: Duration = Duration::from_secs(8);
 
     let nest = MockServer::start().await;
-    let chunk_posts = mount_nest_byte_plane(&nest, Some(CHUNK_DELAY)).await;
+    let _chunk_posts = mount_nest_byte_plane(&nest, None).await;
     let h = harness_against_nest(
         &[
             (EDITED_REL, ORIGINAL.len() as i64),
@@ -3428,10 +3470,13 @@ async fn an_open_of_a_cloud_only_file_is_answered_while_the_loop_uploads_another
         &nest.uri(),
     )
     .await;
-    let host = h.host(HashMap::from([
+    let mut host = h.host(HashMap::from([
         (EDITED_REL.to_string(), ORIGINAL.to_vec()),
         (OTHER.to_string(), OTHER_BODY.to_vec()),
     ]));
+    let upload_hold = Arc::new(tokio::sync::Notify::new());
+    host.upload_hold = Some(Arc::clone(&upload_hold));
+    let uploading = Arc::clone(&host.uploading);
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
     let _conn = crate::cfapi_host::register_and_connect(&h.root, cmd_tx).expect("connect");
@@ -3468,9 +3513,9 @@ async fn an_open_of_a_cloud_only_file_is_answered_while_the_loop_uploads_another
             EDITED,
         );
         eventually(
-            || chunk_posts.load(Ordering::SeqCst) > 0,
+            || uploading.load(Ordering::SeqCst),
             Duration::from_secs(15),
-            "the edit's upload to be inside its late chunk POST",
+            "the edit's upload to be out",
         )
         .await;
 
@@ -3479,18 +3524,20 @@ async fn an_open_of_a_cloud_only_file_is_answered_while_the_loop_uploads_another
             format!("{root_str}\\{OTHER}"),
             h._tmp.path().join("other.bin"),
         );
+        // The upload is held until this open is back: a loop that answered nothing across the
+        // upload leaves the fetch to the OS's request timeout, and the copy fails.
         let other = tokio::task::spawn_blocking(move || read_from_another_process(&p, &dst))
             .await
             .expect("open the other file");
-        // Timed on the wall clock: a loop held up on this thread holds `eventually` up too.
-        let took = opening.elapsed();
-        eprintln!("[measure] the other file opened in {took:?} while the upload was out");
-        assert_eq!(other, OTHER_BODY, "the other file is served whole");
-        assert!(
-            took < Duration::from_secs(5),
-            "another file opens at once while the loop uploads, not after {took:?}: the loop \
-             answers the platform across the upload"
+        eprintln!(
+            "[measure] the other file opened in {:?} while the upload was held",
+            opening.elapsed()
         );
+        assert_eq!(
+            other, OTHER_BODY,
+            "the other file is served whole while the upload is still out"
+        );
+        upload_hold.notify_one();
         cancel.cancel();
     };
 
@@ -3499,19 +3546,24 @@ async fn an_open_of_a_cloud_only_file_is_answered_while_the_loop_uploads_another
 
 /// **An open is answered while the loop re-pulls the nest** (`on-demand-files.md` § *A
 /// placeholder describes the version its row resolves*, the rule *Nothing the serve loop waits
-/// on holds up the root*). The nest nudges the folder and the re-pull takes 20 s to answer — a
-/// nest that is slow, or down while the control plane retries. A program opening the cloud-only
-/// `other.txt` meanwhile is served at once. Until the rule was built the open waited for the
-/// re-pull — measured red at 19.9 s. On a linux root a listing of the root waited with it.
+/// on holds up the root*). The nest nudges the folder and the re-pull does not answer — a nest
+/// that is slow, or down while the control plane retries. A program opening the cloud-only
+/// `other.txt` meanwhile is served, and the re-pull is let through only once that open is back.
+/// Until the rule was built the open waited for the re-pull — measured red at 19.9 s against a
+/// 20 s re-pull. The proof is order alone (convention 14): a loop that waits on the re-pull
+/// never answers this open, so the OS gives the fetch up at its 60 s request timeout and the
+/// copy fails. A 5 s wall-clock bound stood here until 2026-11-22, when a loaded box (win at
+/// half its billed cores) opened the file in 7.0 s on a loop that answered it. On a linux root
+/// a listing of the root waited with it.
 #[tokio::test]
 async fn an_open_is_answered_while_the_loop_repulls_the_nest() {
     const OTHER: &str = "other.txt";
     const OTHER_BODY: &[u8] = b"another file\n";
-    const REPULL_DELAY: Duration = Duration::from_secs(20);
 
     let h = harness(&[(OTHER, OTHER_BODY.len() as i64)]).await;
     let mut host = h.host(HashMap::from([(OTHER.to_string(), OTHER_BODY.to_vec())]));
-    host.repull_delay = Some(REPULL_DELAY);
+    let repull_hold = Arc::new(tokio::sync::Notify::new());
+    host.repull_hold = Some(Arc::clone(&repull_hold));
     let repulling = Arc::clone(&host.repulling);
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (wake_tx, wake_rx) = mpsc::channel(4);
@@ -3549,18 +3601,20 @@ async fn an_open_is_answered_while_the_loop_repulls_the_nest() {
             format!("{root_str}\\{OTHER}"),
             h._tmp.path().join("other.bin"),
         );
+        // The re-pull is held until this open is back: a loop that answered nothing across the
+        // re-pull leaves the fetch to the OS's request timeout, and the copy fails.
         let other = tokio::task::spawn_blocking(move || read_from_another_process(&p, &dst))
             .await
             .expect("open the other file");
-        // Timed on the wall clock: a loop held up on this thread holds `eventually` up too.
-        let took = opening.elapsed();
-        eprintln!("[measure] the other file opened in {took:?} while the re-pull was out");
-        assert_eq!(other, OTHER_BODY, "the other file is served whole");
-        assert!(
-            took < Duration::from_secs(5),
-            "another file opens at once while the loop re-pulls, not after {took:?}: the loop \
-             answers the platform across the re-pull"
+        eprintln!(
+            "[measure] the other file opened in {:?} while the re-pull was held",
+            opening.elapsed()
         );
+        assert_eq!(
+            other, OTHER_BODY,
+            "the other file is served whole while the re-pull is still out"
+        );
+        repull_hold.notify_one();
         cancel.cancel();
     };
 
@@ -6724,6 +6778,211 @@ async fn the_startup_sweep_removes_ghosts_and_spares_live_roots() {
     fauna_cfapi::unregister_sync_root_with_shell(&live_id).expect("live shell down");
 }
 
+/// `reg.exe` over one registry path: `query` answers whether the key exists,
+/// `add`/`delete` must succeed. The test's own writes into the machine-wide
+/// shell state, through the tool a reader of the box would use.
+fn reg(args: &[&str]) -> bool {
+    std::process::Command::new("reg")
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run reg.exe")
+        .success()
+}
+
+const SYNC_ROOT_MANAGER: &str =
+    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager";
+
+/// **A removed package's root is swept whole at the next agent start**
+/// (`installers/windows.md` § Direct download, 5, *Removal*): an MSIX has no
+/// uninstall action, removing the package leaves its root's `SyncRootManager`
+/// key and its filter registration in place, and `Unregister` keeps that key
+/// (measured 2026-11-16 and 2026-11-17 on Windows). So the janitor picks an entry
+/// whose `AUMID` names a package no longer installed for this user, with its
+/// folder still there, and removes the filter half, the key and the Explorer
+/// namespace keys its `NamespaceCLSID` names — and the half key a refused
+/// `Register` leaves, whose `Unregister` the OS answers `0x80070490`, goes
+/// whole too. An installed package's root is spared.
+///
+/// The packaged shape is planted, not registered from a package: the entries
+/// are real unpackaged registrations given the `AUMID` value a package's
+/// `Register` writes, and the half key is written as a refused one leaves it.
+/// The install witness's item 4 registers from inside the real packages.
+#[tokio::test]
+async fn the_startup_sweep_removes_a_removed_packages_root_whole() {
+    let _serial = shell_sync_root_test_guard();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pid = std::process::id();
+    let gone = format!("FaunaSocialTest.SweepGone{pid}_0000000000000");
+    assert!(
+        !fauna_cfapi::package_family_installed(&gone).expect("catalogue query"),
+        "precondition: {gone} is installed for this user"
+    );
+
+    // ── a removed package's root: the user's folder still there ──
+    let removed_dir = tmp.path().join("removed-package-root");
+    std::fs::create_dir_all(&removed_dir).expect("mk removed-package root");
+    std::fs::write(removed_dir.join("kept.txt"), b"a file the user keeps").expect("a file");
+    let removed_id = fauna_cfapi::register_sync_root_with_shell(
+        &removed_dir.to_string_lossy(),
+        "Fauna sweep-removed-package",
+        "sweep-removed-package",
+    )
+    .expect("register the removed package's root");
+    let removed_key = format!(r"{SYNC_ROOT_MANAGER}\{removed_id}");
+    let gone_aumid = format!("{gone}!FaunaApp");
+    assert!(
+        reg(&[
+            "add",
+            &removed_key,
+            "/v",
+            "AUMID",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &gone_aumid,
+            "/f"
+        ]),
+        "write the AUMID of a removed package into {removed_key}"
+    );
+    let entry = |id: &str| {
+        fauna_cfapi::list_shell_sync_roots()
+            .expect("list")
+            .into_iter()
+            .find(|r| r.id == id)
+    };
+    let removed = entry(&removed_id).expect("the removed package's root is listed");
+    assert_eq!(removed.package_family(), Some(gone.as_str()));
+    let removed_ns = removed
+        .namespace_clsid
+        .clone()
+        .expect("a shell registration names its namespace class");
+
+    // ── the half key a refused `Register` leaves: no folder, its WOW6432Node class ──
+    let me = fauna_ipc::win_token::current_user_sid_string().expect("this user's SID");
+    let half_id = format!("Fauna!{me}!sweep-refused-register-{pid}");
+    let half_key = format!(r"{SYNC_ROOT_MANAGER}\{half_id}");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let half_ns = format!(
+        "{{{pid:08X}-6116-4000-8000-{:012X}}}",
+        nanos & 0xFFFF_FFFF_FFFF
+    );
+    let half_class = format!(r"HKCU\Software\Classes\WOW6432Node\CLSID\{half_ns}");
+    assert!(reg(&[
+        "add",
+        &half_key,
+        "/v",
+        "NamespaceCLSID",
+        "/t",
+        "REG_SZ",
+        "/d",
+        &half_ns,
+        "/f"
+    ]));
+    assert!(reg(&[
+        "add",
+        &half_key,
+        "/v",
+        "AUMID",
+        "/t",
+        "REG_SZ",
+        "/d",
+        &gone_aumid,
+        "/f"
+    ]));
+    assert!(reg(&[
+        "add",
+        &half_class,
+        "/ve",
+        "/t",
+        "REG_SZ",
+        "/d",
+        "Fauna",
+        "/f"
+    ]));
+
+    // ── an installed package's root: spared ──
+    let installed_dir = tmp.path().join("installed-package-root");
+    std::fs::create_dir_all(&installed_dir).expect("mk installed-package root");
+    let installed_id = fauna_cfapi::register_sync_root_with_shell(
+        &installed_dir.to_string_lossy(),
+        "Fauna sweep-installed-package",
+        "sweep-installed-package",
+    )
+    .expect("register the installed package's root");
+    assert!(reg(&[
+        "add",
+        &format!(r"{SYNC_ROOT_MANAGER}\{installed_id}"),
+        "/v",
+        "AUMID",
+        "/t",
+        "REG_SZ",
+        "/d",
+        "Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy!App",
+        "/f",
+    ]));
+
+    crate::cfapi_host::sweep_ghost_shell_registrations();
+
+    let removed_after = entry(&removed_id);
+    let removed_filter =
+        fauna_cfapi::is_filter_registered(&removed_dir.to_string_lossy()).expect("filter query");
+    let removed_ns_left: Vec<String> = [
+        format!(r"HKCU\Software\Classes\CLSID\{removed_ns}"),
+        format!(r"HKCU\Software\Classes\WOW6432Node\CLSID\{removed_ns}"),
+        format!(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{removed_ns}"),
+    ]
+    .into_iter()
+    .filter(|k| reg(&["query", k]))
+    .collect();
+    let half_left = reg(&["query", &half_key]);
+    let half_class_left = reg(&["query", &half_class]);
+    let installed_after = entry(&installed_id);
+    let installed_filter =
+        fauna_cfapi::is_filter_registered(&installed_dir.to_string_lossy()).expect("filter query");
+
+    // Give back before asserting: the installed control, then anything the sweep left.
+    let _ = fauna_cfapi::unregister_sync_root(&installed_dir.to_string_lossy());
+    let _ = fauna_cfapi::unregister_sync_root_with_shell(&installed_id);
+    if removed_after.is_some() || removed_filter {
+        let _ = fauna_cfapi::unregister_sync_root(&removed_dir.to_string_lossy());
+        let _ = reg(&["delete", &removed_key, "/f"]);
+    }
+    for k in &removed_ns_left {
+        let _ = reg(&["delete", k, "/f"]);
+    }
+    if half_left {
+        let _ = reg(&["delete", &half_key, "/f"]);
+    }
+    if half_class_left {
+        let _ = reg(&["delete", &half_class, "/f"]);
+    }
+
+    assert!(
+        removed_after.is_none() && !removed_filter && removed_ns_left.is_empty(),
+        "a removed package's root was not swept whole: shell entry {removed_after:?}, filter \
+         registered {removed_filter}, namespace keys left {removed_ns_left:?}"
+    );
+    assert!(
+        removed_dir.join("kept.txt").exists(),
+        "the sweep took the user's folder or a file in it — only the binding goes"
+    );
+    assert!(
+        !half_left && !half_class_left,
+        "a refused Register's half key was not swept whole: key left {half_left}, \
+         WOW6432Node class left {half_class_left}"
+    );
+    assert!(
+        installed_after.is_some() && installed_filter,
+        "an installed package's root was swept: shell entry {installed_after:?}, filter \
+         registered {installed_filter}"
+    );
+}
+
 /// **The uninstall wipe is SELF-HEALED by the next product registration** —
 /// the coexistence hazard `installers/windows.md` § Data continuity names, made
 /// a mechanism instead of a manual pass.
@@ -7212,13 +7471,23 @@ async fn a_readers_presence_root_refuses_every_change_and_still_takes_remote_del
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (wake_tx, wake_rx) = mpsc::channel(4);
     let cancel = CancellationToken::new();
+    let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
     let connect = {
         let (root, db_path) = (h.root.clone(), h.db_path.clone());
+        let mut connected = Some(connected_tx);
         move || {
-            crate::cfapi_host::register_and_connect_product_root(
-                &root, FOLDER, cmd_tx, db_path, true,
+            let conn = crate::cfapi_host::register_and_connect_product_root(
+                &root,
+                FOLDER,
+                cmd_tx.clone(),
+                db_path.clone(),
+                true,
             )
-            .expect("connect a reader's root")
+            .expect("connect a reader's root");
+            if let Some(connected) = connected.take() {
+                let _ = connected.send(());
+            }
+            crate::bridge::Connected::Up(conn)
         }
     };
     let loop_fut = crate::bridge::serve_hydration_root(
@@ -7242,6 +7511,10 @@ async fn a_readers_presence_root_refuses_every_change_and_still_takes_remote_del
     let root = h.root.clone();
     let shared = root.join("shared.txt");
     let driver = async {
+        // No browse before the loop has connected the root: the boot folds and sweeps first,
+        // and a listing made before the connect reads the bare directory (2026-11-22: `[]` on a
+        // loaded box, the read a moment later hydrating).
+        connected_rx.await.expect("the loop connected the root");
         // It lists and hydrates for another process.
         let (rs, src, dst) = (
             h.root_str(),
@@ -7376,13 +7649,23 @@ async fn a_writers_presence_root_populates_hydrates_and_uploads() {
     )]));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
+    let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
     let connect = {
         let (root, db_path) = (h.root.clone(), h.db_path.clone());
+        let mut connected = Some(connected_tx);
         move || {
-            crate::cfapi_host::register_and_connect_product_root(
-                &root, FOLDER, cmd_tx, db_path, false,
+            let conn = crate::cfapi_host::register_and_connect_product_root(
+                &root,
+                FOLDER,
+                cmd_tx.clone(),
+                db_path.clone(),
+                false,
             )
-            .expect("connect a writer's root")
+            .expect("connect a writer's root");
+            if let Some(connected) = connected.take() {
+                let _ = connected.send(());
+            }
+            crate::bridge::Connected::Up(conn)
         }
     };
     let loop_fut = crate::bridge::serve_hydration_root(
@@ -7405,6 +7688,8 @@ async fn a_writers_presence_root_populates_hydrates_and_uploads() {
     let root = h.root.clone();
     let scratch = h._tmp.path().join("scratch.bin");
     let driver = async {
+        // No browse before the loop has connected the root (as the reader's twin above).
+        connected_rx.await.expect("the loop connected the root");
         let (rs, src, dst) = (
             h.root_str(),
             root.join("notes.txt").to_string_lossy().to_string(),

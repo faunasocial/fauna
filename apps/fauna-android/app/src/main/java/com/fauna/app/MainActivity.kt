@@ -8,8 +8,6 @@ import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.*
-import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
-import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -25,7 +23,7 @@ import dagger.hilt.android.AndroidEntryPoint
 // FragmentActivity (not the bare ComponentActivity) so androidx BiometricPrompt
 // can host its dialog fragment — the multi-account re-auth gate (AccountReauth).
 class MainActivity : FragmentActivity() {
-    @OptIn(ExperimentalMaterial3WindowSizeClassApi::class, ExperimentalComposeUiApi::class)
+    @OptIn(ExperimentalComposeUiApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Must run before setContent(): Hilt resolves the launch-persistence
@@ -117,7 +115,6 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             FaunaTheme {
-                val windowSizeClass = calculateWindowSizeClass(this@MainActivity)
                 // Expose every Modifier.testTag() as a UiAutomator resource-id
                 // (Compose's documented opt-in for black-box accessibility
                 // bridges — androidTest/bridge's ElementOps drives the app via
@@ -131,11 +128,17 @@ class MainActivity : FragmentActivity() {
                     // The store-consent lock wraps the WHOLE app — before any
                     // page, onboarding included (account-age-band.md, the
                     // store-law developer duties bullet, item (3)).
-                    StoreConsentLockHost {
-                        FaunaNavHost(
-                            widthSizeClass = windowSizeClass.widthSizeClass,
-                            appState = appState,
-                        )
+                    // Every read-only text on every page is selectable through
+                    // this one wrap (ui/README.md § Text the person reads can be
+                    // copied); controls keep their captions out of it.
+                    com.fauna.app.ui.components.ReadTextRoot {
+                        StoreConsentLockHost {
+                            // android's one observer of its window's width
+                            // (ui/README.md § Navigation model).
+                            com.fauna.app.ui.util.ProvideWindowLayout {
+                                FaunaNavHost(appState = appState)
+                            }
+                        }
                     }
                 }
             }
@@ -216,6 +219,10 @@ class MainActivity : FragmentActivity() {
             // (`fauna-conversations` `poll_secs_override`, read via std::env
             // when the session's receive loop starts at login).
             "FAUNA_CONV_POLL_SECS",
+            // The conversations push arm's e2e off switch (`fauna-client-conversations`
+            // `conv_push_source`, read via std::env when the session starts at login):
+            // conftest's second-real-engine seat sets it for the drain-alone shape.
+            "FAUNA_E2E_SUPPRESS_CONV_PUSH",
         )
     }
 }

@@ -15,7 +15,10 @@
 //!
 //! The build leg is the commit the native app's shared Rust was compiled
 //! from, which is what a native app's "build" means — the shared Rust it
-//! links. The tests live here with the function (`cargo test -p fauna-ffi`).
+//! links. The tests live here with the function (`cargo test -p fauna-ffi
+//! status_text` — the filter is required: the hook `compile-slot-guard.py`
+//! refuses a `cargo test -p fauna-ffi` without it, which nearly always meant
+//! the core's tests, package `fauna-ffi-core`).
 
 use std::sync::Arc;
 

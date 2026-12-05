@@ -390,3 +390,11 @@ class SyncAgentClient:
         distinct chunk bodies it serves a sibling, one byte flipped in each
         (test-only ``ArmPeerServeFault``)."""
         self.call({"ArmPeerServeFault": {"bodies": int(bodies)}})
+
+    def set_dataless(self, path, dataless: bool) -> None:
+        """Make this agent's engines read the regular file at ``path`` as
+        dataless — evicted by another provider, its bytes not on this disk — or
+        lift that (test-only ``SetDatalessForTest``; apple agents only, the
+        mark following the file's inode, so a file marked where it was staged
+        stays marked when renamed into a bound folder)."""
+        self.call({"SetDatalessForTest": {"path": str(path), "dataless": bool(dataless)}})

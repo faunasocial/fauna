@@ -41,7 +41,9 @@
   import { rearmPush } from '#lib/push';
   // The post-succession aftermath pass — see its registration below.
   import { runSuccessionAftermath } from '#lib/rpc';
-  import { successionKitOwed, staleSurfacesForPushKind } from '#lib/wasm';
+  import { successionKitOwed, staleSurfacesForPushKind, familyHasSurface } from '#lib/wasm';
+  import { adminEntryPossibility } from '#lib/wasm';
+  import { askPossibility } from '#lib/form-gate';
   import { onPushEvent } from '#lib/rpc';
   import { subscribeKnockToasts } from '#lib/knock-toast';
   import { clearMutedWords, loadMutedWords } from '#lib/muted-words';
@@ -63,10 +65,16 @@
     tickUsageHeartbeat,
   } from '#lib/screenTime.svelte';
   import { IDS } from '#lib/generated/uiIds';
+  import { layout, startLayoutObserver } from '#lib/layout.svelte';
+  import { NAV_TABS, BAR_TABS, MORE_PATH, onBar, gatedTabs } from '#lib/nav-tabs.svelte';
 
   let { children } = $props();
 
   if (typeof window !== 'undefined') {
+    // The SPA's one width observer (`#lib/layout`): it decides the layout
+    // class from the window through the shared core and writes it on the root
+    // element, which every shell and page keys its CSS on.
+    startLayoutObserver();
     // Install the ring-only logging subscriber at SPA boot (observability.md
     // § Surfaces / § Persistence & privacy — Web): the shared `fauna_log::RingLayer`
     // + browser console, no on-disk file. Seeds a startup line so the Settings →
@@ -243,6 +251,14 @@
   // FAILED read moves nothing (`applyAdminGateRead`); the once-per-session effects
   // below fire on the false→true transition only. An actor change resets the gate.
   let userIsAdmin = $state(false);
+  /** The `admin-tab`'s shared answer (`admin_entry_possibility`): absent for a
+   *  non-admin, and not offered while it cannot be read yet (`admin.md`
+   *  § Errors & edge cases, *Role and state gates answer one `Possibility`
+   *  too*). */
+  const adminEntryShown = $derived.by(() => {
+    const answer = askPossibility(() => adminEntryPossibility(userIsAdmin));
+    return answer !== null && answer.state !== 'absent';
+  });
   let adminGateActor: string | null = null;
   $effect(() => {
     const id = $signedInIdentity;
@@ -366,11 +382,16 @@
   // restored-supervision fallback keeps the tab reachable for a supervised
   // ward before/without a successful read — the ward must always be able to
   // see who supervises them (the same gate tui's snapshot restore drives).
+  // The live arm is the shared rule (`fauna_client_family::forms::
+  // has_family_surface`), never an SPA-local re-derivation; a status read only
+  // lands once the wasm core is up, so the face is callable whenever it runs.
   let hasFamilyRelationship = $derived(
     (!!famStatus &&
-      ((famStatus.wards?.length ?? 0) > 0 ||
-        !!famStatus.supervised_by ||
-        (famStatus.incoming_transfers?.length ?? 0) > 0)) ||
+      familyHasSurface(
+        !!famStatus.supervised_by,
+        famStatus.wards?.length ?? 0,
+        famStatus.incoming_transfers?.length ?? 0,
+      )) ||
       restoredGuardian() !== null,
   );
   // Published for the Notifications tap-through, which routes into the Family
@@ -467,10 +488,19 @@
   // transient failure is retried at the next one. The steady state (the plane
   // already holds this box) makes no round trip. A run that ends with custody
   // unconfirmed for an admin of this nest warns on the shell's message banner —
-  // from either edge, through the sink handed over here.
-  function surfaceRecoveryCustodyWarning(warning: LocalizedText): void {
-    const message = resolveLocalized(warning);
-    window.dispatchEvent(new CustomEvent('fauna-message-update', { detail: { warning: message } }));
+  // from either edge, through the sink handed over here. A later run that leaves
+  // nothing owed hands the cleared mark (`null`) with the custody warnings, and
+  // the banner takes its warning down only while it still shows one of them
+  // (`fauna_client_config::is_custody_leg_warning`; `#lib/message-update`).
+  function surfaceRecoveryCustodyWarning(
+    warning: LocalizedText | null,
+    custodyWarnings?: LocalizedText[],
+  ): void {
+    const detail =
+      warning === null
+        ? { withdrawWarning: (custodyWarnings ?? []).map((w) => resolveLocalized(w)) }
+        : { warning: resolveLocalized(warning) };
+    window.dispatchEvent(new CustomEvent('fauna-message-update', { detail }));
   }
   let seedCustodyEdgeFor: string | null = null;
   $effect(() => {
@@ -768,27 +798,26 @@
     routeAppRoot();
   });
 
-  // Nav labels come from the shared i18n strings (priority #1/#3 — "all apps
-  // share the same strings"), mirroring linux's sidebar.rs::label() map. `t` is a
-  // compile-time const object, so referencing it in this module-level array is fine.
-  const tabs = [
-    { path: '/app/conversations', label: t.conversations.list.title, icon: '💬', testid: 'conversations-tab' },
-    { path: '/app/search', label: t.common.search, icon: '🔍', testid: 'search-tab' },
-    { path: '/app/events', label: t.events.title, icon: '📅', testid: 'events-tab' },
-    { path: '/app/contacts', label: t.common.contacts, icon: '👤', testid: 'contacts-tab' },
-    { path: '/app/profile', label: t.profile.title, icon: '🪪', testid: 'profile-tab' },
-    { path: '/app/feed', label: t.common.feed, icon: '📡', testid: 'feed-tab' },
-    { path: '/app/media', label: t.media.title, icon: '📁', testid: 'media-tab' },
-    { path: '/app/backups', label: t.backups.title, icon: '💾', testid: 'backups-tab' },
-    // Devices is no longer a top-level nav item (sync-file-set-ui-unification,
-    // 2026-06-28): the device roster + folder control plane moved into the
-    // Settings shell (Settings → Devices / Settings → Folders). ui.yaml drops
-    // `devices` from top-level `navigation.pages`. /app/devices redirects there.
-    { path: '/app/nostr', label: t.nostr.title, icon: '\u{1F5DD}', testid: 'nostr-tab' },
-    { path: '/app/bridges', label: t.common.bridges, icon: '\u{1F517}', testid: 'bridges-tab' },
-    { path: '/app/notifications', label: t.common.notifications, icon: '\u{1F514}', testid: 'notifications-tab' },
-    { path: '/app/settings', label: t.common.settings, icon: '⚙️', testid: 'settings-tab' },
-  ];
+  // The primary destinations and the compact bar/hub split live in
+  // `#lib/nav-tabs` (the More hub page reads the same list).
+  const tabs = NAV_TABS;
+  let compact = $derived(layout.cls === 'compact');
+  let path = $derived(page.url.pathname);
+  // A destination opened from the More hub in a compact window: everything the
+  // bar does not carry, the hub itself aside.
+  let underMore = $derived(compact && !onBar(path) && !path.startsWith(MORE_PATH));
+  // The gated tabs' answers, for the Settings rail's compact copy of them.
+  $effect(() => {
+    gatedTabs.admin = adminEntryShown;
+    gatedTabs.family = hasFamilyRelationship;
+  });
+  // Wider than compact the hub has no place: it lands on Feed (the selection
+  // of any destination survives a class change through its own URL).
+  $effect(() => {
+    if (layout.measured && !compact && path.startsWith(MORE_PATH)) {
+      void goto('/app/feed', { replaceState: true });
+    }
+  });
 </script>
 
 <!-- The ward's `screen-time-lock` (family-safety.md § Screen time) — a
@@ -825,43 +854,85 @@
     {/if}
   {:else}
     {#snippet sidebarContent()}
-      <div class="logo">Fauna</div>
-      <ConnectionStatusIndicator />
-      {#each tabs as tab}
+      {#if compact}
+        <!-- compact: the bottom bar — Conversations / Feed / Contacts / More;
+             the hub carries every other destination, and the gated tabs sit
+             on the Settings root (§ Navigation model). -->
+        {#each BAR_TABS as tab}
+          <a
+            href={tab.path}
+            class="tab"
+            class:active={path.startsWith(tab.path)}
+            aria-label={tab.label}
+            data-testid={tab.testid}
+          >
+            <span class="icon">{tab.icon}</span>
+            <span class="label">{tab.label}</span>
+          </a>
+        {/each}
         <a
-          href={tab.path}
+          href={MORE_PATH}
           class="tab"
-          class:active={page.url.pathname.startsWith(tab.path)}
-          data-testid={tab.testid}
+          class:active={!onBar(path)}
+          aria-label={t.common.more}
+          data-testid={IDS.MORE_TAB}
         >
-          <span class="icon">{tab.icon}</span>
-          <span class="label">{tab.label}</span>
+          <span class="icon">☰</span>
+          <span class="label">{t.common.more}</span>
         </a>
-      {/each}
-      {#if hasFamilyRelationship}
-        <a
-          href="/app/family"
-          class="tab"
-          class:active={page.url.pathname.startsWith('/app/family')}
-          data-testid={IDS.FAMILY_TAB}
-        >
-          <span class="icon">👪</span>
-          <span class="label">{t.family.title}</span>
-        </a>
-      {/if}
-      {#if userIsAdmin}
-        <a
-          href="/app/admin"
-          class="tab"
-          class:active={page.url.pathname.startsWith('/app/admin')}
-          data-testid={IDS.ADMIN_TAB}
-        >
-          <span class="icon">🛡️</span>
-          <span class="label">{t.common.admin}</span>
-        </a>
+      {:else}
+        <div class="logo">Fauna</div>
+        <ConnectionStatusIndicator />
+        {#each tabs as tab}
+          <a
+            href={tab.path}
+            class="tab"
+            class:active={path.startsWith(tab.path)}
+            title={tab.label}
+            aria-label={tab.label}
+            data-testid={tab.testid}
+          >
+            <span class="icon">{tab.icon}</span>
+            <span class="label">{tab.label}</span>
+          </a>
+        {/each}
+        {#if hasFamilyRelationship}
+          <a
+            href="/app/family"
+            class="tab"
+            class:active={path.startsWith('/app/family')}
+            title={t.family.title}
+            aria-label={t.family.title}
+            data-testid={IDS.FAMILY_TAB}
+          >
+            <span class="icon">👪</span>
+            <span class="label">{t.family.title}</span>
+          </a>
+        {/if}
+        {#if adminEntryShown}
+          <a
+            href="/app/admin"
+            class="tab"
+            class:active={path.startsWith('/app/admin')}
+            title={t.common.admin}
+            aria-label={t.common.admin}
+            data-testid={IDS.ADMIN_TAB}
+          >
+            <span class="icon">🛡️</span>
+            <span class="label">{t.common.admin}</span>
+          </a>
+        {/if}
       {/if}
     {/snippet}
     {#snippet mainContent()}
+      {#if compact}
+        <!-- compact: the connection indicator the bar has no room for heads
+             the content (a ui.yaml global, present on every page). -->
+        <ConnectionStatusIndicator />
+      {/if}
+      {#if underMore}
+        <a href={MORE_PATH} class="more-back" data-testid={IDS.MORE_BACK_BUTTON}>‹ {t.common.back}</a>
+      {/if}
       <!-- Shell-level app-message surface (the web twin of native's content-top
            MessageBanner): shows transient cross-page warnings dispatched via the
            shared `fauna-message-update` window event — e.g. the post-onboarding
@@ -943,8 +1014,24 @@
     font-size: 0.875rem;
   }
 
-  @media (max-width: 768px) {
-    .logo { display: none; }
-    .tab { flex-direction: column; gap: 0.25rem; padding: 0.5rem; font-size: 0.75rem; }
+  .more-back {
+    display: inline-block;
+    margin-bottom: 0.75rem;
+    color: var(--text-muted);
+  }
+
+  /* medium: the icon rail — the label shows on hover or focus (its `title`). */
+  :global(html[data-layout-class='medium']) .logo { display: none; }
+  :global(html[data-layout-class='medium']) .tab { justify-content: center; padding: 0.625rem 0; }
+  :global(html[data-layout-class='medium']) .tab .label { display: none; }
+
+  /* compact: the bottom bar's four entries. */
+  :global(html[data-layout-class='compact']) .tab {
+    flex: 1;
+    flex-direction: column;
+    gap: 0.25rem;
+    padding: 0.5rem 0.25rem;
+    font-size: 0.75rem;
+    min-width: 0;
   }
 </style>

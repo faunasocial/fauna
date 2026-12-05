@@ -28,15 +28,18 @@ import Testing
     await vm.removeFolderMember(name: "docs", memberActorIdHex: "ab", groupIdHex: "cd")
     #expect(vm.sharingError == nil)
 
-    // Share with no `api`: reports failure (`false`) without surfacing a glue error.
-    let shared = await vm.shareFolder(name: "docs", recipientInput: "alice@fauna.social")
-    #expect(shared == false)
-    #expect(vm.sharingError == nil)
-
     // Grant edit with no `api`: bails before the write AND before the re-read.
     await vm.setFolderMemberAccess(name: "docs", memberActorIdHex: "ab", access: "writer", byteCap: nil)
     #expect(vm.folderActors["docs"] == nil)
     #expect(vm.sharingError == nil)
+
+    // Share with no `api`: reports failure (`false`), refused up front by the
+    // shared `share_possibility` with its not-ready reason on `error-message`
+    // (folders.md § Errors & edge cases) — never a silent return.
+    let shared = await vm.shareFolder(name: "docs", recipientInput: "alice@fauna.social")
+    #expect(shared == false)
+    #expect(vm.sharingError != nil)
+    #expect(vm.sharingError == vm.folderSharePossibility(recipient: "someone").refusal)
 }
 
 // The member-access pickers paint the shared catalog, keyed by the wire values
@@ -51,4 +54,27 @@ import Testing
     #expect(writerGrantReach(access: "reader", audience: "public", paywalled: false) == nil)
     #expect(writerGrantReach(access: "writer", audience: "public", paywalled: false) != nil)
     #expect(parseCountI64(input: "") == nil)
+}
+
+// The folders page's member-remove, leave and destination-attach buttons are
+// painted and pressed from the shared answers (`ui/README.md` § Offer only
+// what is possible, rules 6 and 7): no group id → remove blocked with its
+// reason on `error-message`, leave absent; no picked destination → attach
+// blocked with its reason, refused before any write.
+@Test @MainActor func folderRowButtonsAskTheSharedAnswers() async {
+    let vm = DevicesMachineVM()
+
+    #expect(vm.folderMemberRemoveAnswer(groupIdHex: "cd").isPossible)
+    #expect(vm.folderMemberRemoveAnswer(groupIdHex: nil).reasonText != nil)
+    #expect(vm.folderMemberRemoveAnswer(groupIdHex: "") == folderMemberRemovePossibility(channelId: nil))
+    await vm.removeFolderMember(name: "docs", memberActorIdHex: "ab", groupIdHex: nil)
+    #expect(vm.sharingError == vm.folderMemberRemoveAnswer(groupIdHex: nil).refusal)
+
+    #expect(vm.folderLeaveAnswer(groupIdHex: "cd").isPossible)
+    #expect(!vm.folderLeaveAnswer(groupIdHex: nil).isShown)
+
+    #expect(vm.folderDestinationAttachAnswer(name: "docs", selection: "d").reasonText != nil)
+    await vm.attachFolderDestination(name: "docs", folderId: 1, destinationId: "")
+    #expect(vm.sharingError == vm.folderDestinationAttachAnswer(name: "docs", selection: "").refusal)
+    #expect(vm.folderDestinations["docs"] == nil)
 }

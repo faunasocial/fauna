@@ -1977,6 +1977,64 @@ func (_ FfiDestroyerOverlayForm) Destroy(value OverlayForm) {
 	value.Destroy()
 }
 
+// Which of a page's panes paint at one layout class (`ui/README.md`
+// § Navigation model → *Page shape per class*) — the one shape every
+// platform family's list / detail (/ context) page is laid out by, so no app
+// spells the per-class rule itself.
+type PaneShape struct {
+	// One flag per pane, in the page's order (list, detail, context).
+	Shown []bool
+	// A back control paints: a pane the page pushed hides what it was
+	// pushed over, and back pops one level.
+	Back bool
+	// The shown panes sit side by side; else (compact) they stack in one
+	// column, the page scrolling — only a two-pane root ever shows more
+	// than one pane there.
+	SideBySide bool
+}
+
+func (r *PaneShape) Destroy() {
+	FfiDestroyerSequenceBool{}.Destroy(r.Shown)
+	FfiDestroyerBool{}.Destroy(r.Back)
+	FfiDestroyerBool{}.Destroy(r.SideBySide)
+}
+
+type FfiConverterPaneShape struct{}
+
+var FfiConverterPaneShapeINSTANCE = FfiConverterPaneShape{}
+
+func (c FfiConverterPaneShape) Lift(rb RustBufferI) PaneShape {
+	return LiftFromRustBuffer[PaneShape](c, rb)
+}
+
+func (c FfiConverterPaneShape) Read(reader io.Reader) PaneShape {
+	return PaneShape{
+		FfiConverterSequenceBoolINSTANCE.Read(reader),
+		FfiConverterBoolINSTANCE.Read(reader),
+		FfiConverterBoolINSTANCE.Read(reader),
+	}
+}
+
+func (c FfiConverterPaneShape) Lower(value PaneShape) C.RustBuffer {
+	return LowerIntoRustBuffer[PaneShape](c, value)
+}
+
+func (c FfiConverterPaneShape) LowerExternal(value PaneShape) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[PaneShape](c, value))
+}
+
+func (c FfiConverterPaneShape) Write(writer io.Writer, value PaneShape) {
+	FfiConverterSequenceBoolINSTANCE.Write(writer, value.Shown)
+	FfiConverterBoolINSTANCE.Write(writer, value.Back)
+	FfiConverterBoolINSTANCE.Write(writer, value.SideBySide)
+}
+
+type FfiDestroyerPaneShape struct{}
+
+func (_ FfiDestroyerPaneShape) Destroy(value PaneShape) {
+	value.Destroy()
+}
+
 // What to call another person — [`peer_display_label`]'s answer.
 type PeerLabel struct {
 	// The one line every surface shows.
@@ -2084,6 +2142,62 @@ func (c FfiConverterPolicySummaryLine) Write(writer io.Writer, value PolicySumma
 type FfiDestroyerPolicySummaryLine struct{}
 
 func (_ FfiDestroyerPolicySummaryLine) Destroy(value PolicySummaryLine) {
+	value.Destroy()
+}
+
+// The whole answer for one element in one layout class.
+//
+// Serialize-only, like [`Possibility`]: it is computed where it is shown and
+// never decoded off a wire or out of storage.
+type Presentation struct {
+	Possibility Possibility
+	Relevance   Relevance
+	Tier        Tier
+	Surface     string
+}
+
+func (r *Presentation) Destroy() {
+	FfiDestroyerPossibility{}.Destroy(r.Possibility)
+	FfiDestroyerRelevance{}.Destroy(r.Relevance)
+	FfiDestroyerTier{}.Destroy(r.Tier)
+	FfiDestroyerString{}.Destroy(r.Surface)
+}
+
+type FfiConverterPresentation struct{}
+
+var FfiConverterPresentationINSTANCE = FfiConverterPresentation{}
+
+func (c FfiConverterPresentation) Lift(rb RustBufferI) Presentation {
+	return LiftFromRustBuffer[Presentation](c, rb)
+}
+
+func (c FfiConverterPresentation) Read(reader io.Reader) Presentation {
+	return Presentation{
+		FfiConverterPossibilityINSTANCE.Read(reader),
+		FfiConverterRelevanceINSTANCE.Read(reader),
+		FfiConverterTierINSTANCE.Read(reader),
+		FfiConverterStringINSTANCE.Read(reader),
+	}
+}
+
+func (c FfiConverterPresentation) Lower(value Presentation) C.RustBuffer {
+	return LowerIntoRustBuffer[Presentation](c, value)
+}
+
+func (c FfiConverterPresentation) LowerExternal(value Presentation) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[Presentation](c, value))
+}
+
+func (c FfiConverterPresentation) Write(writer io.Writer, value Presentation) {
+	FfiConverterPossibilityINSTANCE.Write(writer, value.Possibility)
+	FfiConverterRelevanceINSTANCE.Write(writer, value.Relevance)
+	FfiConverterTierINSTANCE.Write(writer, value.Tier)
+	FfiConverterStringINSTANCE.Write(writer, value.Surface)
+}
+
+type FfiDestroyerPresentation struct{}
+
+func (_ FfiDestroyerPresentation) Destroy(value Presentation) {
 	value.Destroy()
 }
 
@@ -2800,6 +2914,59 @@ func (_ FfiDestroyerTaskItem) Destroy(value TaskItem) {
 	value.Destroy()
 }
 
+// An element's tier in each layout class, one field per class.
+type TierByClass struct {
+	Compact  Tier
+	Medium   Tier
+	Expanded Tier
+	Large    Tier
+}
+
+func (r *TierByClass) Destroy() {
+	FfiDestroyerTier{}.Destroy(r.Compact)
+	FfiDestroyerTier{}.Destroy(r.Medium)
+	FfiDestroyerTier{}.Destroy(r.Expanded)
+	FfiDestroyerTier{}.Destroy(r.Large)
+}
+
+type FfiConverterTierByClass struct{}
+
+var FfiConverterTierByClassINSTANCE = FfiConverterTierByClass{}
+
+func (c FfiConverterTierByClass) Lift(rb RustBufferI) TierByClass {
+	return LiftFromRustBuffer[TierByClass](c, rb)
+}
+
+func (c FfiConverterTierByClass) Read(reader io.Reader) TierByClass {
+	return TierByClass{
+		FfiConverterTierINSTANCE.Read(reader),
+		FfiConverterTierINSTANCE.Read(reader),
+		FfiConverterTierINSTANCE.Read(reader),
+		FfiConverterTierINSTANCE.Read(reader),
+	}
+}
+
+func (c FfiConverterTierByClass) Lower(value TierByClass) C.RustBuffer {
+	return LowerIntoRustBuffer[TierByClass](c, value)
+}
+
+func (c FfiConverterTierByClass) LowerExternal(value TierByClass) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[TierByClass](c, value))
+}
+
+func (c FfiConverterTierByClass) Write(writer io.Writer, value TierByClass) {
+	FfiConverterTierINSTANCE.Write(writer, value.Compact)
+	FfiConverterTierINSTANCE.Write(writer, value.Medium)
+	FfiConverterTierINSTANCE.Write(writer, value.Expanded)
+	FfiConverterTierINSTANCE.Write(writer, value.Large)
+}
+
+type FfiDestroyerTierByClass struct{}
+
+func (_ FfiDestroyerTierByClass) Destroy(value TierByClass) {
+	value.Destroy()
+}
+
 // One unsent change — a row of the unsent-changes list.
 type UnsentChange struct {
 	// The intent id (lowercase hex) — its idempotency key, and what retry
@@ -3385,6 +3552,51 @@ type FfiDestroyerClamavVerdict struct{}
 
 func (_ FfiDestroyerClamavVerdict) Destroy(value ClamavVerdict) {
 	value.Destroy()
+}
+
+// Which of a page's three containers paints an element (`ui/README.md`
+// § Offer only what is possible → *The three containers*), read from its
+// answer by [`Presentation::container_on`].
+type Container uint
+
+const (
+	// The page body, in the order the page declared its elements: a
+	// first-tier element, a back-tier one on [`DISCLOSURE_SURFACE`], and a
+	// settings-tier one whose surface is its own page.
+	ContainerPrimary Container = 1
+	// The page's overflow: a back-tier element on any other surface.
+	ContainerOverflow Container = 2
+	// Not on its own page: a row of the Settings sub-page its surface names.
+	ContainerSettingsEntry Container = 3
+)
+
+type FfiConverterContainer struct{}
+
+var FfiConverterContainerINSTANCE = FfiConverterContainer{}
+
+func (c FfiConverterContainer) Lift(rb RustBufferI) Container {
+	return LiftFromRustBuffer[Container](c, rb)
+}
+
+func (c FfiConverterContainer) Lower(value Container) C.RustBuffer {
+	return LowerIntoRustBuffer[Container](c, value)
+}
+
+func (c FfiConverterContainer) LowerExternal(value Container) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[Container](c, value))
+}
+func (FfiConverterContainer) Read(reader io.Reader) Container {
+	id := readInt32(reader)
+	return Container(id)
+}
+
+func (FfiConverterContainer) Write(writer io.Writer, value Container) {
+	writeInt32(writer, int32(value))
+}
+
+type FfiDestroyerContainer struct{}
+
+func (_ FfiDestroyerContainer) Destroy(value Container) {
 }
 
 // The deployment's content-scanner declaration. Serde uses the wire strings
@@ -3994,6 +4206,46 @@ func (_ FfiDestroyerIntentTarget) Destroy(value IntentTarget) {
 	value.Destroy()
 }
 
+// The four layout classes of the ratified reflow decision. What width each
+// one is belongs to `ui/README.md` § Navigation model.
+type LayoutClass uint
+
+const (
+	LayoutClassCompact  LayoutClass = 1
+	LayoutClassMedium   LayoutClass = 2
+	LayoutClassExpanded LayoutClass = 3
+	LayoutClassLarge    LayoutClass = 4
+)
+
+type FfiConverterLayoutClass struct{}
+
+var FfiConverterLayoutClassINSTANCE = FfiConverterLayoutClass{}
+
+func (c FfiConverterLayoutClass) Lift(rb RustBufferI) LayoutClass {
+	return LiftFromRustBuffer[LayoutClass](c, rb)
+}
+
+func (c FfiConverterLayoutClass) Lower(value LayoutClass) C.RustBuffer {
+	return LowerIntoRustBuffer[LayoutClass](c, value)
+}
+
+func (c FfiConverterLayoutClass) LowerExternal(value LayoutClass) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[LayoutClass](c, value))
+}
+func (FfiConverterLayoutClass) Read(reader io.Reader) LayoutClass {
+	id := readInt32(reader)
+	return LayoutClass(id)
+}
+
+func (FfiConverterLayoutClass) Write(writer io.Writer, value LayoutClass) {
+	writeInt32(writer, int32(value))
+}
+
+type FfiDestroyerLayoutClass struct{}
+
+func (_ FfiDestroyerLayoutClass) Destroy(value LayoutClass) {
+}
+
 // How hard a muted keyword mutes, as the muted-words page offers it
 // (`docs/goal/ui/settings.md` § Muted words — the level picker): two levels
 // over the per-mille weight the record keeps
@@ -4206,6 +4458,96 @@ type FfiDestroyerOfferStatus struct{}
 func (_ FfiDestroyerOfferStatus) Destroy(value OfferStatus) {
 }
 
+// Whether an affordance can succeed **now**, and if not, why.
+//
+// The serde form is `{"state": "possible"}`, `{"state": "blocked", "reason":
+// {…}}` or `{"state": "absent"}`, the shape the web SPA reads. It is
+// serialize-only on purpose: an answer is computed where it is shown and
+// never decoded off a wire or out of storage, so it owes no forward-compat
+// catch-all (`transport.md` § Schema and forward-compat discipline, rule 3).
+type Possibility interface {
+	Destroy()
+}
+
+// Offer it, enabled.
+type PossibilityPossible struct {
+}
+
+func (e PossibilityPossible) Destroy() {
+}
+
+// Show it disabled, with `reason` painted on the same surface. The person
+// can make the precondition true from this app (or it becomes true by
+// waiting: the connection returning, a read resolving).
+type PossibilityBlocked struct {
+	Reason LocalizedText
+}
+
+func (e PossibilityBlocked) Destroy() {
+	FfiDestroyerLocalizedText{}.Destroy(e.Reason)
+}
+
+// Do not show it. This person cannot make the precondition true on this
+// app at all: a role or grant they lack, a platform absence, a feature
+// the nest does not have.
+type PossibilityAbsent struct {
+}
+
+func (e PossibilityAbsent) Destroy() {
+}
+
+type FfiConverterPossibility struct{}
+
+var FfiConverterPossibilityINSTANCE = FfiConverterPossibility{}
+
+func (c FfiConverterPossibility) Lift(rb RustBufferI) Possibility {
+	return LiftFromRustBuffer[Possibility](c, rb)
+}
+
+func (c FfiConverterPossibility) Lower(value Possibility) C.RustBuffer {
+	return LowerIntoRustBuffer[Possibility](c, value)
+}
+
+func (c FfiConverterPossibility) LowerExternal(value Possibility) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[Possibility](c, value))
+}
+func (FfiConverterPossibility) Read(reader io.Reader) Possibility {
+	id := readInt32(reader)
+	switch id {
+	case 1:
+		return PossibilityPossible{}
+	case 2:
+		return PossibilityBlocked{
+			FfiConverterLocalizedTextINSTANCE.Read(reader),
+		}
+	case 3:
+		return PossibilityAbsent{}
+	default:
+		panic(fmt.Sprintf("invalid enum value %v in FfiConverterPossibility.Read()", id))
+	}
+}
+
+func (FfiConverterPossibility) Write(writer io.Writer, value Possibility) {
+	switch variant_value := value.(type) {
+	case PossibilityPossible:
+		writeInt32(writer, 1)
+	case PossibilityBlocked:
+		writeInt32(writer, 2)
+		FfiConverterLocalizedTextINSTANCE.Write(writer, variant_value.Reason)
+	case PossibilityAbsent:
+		writeInt32(writer, 3)
+	default:
+		_ = variant_value
+		panic(fmt.Sprintf("invalid enum value `%v` in FfiConverterPossibility.Write", value))
+	}
+}
+
+type FfiDestroyerPossibility struct{}
+
+func (_ FfiDestroyerPossibility) Destroy(value Possibility) {
+	value.Destroy()
+}
+
 // Resolution state of a link-preview embed. Defined now as the leaf the model names;
 // the `LinkPreview` block that carries it is a P4 feature (render-model.md § D4), where
 // the manager resolves metadata off-thread and re-emits with `Resolved`.
@@ -4304,6 +4646,54 @@ type FfiDestroyerPreviewState struct{}
 
 func (_ FfiDestroyerPreviewState) Destroy(value PreviewState) {
 	value.Destroy()
+}
+
+// Where the read that decides an affordance stands (`docs/goal/ui/README.md`
+// § Offer only what is possible, rule 5: unknown is not possible).
+//
+// A page whose affordance waits on a read hands the read's state to
+// [`Possibility::from_read`], which gives the one answer every app paints
+// from: a pre-read control is never enabled on a guess, and never disabled
+// without its reason.
+type ReadState uint
+
+const (
+	// Not yet answered: what the read decides is not known.
+	ReadStatePending ReadState = 1
+	// The read came back with an error: the answer is still not known, and
+	// the person is told the read failed rather than that it is loading.
+	ReadStateFailed ReadState = 2
+	// The read resolved: the page decides from what it holds.
+	ReadStateResolved ReadState = 3
+)
+
+type FfiConverterReadState struct{}
+
+var FfiConverterReadStateINSTANCE = FfiConverterReadState{}
+
+func (c FfiConverterReadState) Lift(rb RustBufferI) ReadState {
+	return LiftFromRustBuffer[ReadState](c, rb)
+}
+
+func (c FfiConverterReadState) Lower(value ReadState) C.RustBuffer {
+	return LowerIntoRustBuffer[ReadState](c, value)
+}
+
+func (c FfiConverterReadState) LowerExternal(value ReadState) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[ReadState](c, value))
+}
+func (FfiConverterReadState) Read(reader io.Reader) ReadState {
+	id := readInt32(reader)
+	return ReadState(id)
+}
+
+func (FfiConverterReadState) Write(writer io.Writer, value ReadState) {
+	writeInt32(writer, int32(value))
+}
+
+type FfiDestroyerReadState struct{}
+
+func (_ FfiDestroyerReadState) Destroy(value ReadState) {
 }
 
 // Uniform relative-time buckets. Thresholds are fixed by
@@ -4418,6 +4808,46 @@ type FfiDestroyerRelativeTimestamp struct{}
 
 func (_ FfiDestroyerRelativeTimestamp) Destroy(value RelativeTimestamp) {
 	value.Destroy()
+}
+
+// Whether the element's governing switch or condition shows it
+// (ui.yaml's `shown_when`). An element nothing governs is [`Relevance::Shown`].
+type Relevance uint
+
+const (
+	// Its switch is on, its condition holds, or nothing governs it.
+	RelevanceShown Relevance = 1
+	// Its switch is off or its condition does not hold: not painted.
+	RelevanceHidden Relevance = 2
+)
+
+type FfiConverterRelevance struct{}
+
+var FfiConverterRelevanceINSTANCE = FfiConverterRelevance{}
+
+func (c FfiConverterRelevance) Lift(rb RustBufferI) Relevance {
+	return LiftFromRustBuffer[Relevance](c, rb)
+}
+
+func (c FfiConverterRelevance) Lower(value Relevance) C.RustBuffer {
+	return LowerIntoRustBuffer[Relevance](c, value)
+}
+
+func (c FfiConverterRelevance) LowerExternal(value Relevance) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[Relevance](c, value))
+}
+func (FfiConverterRelevance) Read(reader io.Reader) Relevance {
+	id := readInt32(reader)
+	return Relevance(id)
+}
+
+func (FfiConverterRelevance) Write(writer io.Writer, value Relevance) {
+	writeInt32(writer, int32(value))
+}
+
+type FfiDestroyerRelevance struct{}
+
+func (_ FfiDestroyerRelevance) Destroy(value Relevance) {
 }
 
 // A block-level node. The text variants are the typed form of today's
@@ -5201,6 +5631,48 @@ type FfiDestroyerSyncDisplayState struct{}
 func (_ FfiDestroyerSyncDisplayState) Destroy(value SyncDisplayState) {
 }
 
+// Which of the three containers holds the element (ui.yaml's `first`,
+// `back`, `settings`; `ui/README.md` § Placement, cost and explanation).
+type Tier uint
+
+const (
+	// The page body's first view.
+	TierFirst Tier = 1
+	// One step back: the page's overflow disclosure, at the end of its body.
+	TierBack Tier = 2
+	// Not on its page at all: a row of the Settings sub-page its surface names.
+	TierSettings Tier = 3
+)
+
+type FfiConverterTier struct{}
+
+var FfiConverterTierINSTANCE = FfiConverterTier{}
+
+func (c FfiConverterTier) Lift(rb RustBufferI) Tier {
+	return LiftFromRustBuffer[Tier](c, rb)
+}
+
+func (c FfiConverterTier) Lower(value Tier) C.RustBuffer {
+	return LowerIntoRustBuffer[Tier](c, value)
+}
+
+func (c FfiConverterTier) LowerExternal(value Tier) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[Tier](c, value))
+}
+func (FfiConverterTier) Read(reader io.Reader) Tier {
+	id := readInt32(reader)
+	return Tier(id)
+}
+
+func (FfiConverterTier) Write(writer io.Writer, value Tier) {
+	writeInt32(writer, int32(value))
+}
+
+type FfiDestroyerTier struct{}
+
+func (_ FfiDestroyerTier) Destroy(value Tier) {
+}
+
 // Where an unsent change stands — the three states of
 // `account-offline-mutation.md` § The offline-mutation contract →
 // *The unsent-changes surface*, derived exactly as the drain derives its hold
@@ -5638,6 +6110,53 @@ type FfiDestroyerOptionalMapStringString struct{}
 func (_ FfiDestroyerOptionalMapStringString) Destroy(value *map[string]string) {
 	if value != nil {
 		FfiDestroyerMapStringString{}.Destroy(*value)
+	}
+}
+
+type FfiConverterSequenceBool struct{}
+
+var FfiConverterSequenceBoolINSTANCE = FfiConverterSequenceBool{}
+
+func (c FfiConverterSequenceBool) Lift(rb RustBufferI) []bool {
+	return LiftFromRustBuffer[[]bool](c, rb)
+}
+
+func (c FfiConverterSequenceBool) Read(reader io.Reader) []bool {
+	length := readInt32(reader)
+	if length == 0 {
+		return nil
+	}
+	result := make([]bool, 0, length)
+	for i := int32(0); i < length; i++ {
+		result = append(result, FfiConverterBoolINSTANCE.Read(reader))
+	}
+	return result
+}
+
+func (c FfiConverterSequenceBool) Lower(value []bool) C.RustBuffer {
+	return LowerIntoRustBuffer[[]bool](c, value)
+}
+
+func (c FfiConverterSequenceBool) LowerExternal(value []bool) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[[]bool](c, value))
+}
+
+func (c FfiConverterSequenceBool) Write(writer io.Writer, value []bool) {
+	if len(value) > math.MaxInt32 {
+		panic("[]bool is too large to fit into Int32")
+	}
+
+	writeInt32(writer, int32(len(value)))
+	for _, item := range value {
+		FfiConverterBoolINSTANCE.Write(writer, item)
+	}
+}
+
+type FfiDestroyerSequenceBool struct{}
+
+func (FfiDestroyerSequenceBool) Destroy(sequence []bool) {
+	for _, value := range sequence {
+		FfiDestroyerBool{}.Destroy(value)
 	}
 }
 

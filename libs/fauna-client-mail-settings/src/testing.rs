@@ -15,7 +15,8 @@ use fauna_core::grant_event::GrantEvent;
 
 use crate::error::{NestError, SetMailEnabledError, SignerError};
 use crate::machine::{
-    DavSealPubkeys, FetchedSpamModel, IdentitySigner, NestClient, RegisteredRecipientPubkeys,
+    DavSealPubkeys, FetchedSpamModel, IdentitySigner, NestClient, OwnRecipientRegistration,
+    RegisteredRecipientPubkeys,
 };
 use fauna_protocol::bridge_routing::EpochSealKey;
 use fauna_protocol::wrapped_blob::{
@@ -58,6 +59,12 @@ pub struct FakeNestState {
     /// If set, `fetch_own_recipient_pubkey` returns this error — the read
     /// the connect-time refresh takes before it re-seals.
     pub fail_fetch_recipient_pubkey_with: Option<NestError>,
+    /// The nest's `actor_successions` names this actor a successor
+    /// (`is_succession_new_actor`): with no registration on file,
+    /// `fetch_own_recipient_pubkey` answers
+    /// [`OwnRecipientRegistration::AbsentSuccessionPending`], as the nest's
+    /// reply carries `succession_pending`. Default `false`.
+    pub succession_new_actor: bool,
     /// The capability tokens this fake nest "advertises" in `fauna.nest.info`
     /// (consumed by `nest_supports`). Empty by default ⇒ `nest_supports` is
     /// `false` for everything (e.g. `spam-model-sealed-at-rest` off ⇒ the
@@ -310,7 +317,7 @@ impl NestClient for FakeNestClient {
     async fn fetch_own_recipient_pubkey(
         &self,
         actor_id: [u8; 32],
-    ) -> Result<Option<RegisteredRecipientPubkeys>, NestError> {
+    ) -> Result<OwnRecipientRegistration, NestError> {
         let s = self.inner.lock().unwrap();
         if let Some(e) = &s.fail_fetch_recipient_pubkey_with {
             return Err(e.clone());
@@ -318,7 +325,8 @@ impl NestClient for FakeNestClient {
         // The nest's row is the last provision's (an atomic replace), the
         // three pairs read whole: a test seeding the row by hand pushes both
         // vectors, as the provision does.
-        Ok(s.provision_recipient_pubkey
+        let registered = s
+            .provision_recipient_pubkey
             .iter()
             .enumerate()
             .rev()
@@ -333,7 +341,12 @@ impl NestClient for FakeNestClient {
                     calendar: dav.calendar_pubkey,
                     card: dav.card_pubkey,
                 }
-            }))
+            });
+        Ok(match (registered, s.succession_new_actor) {
+            (Some(r), _) => OwnRecipientRegistration::Registered(r),
+            (None, true) => OwnRecipientRegistration::AbsentSuccessionPending,
+            (None, false) => OwnRecipientRegistration::Absent,
+        })
     }
     async fn nest_supports(&self, token: &str) -> Result<bool, NestError> {
         Ok(fauna_protocol::discovery::capability::supports(
@@ -599,6 +612,9 @@ pub fn a_mail_import_snapshot(step: crate::ImportStep) -> crate::MailImportSnaps
         rebuilt_mailboxes: Vec::new(),
         resume_needs_credentials: false,
         microsoft_signin_available: false,
+        // The native apps that use this fixture all give the machine a
+        // sign-in transport (`with_oauth_http`); web is the one without.
+        microsoft_signin_transport: true,
         microsoft_signin: None,
         source_remembered: false,
     }

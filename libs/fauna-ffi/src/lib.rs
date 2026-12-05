@@ -81,6 +81,21 @@ mod caltime;
 // the same Go-incompatibility reason as `nostr_key_source_label`; the Go
 // mail-bridge has no UI and therefore no gate to apply.
 mod offline;
+// presentation: the presentation answer's faces — the placement table's row
+// and `Presentation::of` (`ui/README.md` § Offer only what is possible → *The
+// presentation answer*), so the native apps read the table tui reads.
+// `value-format`-gated with the possibility faces above (it embeds
+// `Possibility`).
+#[cfg(feature = "value-format")]
+mod presentation;
+
+// forms: the form-validity predicates' faces (README.md § Offer only what is
+// possible, rule 4's form case) — the feed, search, nostr, family, folders
+// and subscription submits' shared
+// `Possibility` answers. `value-format`-gated for the same bare-`fauna_core`
+// reason as `offline`. See src/forms.rs.
+#[cfg(feature = "value-format")]
+mod forms;
 
 // Shared recipient-input classification (`fauna_core::resolve::classify_recipient`).
 // Like `spam`, its `#[uniffi::export]` fn returns built-in `Vec<String>` — no
@@ -461,6 +476,14 @@ pub use succession_aftermath::*;
 mod filter_marks;
 #[cfg(feature = "filter-marks")]
 pub use filter_marks::*;
+// Settings search (`ui/README.md` § Placement, cost and explanation, rule 9):
+// the shared index + match the five binding-layer apps call. Gated default-on
+// so the Go mail-bridge `--no-default-features` build drops it — no settings
+// UI on the bridge; keeps the Go bindings byte-identical.
+#[cfg(feature = "settings-search")]
+mod settings_search;
+#[cfg(feature = "settings-search")]
+pub use settings_search::*;
 
 // The T16 custody facet's boundary (`ui/devices.md` § Custody facet) — the FFI
 // projection of the shared fold's three row families plus the owner-side revoke

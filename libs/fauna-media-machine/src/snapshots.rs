@@ -116,6 +116,48 @@ pub struct ShareLinkSummary {
     pub url: Option<String>,
 }
 
+impl ShareLinkSummary {
+    /// Whether `share-link-item-copy-button` is offered on this row: only
+    /// where the shared re-derivation verified the URL (`url` is `Some`) —
+    /// absent otherwise, never a wrong link and never an inert control
+    /// (`share-links.md` § Flows → List; `ui/README.md` § Offer only what is
+    /// possible, rule 6).
+    pub fn copy_possibility(&self) -> fauna_core::possibility::Possibility {
+        if self.url.is_some() {
+            fauna_core::possibility::Possibility::Possible
+        } else {
+            fauna_core::possibility::Possibility::Absent
+        }
+    }
+
+    /// Whether `share-link-revoke-button` is offered on this row: only on an
+    /// Active link — an expired one already answers 410 and a revoked one has
+    /// no un-revoke, so neither has anything left to revoke and the control is
+    /// absent (`share-links.md` § Flows → Revoke).
+    pub fn revoke_possibility(&self) -> fauna_core::possibility::Possibility {
+        if self.state == fauna_client_share::LinkState::Active.as_str() {
+            fauna_core::possibility::Possibility::Possible
+        } else {
+            fauna_core::possibility::Possibility::Absent
+        }
+    }
+}
+
+/// [`ShareLinkSummary::copy_possibility`] over FFI (a UniFFI record carries
+/// no methods).
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn share_link_copy_possibility(row: ShareLinkSummary) -> fauna_core::possibility::Possibility {
+    row.copy_possibility()
+}
+
+/// [`ShareLinkSummary::revoke_possibility`] over FFI.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn share_link_revoke_possibility(
+    row: ShareLinkSummary,
+) -> fauna_core::possibility::Possibility {
+    row.revoke_possibility()
+}
+
 /// The share-link list surface (`share-link-list`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
@@ -349,4 +391,51 @@ pub struct MediaPageSnapshot {
     pub share_expiry_options: Vec<String>,
     /// The share-link list surface.
     pub share_links: ShareLinksSnapshot,
+}
+
+#[cfg(test)]
+mod share_link_row_tests {
+    use super::*;
+    use fauna_core::possibility::Possibility;
+
+    fn row(state: &str, url: Option<&str>) -> ShareLinkSummary {
+        ShareLinkSummary {
+            token_id: "ab".repeat(16),
+            name: "clip.mp4".into(),
+            expires_at: 1_800_000_000,
+            state: state.into(),
+            url: url.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn copy_is_offered_only_for_a_verified_url() {
+        let verified = row("active", Some("https://nest.example/s/x#k"));
+        assert_eq!(verified.copy_possibility(), Possibility::Possible);
+        assert_eq!(
+            row("active", None).copy_possibility(),
+            Possibility::Absent,
+            "a re-derivation mismatch gives no link, never a wrong one"
+        );
+        assert_eq!(share_link_copy_possibility(verified), Possibility::Possible);
+    }
+
+    #[test]
+    fn revoke_is_offered_only_on_an_active_link() {
+        assert_eq!(
+            row("active", None).revoke_possibility(),
+            Possibility::Possible
+        );
+        for gone in ["expired", "revoked"] {
+            assert_eq!(
+                row(gone, None).revoke_possibility(),
+                Possibility::Absent,
+                "{gone}: nothing left to revoke"
+            );
+        }
+        assert_eq!(
+            share_link_revoke_possibility(row("revoked", None)),
+            Possibility::Absent
+        );
+    }
 }

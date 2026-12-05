@@ -35,6 +35,11 @@ use crate::pages::Page;
 /// maps it to ratatui's `Color::Rgb` at paint time.
 pub type Rgb = [u8; 3];
 
+/// The automation attr an element's explanation rides on — its accessible
+/// description (`ui/README.md` § Placement, cost and explanation, rule 8;
+/// [`Element::explained`]).
+pub const DESCRIPTION_ATTR: &str = "description";
+
 /// An editable field's identity — what `/element/type` and `/element/clear`
 /// write, and what a keystroke into a focused [`Role::Input`] appends to.
 ///
@@ -95,6 +100,15 @@ pub enum Gesture {
     /// on both actuation paths — a disk sweep and, only when credentials
     /// survived, the same credential erase a sign-out runs inline.
     RetrySignOutResidue,
+    /// `page-overflow-toggle` — open or close the page's overflow disclosure
+    /// (`crate::app::App::overflow_open`). One generic gesture for every
+    /// page: the overflow is a container, never a page's own control.
+    ToggleOverflow,
+    /// `explain-close` — close the open explanation (`crate::app::App::close_explain`)
+    /// and hand the focus back to the explained element. One generic gesture
+    /// for every page, like [`Self::ToggleOverflow`]: the explain component is
+    /// a container, never a page's own control.
+    CloseExplain,
     /// A sidebar `{page}-tab` row. Selection *is* navigation (the linux
     /// `gtk::ListBox` sidebar convention), so this carries no confirm step.
     Nav(Page),
@@ -120,6 +134,11 @@ pub enum Gesture {
         home: Option<String>,
     },
     Events(crate::events::Action),
+    /// `folder-paywall-step` / `folder-destination-step`
+    /// — a folder row's jump to the place its gate's reason names
+    /// (`crate::settings::folders::go_to_step`). It crosses pages, so it sits
+    /// outside `crate::settings::Action` like [`Self::OpenSearchResult`].
+    FoldersStep(crate::settings::folders::FolderStep),
     /// A Settings-shell gesture (`crate::settings`) — sub-page nav
     /// (`OpenTuiSettings` / `NavBack`) or the external-media select. All local,
     /// so both actuation paths dispatch it synchronously (no network op).
@@ -283,7 +302,8 @@ impl Gesture {
             | Gesture::OpenRoomSearchHit(_)
             | Gesture::SelectCalendar(_)
             | Gesture::ToggleCalendarVisibility(_)
-            | Gesture::OpenEventDetail(_) => None,
+            | Gesture::OpenEventDetail(_)
+            | Gesture::FoldersStep(_) => None,
             // The pre-authentication surfaces. A launch/wizard/unlock screen is
             // reached precisely when there is no session yet, so gating it on
             // "no live nest" would desensitize the controls whose whole job is
@@ -291,7 +311,9 @@ impl Gesture {
             Gesture::Wizard(_)
             | Gesture::Launch(_)
             | Gesture::Unlock(_)
-            | Gesture::RetrySignOutResidue => None,
+            | Gesture::RetrySignOutResidue
+            | Gesture::ToggleOverflow
+            | Gesture::CloseExplain => None,
             // Retiring talks to the cloud provider, never to a nest — it is
             // built to work exactly when no nest is reachable
             // (`nest-retirement.md` § Goal), so the offline gate must never
@@ -1411,6 +1433,15 @@ pub struct Element {
     /// § Rendering — *A page whose LAYOUT is load-bearing asserts the paint*).
     /// So the default is "a button looks like a button" and the grids opt out.
     pub cell: bool,
+    /// Paint this label as frame `n` of the terminal's indeterminate activity
+    /// glyph ([`crate::spinner`]) instead of its `text` — set via
+    /// [`Element::spinning`]. Paint-only, like [`Element::label`]: the registry
+    /// keeps `text` (the shared `status_glyph`), so a driver's read never
+    /// depends on which frame happened to be painted. The one consumer is the
+    /// `running` paint of `provisioning-step-checkbox`
+    /// (`onboarding-provisioning.md` § 6 *A running step shows activity, never
+    /// an attempt count*).
+    pub spinner: Option<usize>,
     /// The element's **second** gesture: what a double-press actuates, when
     /// that is a different action from the single press — set via
     /// [`Element::double_clickable`].
@@ -1459,9 +1490,45 @@ pub struct Element {
     /// dwell to another whenever the window changed between the two reads — the
     /// mid-rebuild misattribution `fauna_feed::CueRow::post_id` forbids.
     pub cue: Option<crate::feed::cues::CueSubject>,
+    /// The shared-Rust predicate's answer for this affordance, set via
+    /// [`Element::possible`]: may it succeed now, and if not, why
+    /// (`docs/goal/ui/README.md` § Offer only what is possible, rule 6).
+    ///
+    /// **A declaration, never a decision.** The page states the answer its
+    /// predicate gave; [`crate::app::App::page_elements`] is the one seam that
+    /// acts on it, folding it with the offline gate: `Blocked` disables the
+    /// element (the reason painted), `Absent` drops it from the list. The
+    /// builder deliberately leaves [`Self::enabled`] alone, so a page that
+    /// builds its elements past the seam leaves a blocked control enabled, and
+    /// the walk invariant I8 (`crate::walk`) reds on it.
+    ///
+    /// In-process only, like [`observation`](Self::observation): no `attrs`
+    /// entry. A driver reads the decision through `is_enabled` and the painted
+    /// reason, never the declaration.
+    pub possibility: Option<fauna_core::possibility::Possibility>,
 }
 
 impl Element {
+    /// Declare the shared predicate's answer for this affordance (see
+    /// [`Self::possibility`]). The seam in
+    /// [`crate::app::App::page_elements`] applies it; this only records it.
+    pub fn possible(mut self, answer: fauna_core::possibility::Possibility) -> Self {
+        self.possibility = Some(answer);
+        self
+    }
+
+    /// Whether the seam leaves this element enabled — its own flag and its
+    /// declared answer together, the offline gate aside. For a page's unit
+    /// tests, which read element lists from before the seam ran.
+    #[cfg(test)]
+    pub fn offered(&self) -> bool {
+        self.enabled
+            && self
+                .possibility
+                .as_ref()
+                .is_none_or(fauna_core::possibility::Possibility::is_possible)
+    }
+
     /// Declare that this element paints the body of `record` — the T1
     /// observation the shell reports once the element is really on screen.
     ///
@@ -1503,6 +1570,18 @@ impl Element {
     /// "prompt: value" (a contact field's "Postal code", a MUA row's "IMAP
     /// host"). Paint-only: [`Element::text`] stays the bare value, which is what
     /// the registry hands every driver's `get_text`.
+    /// Paint as frame `frame` of the activity glyph (see [`Element::spinner`]).
+    /// Label-only: a debug build asserts on misuse, the [`Element::cell`] shape.
+    pub fn spinning(mut self, frame: usize) -> Self {
+        debug_assert!(
+            matches!(self.role, Role::Label),
+            "Element::spinning is for Role::Label — {} is not one",
+            self.id
+        );
+        self.spinner = Some(frame);
+        self
+    }
+
     pub fn labelled(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());
         self
@@ -1730,9 +1809,11 @@ impl Element {
             nav: false,
             nav_back: false,
             cell: false,
+            spinner: None,
             dbl: None,
             observation: None,
             cue: None,
+            possibility: None,
         }
     }
 
@@ -1809,9 +1890,11 @@ impl Element {
             nav: false,
             nav_back: false,
             cell: false,
+            spinner: None,
             dbl: None,
             observation: None,
             cue: None,
+            possibility: None,
         }
     }
 
@@ -1853,9 +1936,11 @@ impl Element {
             nav: false,
             nav_back: false,
             cell: false,
+            spinner: None,
             dbl: None,
             observation: None,
             cue: None,
+            possibility: None,
         }
     }
 
@@ -1877,6 +1962,66 @@ impl Element {
         action: crate::launch::LaunchAction,
     ) -> Self {
         Element::gesture_button(id, text, true, Gesture::Launch(action))
+    }
+
+    /// The overflow disclosure's one toggle (`page-overflow-toggle`), painted
+    /// at the end of a page body that has a one-step-back element
+    /// (`ui/README.md` § Offer only what is possible → *The three
+    /// containers*): a disclosure glyph and "More", its `state` attr `open` or
+    /// `closed`.
+    pub fn overflow_toggle(open: bool) -> Self {
+        let glyph = if open { "\u{25be}" } else { "\u{25b8}" };
+        let mut toggle = Element::gesture_button(
+            fauna_ui_ids::PAGE_OVERFLOW_TOGGLE,
+            format!("{glyph} {}", fauna_i18n::strings::common::MORE),
+            true,
+            Gesture::ToggleOverflow,
+        );
+        toggle.attrs.push((
+            "state".to_string(),
+            if open { "open" } else { "closed" }.to_string(),
+        ));
+        toggle
+    }
+
+    /// The explain component's opened text (`explain-text`): the explained
+    /// element's explanation, painted on the line below it while open
+    /// (`ui/README.md` § Placement, cost and explanation, rule 8). A label, so
+    /// the ring passes over it to [`Self::explain_close`].
+    pub fn explain_text(text: impl Into<String>) -> Self {
+        Element::label(fauna_ui_ids::EXPLAIN_TEXT, text)
+    }
+
+    /// The explain component's close control (`explain-close`); Esc does the
+    /// same (`crate::app::App::handle_key`).
+    pub fn explain_close() -> Self {
+        Element::gesture_button(
+            fauna_ui_ids::EXPLAIN_CLOSE,
+            fauna_i18n::strings::common::CLOSE,
+            true,
+            Gesture::CloseExplain,
+        )
+    }
+
+    /// Give this element an explanation behind the explain component (rule 8),
+    /// carried as its accessible description: the registry answers it as the
+    /// `description` attr ([`DESCRIPTION_ATTR`]) — the channel the GUI apps'
+    /// screen readers read with no extra gesture — and `?`/F1 on the focused
+    /// element opens it. tui draws no glyph for it.
+    ///
+    /// No page calls it yet: each page's explanations move behind the
+    /// component in its placement pass, so outside the tests it is unused.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn explained(self, text: impl Into<String>) -> Self {
+        self.attr(DESCRIPTION_ATTR, text)
+    }
+
+    /// The explanation [`Self::explained`] gave this element, if any.
+    pub fn explanation(&self) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(key, _)| key == DESCRIPTION_ATTR)
+            .map(|(_, text)| text.as_str())
     }
 
     /// A sidebar `{page}-tab` row. Enabled always; the focus ring landing on it
@@ -1911,9 +2056,11 @@ impl Element {
             nav: false,
             nav_back: false,
             cell: false,
+            spinner: None,
             dbl: None,
             observation: None,
             cue: None,
+            possibility: None,
         }
     }
 
@@ -1935,9 +2082,11 @@ impl Element {
             nav: false,
             nav_back: false,
             cell: false,
+            spinner: None,
             dbl: None,
             observation: None,
             cue: None,
+            possibility: None,
         }
     }
 
@@ -1967,9 +2116,11 @@ impl Element {
             nav: false,
             nav_back: false,
             cell: false,
+            spinner: None,
             dbl: None,
             observation: None,
             cue: None,
+            possibility: None,
         }
     }
 
@@ -2010,9 +2161,11 @@ impl Element {
             nav: false,
             nav_back: false,
             cell: false,
+            spinner: None,
             dbl: None,
             observation: None,
             cue: None,
+            possibility: None,
         }
     }
 
@@ -2040,9 +2193,11 @@ impl Element {
             nav: false,
             nav_back: false,
             cell: false,
+            spinner: None,
             dbl: None,
             observation: None,
             cue: None,
+            possibility: None,
         }
     }
 
@@ -2077,9 +2232,11 @@ impl Element {
             nav: false,
             nav_back: false,
             cell: false,
+            spinner: None,
             dbl: None,
             observation: None,
             cue: None,
+            possibility: None,
         }
     }
 

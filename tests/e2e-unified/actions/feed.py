@@ -146,7 +146,7 @@ class FeedActions:
         (draft persistence) rather than posting through it."""
         self._open_composer()
 
-    def compose_body_text(self) -> str:
+    def compose_body_text(self, *, scope: str | None = None) -> str:
         """Return the composer's current body text (the ``compose-text-field``
         value) — used to assert a feed draft survived an app restart
         (``docs/goal/behavior/reserved-folders.md`` § Drafts Sync,
@@ -157,7 +157,10 @@ class FeedActions:
         legs that are wired. Each app adds its arm as its draft leg lands —
         raise loudly until then rather than silently passing, since a vacuous
         read is exactly how a draft assertion would pass on an app that
-        persists nothing."""
+        persists nothing.
+
+        ``scope`` names a container to read inside — ``feed-compose-dialog``,
+        whose field linux and web paint beside the inline composer's own."""
         if self.driver.is_macos() or self.driver.is_ios():
             # macOS/iOS back `compose-text-field` with an automationField-bound
             # text view (`MacFeedDetailView.swift`/`FeedListView.swift`), the
@@ -165,21 +168,21 @@ class FeedActions:
             # uses for `dm-text-field` — the in-process agent's element read
             # returns the bound `composeText` verbatim, "" when empty (no
             # placeholder-scrape fallback).
-            return self.driver.get_text("compose-text-field")
+            return self.driver.get_text("compose-text-field", scope=scope)
         if self.driver.is_linux():
             # The linux compose-text-field is a gtk::TextView (post_list.rs,
             # same widget kind as `dm-text-field`); the automation agent's
             # find.rs:text_of returns its TextBuffer text verbatim, and an
             # EMPTY composer reads back as "" (no placeholder fallback) —
             # the same registry-direct contract as tui below.
-            return self.driver.get_text("compose-text-field")
+            return self.driver.get_text("compose-text-field", scope=scope)
         if self.driver.is_tui():
             # tui paints ``Element::input("compose-text-field", compose.text, …)``
             # (``apps/fauna-tui/src/feed/mod.rs:2684``) and ``Element::input``'s
             # ``value`` IS the element's ``text``, so the agent's element read
             # returns the draft body verbatim, and ``""`` when empty (no
             # placeholder fallback).
-            return self.driver.get_text("compose-text-field")
+            return self.driver.get_text("compose-text-field", scope=scope)
         if self.driver.is_android():
             # Compose's compose-text-field semantics reflect the field's own
             # TextFieldValue, so a plain get_text returns the draft body
@@ -188,7 +191,7 @@ class FeedActions:
             # empirically-verified Compose-semantics read
             # ConversationsActions.compose_visible_text's android arm already
             # relies on for dm-text-field.
-            return self.driver.get_text("compose-text-field")
+            return self.driver.get_text("compose-text-field", scope=scope)
         if self.driver.is_web():
             # Unlike conversations' `dm-text-field` (a CodeMirror 6 editor that
             # virtualizes its viewport and needs the `window.__fauna_editor_docs`
@@ -198,7 +201,7 @@ class FeedActions:
             # already special-cases `<input>`/`<textarea>`/`<select>` to read
             # `.value` (web-bridge/server.py), so no CodeMirror-style registry
             # read is needed — the same plain get_text call as tui/linux/android.
-            return self.driver.get_text("compose-text-field")
+            return self.driver.get_text("compose-text-field", scope=scope)
         if self.driver.is_windows():
             # windows' compose-text-field is a plain WinUI TextBox — the FlaUI
             # bridge's GetText reads it via ValuePattern.Value, which IS the field's
@@ -208,7 +211,7 @@ class FeedActions:
             # until 2026-09-21; witnessed on the plain-TextBox `handle-input` by
             # `test_identity_uri_handle_prefill.py`'s bare-secret case) — the same
             # contract as linux/tui/android/web above.
-            return self.driver.get_text("compose-text-field")
+            return self.driver.get_text("compose-text-field", scope=scope)
         raise NotImplementedError(
             "feed compose_body_text is tui/linux/android/web/apple/windows-only "
             "(feed.md § Implementation status today)"
@@ -269,9 +272,15 @@ class FeedActions:
         under fleet load the real cause is usually the feed manager still
         booting. Latency-independent per convention 14: a generous ceiling
         polled to a deadline, costing a green run nothing.
+
+        Every app, not web alone: each paints the button from the draft's
+        shared answer (`feed_post_submit_possibility`, `ui/README.md` § Offer
+        only what is possible), and on a native app that answer reads the
+        manager's snapshot, which the typed text reaches a moment after the
+        keystroke. A click sent straight after typing hits a button still
+        painted for the empty draft, and every agent refuses a click on a
+        disabled control (macOS's 409 *element is disabled*).
         """
-        if not self.driver.is_web():
-            return
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self.driver.is_enabled("post-submit-button"):
@@ -281,10 +290,15 @@ class FeedActions:
             body = self.compose_body_text()
         except Exception as e:  # noqa: BLE001 — diagnostic only; never mask the timeout
             body = f"<{type(e).__name__}: {e}>"
+        try:
+            reason = self.driver.blocked_reason("post-submit-button")
+        except Exception as e:  # noqa: BLE001 — diagnostic only; never mask the timeout
+            reason = f"<{type(e).__name__}: {e}>"
         raise AssertionError(
-            "web: 'post-submit-button' still disabled after "
-            f"{timeout:.0f}s — web gates it on "
-            "`composing || !composeBody.trim() || !feedReady`. Observed: "
+            f"'post-submit-button' still disabled after {timeout:.0f}s "
+            f"(its painted reason: {reason!r}) — web gates it on "
+            "`composing || !composeBody.trim() || !feedReady`, a native app on "
+            "the feed manager being built and the draft's shared answer. Observed: "
             f"compose-text-field present={self.driver.is_visible('compose-text-field')}, "
             f"compose-body={body!r}, "
             f"compose-file-ready={self.driver.is_visible('compose-file-ready')}, "
@@ -504,10 +518,6 @@ class FeedActions:
         body = "\n".join(tail)
         return f"\n--- browser console (last {len(tail)} of {len(lines)}) ---\n{head}{body}"
 
-    def _use_compose_state(self) -> bool:
-        """Use state protocol for compose on clients where compose UI is inaccessible."""
-        return self.driver.is_macos()
-
     def create_post(
         self, text: str, timeout: float = 20, expect_top: str | None = None
     ) -> None:
@@ -526,14 +536,6 @@ class FeedActions:
         at its display cap the text match is the only signal that can see a new
         post land, so a raw-body match would time out with the post on top."""
         expected = text if expect_top is None else expect_top
-        if self._use_compose_state():
-            # set_state returns once the compose model is patched; the app then
-            # submits + reloads the feed asynchronously. Wait for the post to
-            # land (state read) so callers don't race the in-flight reload.
-            initial = self.post_count()
-            self.driver.set_state({"compose": {"post": {"body": text}}})
-            self._wait_for_new_post(initial, expected_text=expected, timeout=timeout)
-            return
         self._open_composer()
         initial = self._settled_post_count()
         self.driver.type_text("compose-text-field", text)
@@ -752,11 +754,26 @@ class FeedActions:
             return self.driver.get_text("gated-post-price", scope=f"post-card[{card}]")
         return self.driver.get_text("gated-post-price", index=index)
 
-    def buy_unlock_offer(self, index: int = 0, *, card: int | None = None) -> None:
+    def buy_unlock_offer(
+        self, index: int = 0, *, card: int | None = None,
+        timeout: float = RPC_ROUNDTRIP_S,
+    ) -> None:
         """Click the index-th sold post's self-serve buy affordance
         (`gated-post-buy-button`) — starts the purchase (the existing
         subscribe flow against the resolved offer's tier) without a claim
         code.
+
+        It presses the button the app offers at that moment, waiting for it
+        the way a user waits for it to come back. The offer is not part of the
+        feed page: `FeedManager::resolve_post_unlock_offer` resolves it after
+        the card paints, and every feed reload rebuilds the post with
+        `unlock_offer: None` until the next resolve lands. A reload right
+        after sign-in can therefore blank the button after
+        `wait_for_unlock_offer_price` saw the price settle, and a press then
+        finds nothing (0.1.7's candidate reading: `404 not found` on
+        `post-card[0]`). A press the bridge answers with `LookupError` invoked
+        nothing, so it waits again. A Buy never offered within ``timeout``
+        fails naming the card, having pressed nothing (convention 14).
 
         Fire-and-forget from the UI's own view: the click returns as soon as
         the handler is invoked, while the subscribe round trip is still in
@@ -765,10 +782,28 @@ class FeedActions:
         ``card`` aims the click at one post card instead of the index-th
         button on screen.
         """
-        if card is not None:
-            self.driver.click("gated-post-buy-button", scope=f"post-card[{card}]")
-            return
-        self.driver.click("gated-post-buy-button", index=index)
+        scope = f"post-card[{card}]" if card is not None else None
+        where = scope if scope is not None else f"index {index}"
+        need = 1 if scope is not None else index + 1
+        deadline = time.monotonic() + timeout
+        while True:
+            if self.driver.count("gated-post-buy-button", scope=scope) >= need:
+                try:
+                    if scope is not None:
+                        self.driver.click("gated-post-buy-button", scope=scope)
+                    else:
+                        self.driver.click("gated-post-buy-button", index=index)
+                    return
+                except LookupError:
+                    # Gone between the count and the press: a reload repainted
+                    # the card without its offer. Nothing was pressed.
+                    pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"gated-post-buy-button at {where} was not offered within "
+                    f"{timeout}s; error={self.driver_error_text()!r}"
+                )
+            time.sleep(0.2)
 
     def wait_for_unlock_offer_cleared(
         self, timeout: float = 30.0, *, card: int | None = None
@@ -856,12 +891,6 @@ class FeedActions:
 
     def create_post_with_tags(self, text: str, tags: str) -> None:
         """Type text + tags, submit, wait for post to appear."""
-        if self._use_compose_state():
-            initial = self.post_count()
-            tag_list = [t.strip() for t in tags.split(",")]
-            self.driver.set_state({"compose": {"post": {"body": text, "tags": tag_list}}})
-            self._wait_for_new_post(initial, expected_text=text)
-            return
         self._open_composer()
         initial = self._settled_post_count()
         self.driver.type_text("compose-text-field", text)
@@ -1969,6 +1998,16 @@ class FeedActions:
         taps to read the post; a card with no text painted (a blocked or
         placeholder card) still takes the whole-card click."""
         scope = f"post-card[{index}]"
+        # The list's cards are back before the click: on ios the detail is a
+        # pushed view, and the cards re-register a moment after it pops, so a
+        # second open straight after `close_post_detail` could find none.
+        deadline = time.monotonic() + 10.0
+        while self.driver.count("post-card") <= index:
+            assert time.monotonic() < deadline, (
+                f"post-card[{index}] never painted: "
+                f"{self.driver.count('post-card')} card(s) on the feed"
+            )
+            time.sleep(0.2)
         if self.driver.is_web() and self.driver.is_visible("feed-post-text", scope=scope):
             self.driver.click("feed-post-text", scope=scope)
             return

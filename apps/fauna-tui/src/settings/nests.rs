@@ -151,6 +151,20 @@ pub(crate) fn blessing_door(
     )
 }
 
+/// The Nests page's pairing-mark door — the account plane's
+/// `fauna.state.pairing-mark`, through the shared impl every runtime-hosting
+/// app wires beside the blessing door, over this app's slot: a link or an
+/// unlink here repaints a sibling seat's open Nests page.
+pub(crate) fn pairing_mark_door(
+    runtime: super::AccountRuntimeSlot,
+) -> Arc<dyn fauna_client_pair::PairingMarkStore> {
+    Arc::new(
+        fauna_client_account_runtime::pairing_marks::PlanePairingMarks::new(move || {
+            runtime.lock().ok().and_then(|handle| handle.clone())
+        }),
+    )
+}
+
 /// The succession-ledger door — the account plane's
 /// `fauna.state.succession-ledger` (the grant log and its marks) over the same
 /// slot, resolved at every call: a machine built before the runtime lands
@@ -194,6 +208,7 @@ impl NestsState {
         runtime: super::AccountRuntimeSlot,
         mail: Arc<dyn fauna_client_config::MailStore>,
     ) -> Self {
+        let marks = pairing_mark_door(runtime.clone());
         let machine = match crate::mail_glue::build_linked_nests_machine_with_trust(
             Arc::clone(&nest),
             secret_hex,
@@ -209,7 +224,8 @@ impl NestsState {
                 tracing::error!("[settings/nests] build trust machine: {e}");
                 fauna_client_pair::build_linked_nests_machine(nest)
             }
-        };
+        }
+        .with_pairing_marks(marks);
         NestsState {
             machine: Some(Arc::new(machine)),
             ..Default::default()
@@ -237,6 +253,61 @@ impl NestsState {
             .find(|r| r.nest_id == nest_id)
     }
 
+    /// The forward queue's Retry/Discard answer: the shared
+    /// `forward_queue_actions_possibility` over the snapshot's queue.
+    pub fn forward_queue_answer(&self) -> fauna_core::possibility::Possibility {
+        fauna_client_pair::forward_queue_actions_possibility(
+            self.snapshot.as_ref().and_then(|s| s.forward_queue.clone()),
+        )
+    }
+
+    /// The page-level restore form's submit answer: the shared draft
+    /// predicate over the typed address.
+    pub fn restore_submit_answer(&self) -> fauna_core::possibility::Possibility {
+        fauna_client_pair::custody_restore_submit_possibility(&self.restore_input)
+    }
+
+    /// Every row the page paints, home first.
+    fn rows(&self) -> impl Iterator<Item = &LinkedNestRow> {
+        self.snapshot
+            .iter()
+            .flat_map(|snap| snap.home.iter().chain(snap.pairings.iter()))
+    }
+
+    /// The Keep answer for the grant `grant_id` names: the shared
+    /// `TrustGrantRow::keep_possibility`, `Absent` for a grant no row holds.
+    pub fn grant_keep_answer(&self, grant_id: &[u8]) -> fauna_core::possibility::Possibility {
+        self.rows()
+            .flat_map(|r| r.trust_grants.iter())
+            .find(|g| g.grant_id == grant_id)
+            .map_or(fauna_core::possibility::Possibility::Absent, |g| {
+                g.keep_possibility()
+            })
+    }
+
+    /// The restore answer for the generation the address names: the shared
+    /// `TrustGenerationRow::restore_possibility`, `Absent` for a generation
+    /// no row lists.
+    pub fn generation_restore_answer(
+        &self,
+        destination_id: &str,
+        folder_name: &str,
+        path_hash: &str,
+        manifest_hash: &str,
+    ) -> fauna_core::possibility::Possibility {
+        self.rows()
+            .flat_map(|r| r.trust_generations.iter())
+            .find(|g| {
+                g.destination_id == destination_id
+                    && g.folder_name == folder_name
+                    && g.path_hash == path_hash
+                    && g.manifest_hash == manifest_hash
+            })
+            .map_or(fauna_core::possibility::Possibility::Absent, |g| {
+                g.restore_possibility()
+            })
+    }
+
     /// Resolve the open mint form into the `Mint` action it dispatches, or
     /// `None` when it isn't confirmable yet (no form, no pick, or a >1-candidate
     /// option whose holder hasn't been picked). Pure — the caller turns it into
@@ -244,7 +315,7 @@ impl NestsState {
     pub fn mint_action(&self) -> Option<LinkedNestsAction> {
         let form = self.mint.as_ref()?;
         let option = self.mint_option(form)?;
-        let holder = derive_holder(option, form.holder.as_deref())?;
+        let holder = fauna_client_pair::mint_holder(option, form.holder.clone())?;
         Some(LinkedNestsAction::Mint {
             nest_id: form.nest_id.clone(),
             holder_bridge_id: holder,
@@ -252,6 +323,17 @@ impl NestsState {
             // Named explicitly, so what confirm mints is what the select shows.
             duration: Some(self.mint_duration(form)?),
         })
+    }
+
+    /// The open mint form's confirm answer: the shared
+    /// `mint_draft_possibility` (a use picked, and its holder when several
+    /// services can hold it) — `None` with no form open.
+    pub fn mint_answer(&self) -> Option<fauna_core::possibility::Possibility> {
+        let form = self.mint.as_ref()?;
+        Some(fauna_client_pair::mint_draft_possibility(
+            self.mint_option(form).cloned(),
+            form.holder.clone(),
+        ))
     }
 
     /// The duration the open form mints: the user's pick, else the row's
@@ -279,23 +361,6 @@ fn option_default_duration(row: &LinkedNestRow, scope: Option<usize>) -> TrustGr
         Some(o) => fauna_client_pair::mint_option_default_duration(o, row.mint_default_duration),
         None => row.mint_default_duration,
     }
-}
-
-/// The holder a mint targets: the single candidate when an option derives
-/// exactly one (every option today), else the explicit pick from
-/// `nest-trust-mint-holder-select`. `None` means "not confirmable yet" — an
-/// ambiguous option with nothing picked, or a catalog entry with no candidate at
-/// all (which the shared builder does not emit, but which must not mint blind).
-fn derive_holder(option: &TrustMintOption, picked: Option<&str>) -> Option<String> {
-    if option.holder_candidates.len() > 1 {
-        let picked = picked?;
-        return option
-            .holder_candidates
-            .iter()
-            .find(|c| c.as_str() == picked)
-            .cloned();
-    }
-    option.holder_candidates.first().cloned()
 }
 
 /// The ordered ui.yaml `nests` element list: the page heading, the add-a-nest
@@ -331,11 +396,16 @@ pub(super) fn nests_elements(
             )
             .labelled(t::NEST_TO_LINK),
         );
-        els.push(Element::gesture_button(
-            ids::NESTS_ADD_SUBMIT_BUTTON,
-            t::ADD_SUBMIT,
-            !state.add_input.trim().is_empty(),
-            Gesture::Settings(Action::NestsSubmitAdd),
+        // The draft answer paints the submit with its reason (rule 4), as
+        // its own label while blocked (walk invariant I8).
+        els.push(super::mail::gated_button(
+            Element::gesture_button(
+                ids::NESTS_ADD_SUBMIT_BUTTON,
+                t::ADD_SUBMIT,
+                true,
+                Gesture::Settings(Action::NestsSubmitAdd),
+            ),
+            fauna_client_pair::link_input_possibility(&state.add_input),
         ));
         els.push(Element::gesture_button(
             ids::NESTS_ADD_CANCEL_BUTTON,
@@ -352,7 +422,7 @@ pub(super) fn nests_elements(
     // shared snapshot's `forward_queue`.
     let snapshot = state.snapshot.as_ref();
     if let Some(queue) = snapshot.and_then(|s| s.forward_queue.as_ref())
-        && queue.queued > 0
+        && queue.actions_possibility().is_shown()
     {
         push_forward_queue(&mut els, queue);
     }
@@ -423,15 +493,24 @@ fn push_custody_restore(els: &mut Vec<Element>, state: &NestsState) {
             )
             .labelled(t::CUSTODY_RESTORE_INPUT_LABEL),
         );
-        els.push(Element::gesture_button(
-            ids::NESTS_CUSTODY_RESTORE_SUBMIT_BUTTON,
-            t::CUSTODY_RESTORE_SUBMIT,
-            !state.restore_input.trim().is_empty()
-                && state.restore_notice != Some(RestoreNotice::Running),
-            Gesture::Settings(Action::NestsRestoreFromCustodian(
-                state.restore_input.trim().to_string(),
-            )),
-        ));
+        // The shared draft answer, and this app's own in-flight restore.
+        let running = state.restore_notice == Some(RestoreNotice::Running);
+        let submit = super::mail::gated_button(
+            Element::gesture_button(
+                ids::NESTS_CUSTODY_RESTORE_SUBMIT_BUTTON,
+                t::CUSTODY_RESTORE_SUBMIT,
+                true,
+                Gesture::Settings(Action::NestsRestoreFromCustodian(
+                    state.restore_input.trim().to_string(),
+                )),
+            ),
+            state.restore_submit_answer(),
+        );
+        els.push(if running {
+            submit.enabled(false)
+        } else {
+            submit
+        });
         els.push(Element::gesture_button(
             ids::NESTS_CUSTODY_RESTORE_CANCEL_BUTTON,
             t::CUSTODY_RESTORE_CANCEL,
@@ -524,6 +603,8 @@ fn push_nest_item(els: &mut Vec<Element>, state: &NestsState, row: &LinkedNestRo
             None => t::EXPIRY_NEVER,
         };
         els.push(Element::label(ids::NESTS_ITEM_EXPIRY, expiry).within(ids::NESTS_ITEM, i));
+    }
+    if row.unlink_possibility().is_shown() {
         els.push(
             Element::gesture_button(
                 ids::NESTS_ITEM_UNLINK_BUTTON,
@@ -666,7 +747,7 @@ fn push_trust_facet(els: &mut Vec<Element>, state: &NestsState, row: &LinkedNest
             // § Expiry / renewal → *Duration and blessing*) — home row only in
             // v1, like the rest of the facet. `state` mirrors the checkbox for
             // a driver (the toggle convention).
-            if row.is_home {
+            if row.blessed_possibility().is_shown() {
                 els.push(
                     Element::checkbox_gesture(
                         ids::NEST_TRUST_BLESSED_TOGGLE,
@@ -685,7 +766,7 @@ fn push_trust_facet(els: &mut Vec<Element>, state: &NestsState, row: &LinkedNest
             // non-empty — an empty catalog means nothing derivable or no
             // discoverable holder, and a picker that can only error is worse
             // than no picker (`nests.md` § Mint).
-            if !row.mint_options.is_empty() {
+            if row.mint_possibility().is_shown() {
                 push_mint_flow(els, state, row, i);
             }
         }
@@ -755,12 +836,15 @@ fn push_custody_nest_item(
         ids::NEST_TRUST_CUSTODY_HELD_BYTES,
         held_bytes_text(row.receipt.as_ref()),
     )));
-    els.push(nest(Element::gesture_button(
-        ids::NEST_TRUST_CUSTODY_REVOKE_BUTTON,
-        td::CUSTODY_REVOKE,
-        // A pending ceremony has minted nothing to revoke yet.
-        !row.pending,
-        Gesture::Settings(Action::CustodyRevoke(fold_index as u32)),
+    // The shared answer: a pending ceremony has minted nothing to revoke yet.
+    els.push(nest(super::mail::gated_button(
+        Element::gesture_button(
+            ids::NEST_TRUST_CUSTODY_REVOKE_BUTTON,
+            td::CUSTODY_REVOKE,
+            true,
+            Gesture::Settings(Action::CustodyRevoke(fold_index as u32)),
+        ),
+        row.revoke_possibility(),
     )));
     // The warm explicit restore gesture (`nests.md` § Trust facet — restore
     // from a custodian nest): the same command as the page-level form, the
@@ -839,7 +923,7 @@ fn push_grant_item(els: &mut Vec<Element>, grant: &TrustGrantRow, i: usize, j: u
     // Remove is deliberately NOT re-rendered — `nest-trust-grant-revoke` above
     // already is it, so Keep joins the affordance that exists instead of
     // minting a second revocation path.
-    if grant.unattested {
+    if grant.keep_possibility().is_shown() {
         els.push(nest(Element::label(
             ids::NEST_TRUST_GRANT_UNATTESTED_MARK,
             t::GRANT_UNATTESTED_MARK,
@@ -1011,7 +1095,7 @@ fn push_generation_item(
             t::GENERATION_STATUS_LISTED
         },
     )));
-    if !unreachable {
+    if generation.restore_possibility().is_shown() {
         // The address triple round-trips off the row unchanged — never a row
         // index, which would promote the wrong generation the moment this
         // flattened list is filtered or re-ordered.
@@ -1133,13 +1217,19 @@ fn push_mint_flow(els: &mut Vec<Element>, state: &NestsState, row: &LinkedNestRo
         );
     }
 
+    let answer = state
+        .mint_answer()
+        .unwrap_or(fauna_core::possibility::Possibility::Absent);
     els.push(
         Element::gesture_button(
             ids::NEST_TRUST_MINT_CONFIRM_BUTTON,
             t::MINT_CONFIRM,
-            state.mint_action().is_some(),
+            // The shared answer alone: a possible draft resolves the same
+            // option and holder `mint_action` does.
+            answer.is_possible(),
             Gesture::Settings(Action::NestsConfirmMint),
         )
+        .possible(answer)
         .within(ids::NESTS_ITEM, i),
     );
 }
@@ -1217,6 +1307,7 @@ mod tests {
             class: class.to_string(),
             kind: kind.map(str::to_string),
             tier: tier.map(str::to_string),
+            folder: None,
         }
     }
 
@@ -2504,6 +2595,35 @@ mod tests {
             .unwrap();
         assert!(submit.enabled);
         assert!(ids(&els).contains(&"nests-add-cancel-button"));
+    }
+
+    /// A blocked add submit carries its reason as its own label, so the
+    /// reason is within eyeshot (walk invariant I8) — the walk found
+    /// `nests.add_input_blank` painted nowhere on a freshly opened form.
+    #[test]
+    fn the_blocked_add_submit_paints_its_reason() {
+        let mut state = state_with(home_row());
+        state.add_form_open = true;
+        let els = nests_elements(&state, None);
+        let submit = els
+            .iter()
+            .find(|e| e.id == "nests-add-submit-button")
+            .unwrap();
+        assert!(!submit.enabled);
+        assert_eq!(
+            submit.label.as_deref(),
+            Some(fauna_i18n::strings::nests::ADD_INPUT_BLANK),
+            "the blank-draft reason must be painted on the submit",
+        );
+
+        state.add_input = "https://nest.example".to_string();
+        let els = nests_elements(&state, None);
+        let submit = els
+            .iter()
+            .find(|e| e.id == "nests-add-submit-button")
+            .unwrap();
+        assert!(submit.enabled);
+        assert_eq!(submit.label, None, "a possible submit carries no reason");
     }
 
     /// Row children are registered under their `nests-item` occurrence — the

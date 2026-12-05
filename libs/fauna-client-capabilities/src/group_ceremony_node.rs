@@ -434,6 +434,20 @@ impl CeremonyNode {
         self._node.close_inbound()
     }
 
+    /// Take this seat's endpoint down **gracefully** ([`PeerTransport::close`]):
+    /// every peer holding a connection to it — a counterpart mid-ceremony, a
+    /// member pulling a shared set — is told the connection is over, and the
+    /// accept loop ends with the closed endpoint. What a holder letting go of
+    /// the seat calls first: an endpoint only dropped leaves each connected
+    /// peer sending into its dead port, and on windows the port-unreachable
+    /// that answers leaves that peer's own socket receiving nothing more
+    /// (`p2p.md` § Implementation status today). Every other handle to this
+    /// node holds a dead one from then on.
+    pub async fn close(&self) {
+        self._node.close_inbound();
+        self.transport.close().await;
+    }
+
     /// Dial the co-present counterpart by the code they read out — the
     /// actor key IS the NodeId, so no registry lookup is involved (PT-1b).
     pub async fn dial(&self, peer: ActorId) -> anyhow::Result<Arc<PeerChannel>> {

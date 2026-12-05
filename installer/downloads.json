@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "about": "The downloads table on fauna.social/apps: one row per app, one column per operating system, one link per released file a user installs. The page links each file at the release of the version it was built for. The release workflow checks this file against the files it is about to publish, in both directions: every file named here must be among them, and every one of them must be named here or match `not_listed`. A release that adds or drops a platform cannot publish until this table says so.",
+  "about": "The downloads table on fauna.social/apps: one row per app, one column per operating system, one link per released file a user installs. The page links each file at the release of the version it was built for. Each release workflow checks the cells that name it, for the release artifacts the release builds, against the files it is about to publish, in both directions: every file such a cell names must be among the files it publishes, and every file it publishes must be named in such a cell or match its `not_listed` patterns. A file of an artifact the release does not build keeps the version it has, and the page links it at that version's release. A release workflow that adds a file cannot publish until one of its cells names the file or the file matches its `not_listed` patterns.",
   "columns": [
     { "id": "ios", "label": "iOS" },
     { "id": "macos", "label": "macOS" },
@@ -13,15 +13,15 @@
       "label": "Desktop",
       "cells": {
         "macos": [
-          { "label": "Apple Silicon", "file": "Fauna-{version}.dmg", "workflow": "release-macos.yml" }
+          { "label": "Apple Silicon", "file": "Fauna-{version}.dmg", "workflow": "release-macos.yml", "artifact": "macos-app" }
         ],
         "linux": [
-          { "label": "x64", "file": "fauna-linux-x86_64-linux", "workflow": "release.yml" },
-          { "label": "arm64", "file": "fauna-linux-aarch64-linux", "workflow": "release.yml" }
+          { "label": "x64 (.tar.gz)", "file": "fauna-desktop-x86_64-linux.tar.gz", "workflow": "release.yml", "artifact": "linux-packages" },
+          { "label": "arm64 (.tar.gz)", "file": "fauna-desktop-aarch64-linux.tar.gz", "workflow": "release.yml", "artifact": "linux-packages" }
         ],
         "windows": [
-          { "label": "x64", "file": "Fauna-Setup-x64.msi", "workflow": "release.yml" },
-          { "label": "arm64", "file": "Fauna-Setup-arm64.msi", "workflow": "release.yml" }
+          { "label": "x64", "file": "Fauna-Setup-x64.msi", "workflow": "release.yml", "artifact": "windows-msi" },
+          { "label": "arm64", "file": "Fauna-Setup-arm64.msi", "workflow": "release.yml", "artifact": "windows-msi" }
         ]
       }
     },
@@ -29,16 +29,16 @@
       "label": "Terminal and CLI",
       "cells": {
         "macos": [
-          { "label": "arm64", "file": "fauna-tui-aarch64-darwin.tar.gz", "workflow": "release-macos.yml" },
-          { "label": "x64", "file": "fauna-tui-x86_64-darwin.tar.gz", "workflow": "release-macos.yml" }
+          { "label": "arm64", "file": "fauna-tui-aarch64-darwin.tar.gz", "workflow": "release-macos.yml", "artifact": "macos-app" },
+          { "label": "x64", "file": "fauna-tui-x86_64-darwin.tar.gz", "workflow": "release-macos.yml", "artifact": "macos-app" }
         ],
         "linux": [
-          { "label": "x64", "file": "fauna-tui-x86_64-linux.tar.gz", "workflow": "release.yml" },
-          { "label": "arm64", "file": "fauna-tui-aarch64-linux.tar.gz", "workflow": "release.yml" }
+          { "label": "x64", "file": "fauna-tui-x86_64-linux.tar.gz", "workflow": "release.yml", "artifact": "linux-packages" },
+          { "label": "arm64", "file": "fauna-tui-aarch64-linux.tar.gz", "workflow": "release.yml", "artifact": "linux-packages" }
         ],
         "windows": [
-          { "label": "x64", "file": "fauna-tui-x64-windows.zip", "workflow": "release.yml" },
-          { "label": "arm64", "file": "fauna-tui-arm64-windows.zip", "workflow": "release.yml" }
+          { "label": "x64", "file": "fauna-tui-x64-windows.zip", "workflow": "release.yml", "artifact": "windows-msi" },
+          { "label": "arm64", "file": "fauna-tui-arm64-windows.zip", "workflow": "release.yml", "artifact": "windows-msi" }
         ]
       }
     },

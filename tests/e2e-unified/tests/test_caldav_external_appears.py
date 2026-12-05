@@ -103,8 +103,9 @@ def _calendar_names(app) -> list[str]:
     Driver-agnostic: reads via `app.driver.count`/`get_text` over the shared
     `calendar-item` id, so it works on every app that renders that id.
     """
-    count = app.driver.count("calendar-item")
-    return [app.driver.get_text("calendar-item", index=i) for i in range(count)]
+    # `EventsActions.calendar_names` opens the page's overflow first (the list
+    # is one step back, ui.yaml `pages.events.placement`) and never navigates.
+    return app.events.calendar_names()
 
 
 def _event_summaries(app) -> list[str]:

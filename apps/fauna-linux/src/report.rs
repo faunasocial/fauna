@@ -146,7 +146,9 @@ fn apply_hidden(list: Vec<String>) {
     request_repaint();
 }
 
-/// Read the reporter-side hide list at the post-auth hook, WITHOUT blocking
+/// Read the reporter-side hide list at the post-auth hook — and again on every
+/// account-store change, so a hide or show-again on another own device lands
+/// here too — WITHOUT blocking
 /// any surface's mount path (web's first run hung the feed behind an awaited
 /// load): the list lands on the GTK thread when the account store answers, and
 /// the open surfaces repaint then. Best-effort — a hard failure leaves the

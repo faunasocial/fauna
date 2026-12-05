@@ -31,7 +31,7 @@
     classifyLinkInput,
     shortNestId,
     grantBoundNote,
-    offlineAffordance,
+    offlinePossibility,
     grantScopeLabels,
     type TrustFolder,
     statusLabel as wasmStatusLabel,
@@ -46,7 +46,19 @@
     shortId,
     accountRestoreFromCustodian,
     accountEscrowHolders,
+    linkInputPossibility,
+    mintDraftPossibility,
+    mintHolder as wasmMintHolder,
+    forwardQueueActionsPossibility,
+    custodyRestoreSubmitPossibility,
+    linkedNestUnlinkPossibility,
+    linkedNestBlessedPossibility,
+    linkedNestMintPossibility,
+    trustGrantKeepPossibility,
+    trustGenerationRestorePossibility,
+    custodyHolderRevokePossibility,
   } from '#lib/wasm';
+  import { askPossibility, formGate, formRefusal, type Possibility } from '#lib/form-gate';
   import { readRestoreAnswer, restoreRunningText, type RestoreReading } from '#lib/nests-custody-restore';
   import { sessionDevicesMachine } from '#lib/devices-session';
   import { custodyDegradedBadgeKey, custodyFacetLoad, custodyRevoke } from '#lib/wasm-folders';
@@ -57,7 +69,6 @@
   import { byteSize } from '#lib/value-format';
   import {
     generationPathText,
-    generationShowsRestore,
     generationNoticeText,
     holdersStatusText,
     showsTrustEmpty,
@@ -74,7 +85,7 @@
   // W4 (account-data-plane.md § Workstreams) phase 4's UI desensitizing (`account-data-plane.md` § The
   // offline-mutation contract). The verdict is the shared rule's, never a class
   // test written here; `#lib/offline-gate` owns how a reactive tree obeys it.
-  const offlineGate = makeOfflineGate(offlineAffordance, connectionStatus.subscribe);
+  const offlineGate = makeOfflineGate(offlinePossibility, connectionStatus.subscribe);
 
   // The parent settings page owns the single error surface (its MessageBanner /
   // `error-message`); Nests-page dispatch errors flow into it.
@@ -231,6 +242,7 @@
   let escrowHolders = $state<string[]>([]);
   let restoreOutcome = $state<TrustRestoreOutcome | null>(null);
   let forwardView = $state<ForwardQueueView | null>(null);
+  let forwardQueue = $state<ForwardQueueStatus | null>(null);
   let loading = $state(true);
   let addFormOpen = $state(false);
   let addInput = $state('');
@@ -259,7 +271,8 @@
     // The home nest sits first in the list, then the pairings (nests.md § Layout).
     rows = [...(snap?.home ? [snap.home] : []), ...(snap?.pairings ?? [])];
     restoreOutcome = snap?.restore_outcome ?? null;
-    forwardView = forwardQueueView(snap?.forward_queue);
+    forwardQueue = snap?.forward_queue ?? null;
+    forwardView = forwardQueueView(forwardQueue);
     if (withError && snap?.error) error = snap.error;
   }
 
@@ -362,6 +375,11 @@
   let restoreInput = $state('');
   let restoreRunning = $state(false);
   let restoreNotice = $state<string | null>(null);
+  // `nests-custody-restore-submit-button` paints from the shared
+  // `custody_restore_submit_possibility` (blocked on a blank address); a
+  // restore already running is this page's own in-flight state.
+  // `gate` is declared below; the closure defers the read past its declaration.
+  const restoreGate = $derived.by(() => gate(() => custodyRestoreSubmitPossibility(restoreInput)));
 
   function openRestoreForm(): void {
     restoreFormOpen = true;
@@ -373,7 +391,7 @@
 
   async function restoreFromCustodian(url: string): Promise<void> {
     const address = url.trim();
-    if (address === '' || restoreRunning) return;
+    if (restoreRunning || refused(() => custodyRestoreSubmitPossibility(address))) return;
     restoreRunning = true;
     restoreNotice = restoreRunningText();
     let reading: RestoreReading;
@@ -398,6 +416,7 @@
   }
 
   async function revokeCustodyNest(row: CustodyHolderRowView): Promise<void> {
+    if (refused(() => custodyHolderRevokePossibility(row))) return;
     const id = $identity;
     if (!id?.secretHex) return;
     const session = await sessionDevicesMachine(id.secretHex, () => {});
@@ -521,11 +540,20 @@
     addFormOpen = false;
     addInput = '';
   }
+  // `nests-add-submit-button` paints from the shared `link_input_possibility`
+  // (`ui/nests.md` § Errors & edge cases); the submit asks it again, and the
+  // form closes only once the link went through — a refused or failed link
+  // keeps it open with what was typed, the failure on `error-message`.
+  const addGate = $derived(formGate(askPossibility(() => linkInputPossibility(addInput))));
   async function submitAdd(): Promise<void> {
     const raw = addInput.trim();
-    if (!raw || !machine) return;
-    addFormOpen = false;
-    addInput = '';
+    const refusal = formRefusal(askPossibility(() => linkInputPossibility(raw)));
+    if (refusal !== null) {
+      error = refusal;
+      return;
+    }
+    if (!machine) return;
+    error = '';
     try {
       // Shell-side classify (shared `classify_link_input`, identical on every
       // app): a 64-hex value is a nest **identity** → single-end `Link`; any
@@ -543,25 +571,57 @@
         });
       }
       applySnapshot();
+      if (!error) {
+        addFormOpen = false;
+        addInput = '';
+      }
     } catch (e) {
       applySnapshot();
       if (!error) error = e instanceof Error ? e.message : String(e);
     }
   }
 
-  async function dispatch(action: unknown): Promise<void> {
-    if (!machine) return;
+  /** Run one action and apply the snapshot; `true` when it went through (no
+   *  throw, no error on the snapshot) — a form closes only then. */
+  async function dispatch(action: unknown): Promise<boolean> {
+    if (!machine) return false;
+    error = '';
     try {
       await machine.dispatch(action);
       applySnapshot();
+      return !error;
     } catch (e) {
       applySnapshot();
       if (!error) error = e instanceof Error ? e.message : String(e);
+      return false;
     }
   }
-  const unlink = (nestId: string) => dispatch({ Unlink: { nest_id: nestId } });
-  const retryForwards = () => dispatch('RetryForwards');
-  const discardForwards = () => dispatch('DiscardForwards');
+  // Every gated element below paints from its shared answer (`formGate`:
+  // absent → not shown, blocked → disabled with the reason on its `title`) and
+  // its action asks the same answer first through `refused` — the refusal on
+  // `error-message`, nothing page-side re-deriving it (`docs/goal/ui/README.md`
+  // § Offer only what is possible, rule 6; `ui/nests.md` § Errors & edge cases).
+  const gate = (ask: () => Possibility) => formGate(askPossibility(ask));
+  function refused(ask: () => Possibility): boolean {
+    const refusal = formRefusal(askPossibility(ask));
+    if (refusal === null) return false;
+    if (refusal) error = refusal;
+    return true;
+  }
+  const forwardAsk = () => forwardQueueActionsPossibility(forwardQueue);
+  const forwardGate = $derived(gate(forwardAsk));
+  const unlink = async (row: NestRow) => {
+    if (refused(() => linkedNestUnlinkPossibility(row))) return;
+    await dispatch({ Unlink: { nest_id: row.nest_id } });
+  };
+  const retryForwards = async () => {
+    if (refused(forwardAsk)) return;
+    await dispatch('RetryForwards');
+  };
+  const discardForwards = async () => {
+    if (refused(forwardAsk)) return;
+    await dispatch('DiscardForwards');
+  };
   const setLens = (nestId: string, lens: TrustLens) => dispatch({ SetLens: { nest_id: nestId, lens } });
   const renew = (grantId: number[]) => dispatch({ Renew: { grant_id: grantId } });
   const revoke = (grantId: number[]) => dispatch({ Revoke: { grant_id: grantId } });
@@ -570,7 +630,10 @@
   // a verdict AT REST, never a deletion: Keep closes the raising EVENT, so a
   // later succession legitimately re-raises the same row. There is no Keep-side
   // confirm — Keep is non-destructive and the row stays revocable forever after.
-  const keepGrant = (grantId: number[]) => dispatch({ KeepGrant: { grant_id: grantId } });
+  const keepGrant = async (g: TrustGrantRow) => {
+    if (refused(() => trustGrantKeepPossibility(g))) return;
+    await dispatch({ KeepGrant: { grant_id: g.grant_id } });
+  };
   // `nest-trust-backup-revoke`. The seal press freezes the home nest's ability to
   // seal NEW backups; a writer press withdraws its authorization at ONE
   // destination, spoken over that destination's own connection. The shared
@@ -583,8 +646,9 @@
   // `nest-trust-generation-restore`. The address triple rides straight off the
   // row unchanged — never a row index, which would promote the wrong
   // generation the moment this flattened list is filtered or re-ordered.
-  const restoreGeneration = (g: TrustGenerationRow) =>
-    dispatch({
+  const restoreGeneration = async (g: TrustGenerationRow) => {
+    if (refused(() => trustGenerationRestorePossibility(g))) return;
+    await dispatch({
       RestoreGeneration: {
         destination_id: g.destination_id,
         folder_name: g.folder_name,
@@ -592,6 +656,7 @@
         manifest_hash: g.manifest_hash,
       },
     });
+  };
 
   // Localized `nest-trust-backup-status` label, via the shared
   // `fauna_client_pair::backup_status_label` map (priority #2) — the same one
@@ -613,6 +678,8 @@
 
   // Reveal the mint form; `''` selects the placeholder option deterministically.
   function openMint(nestId: string): void {
+    const opening = rows.find((r) => r.nest_id === nestId);
+    if (!opening || refused(() => linkedNestMintPossibility(opening))) return;
     mintOpen[nestId] = true;
     mintScopeLabel[nestId] = '';
     mintHolder[nestId] = '';
@@ -623,26 +690,33 @@
   // ⇒ direct; >1 ⇒ the holder select's pick), dispatch `Mint`, collapse the
   // form. Scope crosses back as the same `{class,kind,tier}` tuples the row
   // carried — a straight round-trip into `Vec<TrustScope>`.
+  // `nest-trust-mint-confirm-button` paints from the shared
+  // `mint_draft_possibility` (`ui/nests.md` § Errors & edge cases): blocked
+  // until a use — and, for a use several services can hold, its holder — is
+  // picked. The confirm asks it again, and the form closes only once the mint
+  // went through.
+  function mintGate(row: NestRow) {
+    return formGate(
+      askPossibility(() => mintDraftPossibility(chosenMintOption(row), mintHolder[row.nest_id] || null)),
+    );
+  }
   async function confirmMint(row: NestRow): Promise<void> {
     const option = chosenMintOption(row);
-    if (!option) return;
-    let holderBridgeId: string;
-    if (option.holder_candidates.length > 1) {
-      const picked = mintHolder[row.nest_id];
-      if (!picked) return;
-      holderBridgeId = picked;
-    } else {
-      holderBridgeId = option.holder_candidates[0];
+    const picked = mintHolder[row.nest_id] || null;
+    const refusal = formRefusal(askPossibility(() => mintDraftPossibility(option, picked)));
+    if (refusal !== null) {
+      error = refusal;
+      return;
     }
+    if (!option) return;
+    const holderBridgeId = wasmMintHolder(option, picked);
+    if (!holderBridgeId) return;
     // The owner's pick, mapped back from its label; the row's default until
     // they choose.
     const duration =
       mintDurationOptions().find((d) => durationText(d) === mintDuration[row.nest_id]) ??
       row.mint_default_duration;
-    mintOpen[row.nest_id] = false;
-    mintScopeLabel[row.nest_id] = '';
-    mintHolder[row.nest_id] = '';
-    await dispatch({
+    const minted = await dispatch({
       Mint: {
         nest_id: row.nest_id,
         holder_bridge_id: holderBridgeId,
@@ -650,12 +724,19 @@
         duration,
       },
     });
+    if (minted) {
+      mintOpen[row.nest_id] = false;
+      mintScopeLabel[row.nest_id] = '';
+      mintHolder[row.nest_id] = '';
+    }
   }
 
   // The per-nest blessing (`nest-trust-blessed-toggle`): a `fauna.state.blessed-nests` write
   // through the shared machine; the re-render carries the new state.
-  const setBlessed = (row: NestRow) =>
-    dispatch({ SetBlessed: { nest_id: row.nest_id, blessed: !row.blessed } });
+  const setBlessed = async (row: NestRow) => {
+    if (refused(() => linkedNestBlessedPossibility(row))) return;
+    await dispatch({ SetBlessed: { nest_id: row.nest_id, blessed: !row.blessed } });
+  };
 </script>
 
 <section class="section" data-testid={IDS.NESTS_SECTION}>
@@ -688,7 +769,8 @@
           class="btn primary"
           data-testid={IDS.NESTS_ADD_SUBMIT_BUTTON}
           onclick={submitAdd}
-          use:offlineGate={{ kind: 'fauna.pair.add', disabled: addInput.trim() === '' }}
+          title={addGate.reason || undefined}
+          use:offlineGate={{ kind: 'fauna.pair.add', disabled: addGate.disabled }}
         >
           {t.nests.add_submit}
         </button>
@@ -704,7 +786,7 @@
        posts of the user's still waiting to reach its relay. The reason is
        relay-chosen text: plain interpolation only (the shared projection has
        already control-stripped it). -->
-  {#if forwardView}
+  {#if forwardView && forwardGate.shown}
     <div class="forward-queue">
       <p data-testid={IDS.NESTS_FORWARD_QUEUE}>{forwardView.summary}</p>
       {#if forwardView.reason}
@@ -714,16 +796,18 @@
         <button
           class="btn"
           data-testid={IDS.NESTS_FORWARD_RETRY_BUTTON}
+          title={forwardGate.reason || undefined}
           onclick={retryForwards}
-          use:offlineGate={{ kind: 'fauna.pair.forward_retry' }}
+          use:offlineGate={{ kind: 'fauna.pair.forward_retry', disabled: forwardGate.disabled }}
         >
           {t.nests.forward_retry}
         </button>
         <button
           class="btn danger"
           data-testid={IDS.NESTS_FORWARD_DISCARD_BUTTON}
+          title={forwardGate.reason || undefined}
           onclick={discardForwards}
-          use:offlineGate={{ kind: 'fauna.pair.forward_discard' }}
+          use:offlineGate={{ kind: 'fauna.pair.forward_discard', disabled: forwardGate.disabled }}
         >
           {t.nests.forward_discard}
         </button>
@@ -752,7 +836,8 @@
         <button
           class="btn primary"
           data-testid={IDS.NESTS_CUSTODY_RESTORE_SUBMIT_BUTTON}
-          disabled={restoreInput.trim() === '' || restoreRunning}
+          disabled={restoreGate.disabled || restoreRunning}
+          title={restoreGate.reason || undefined}
           onclick={() => restoreFromCustodian(restoreInput)}
         >
           {t.nests.custody_restore_submit}
@@ -777,8 +862,14 @@
         <div class="nest-item" data-testid={IDS.NESTS_ITEM}>
           <div class="nest-main">
             <span class="nest-label" data-testid={IDS.NESTS_ITEM_LABEL}>{p.label ?? shortNestId(p.nest_id)}</span>
-            {#if !p.is_home}
-              <button class="btn" data-testid={IDS.NESTS_ITEM_UNLINK_BUTTON} onclick={() => unlink(p.nest_id)}>
+            {#if gate(() => linkedNestUnlinkPossibility(p)).shown}
+              <button
+                class="btn"
+                data-testid={IDS.NESTS_ITEM_UNLINK_BUTTON}
+                disabled={gate(() => linkedNestUnlinkPossibility(p)).disabled}
+                title={gate(() => linkedNestUnlinkPossibility(p)).reason || undefined}
+                onclick={() => unlink(p)}
+              >
                 {t.nests.unlink}
               </button>
             {/if}
@@ -876,8 +967,14 @@
                         <p class="bound-note" data-testid={IDS.NEST_TRUST_GRANT_UNATTESTED_MARK}>{t.nests.grant_unattested_mark}</p>
                       {/if}
                       <div class="grant-actions">
-                        {#if g.unattested}
-                          <button class="btn" data-testid={IDS.NEST_TRUST_GRANT_KEEP_BUTTON} onclick={() => keepGrant(g.grant_id)}>{t.nests.grant_keep_button}</button>
+                        {#if gate(() => trustGrantKeepPossibility(g)).shown}
+                          <button
+                            class="btn"
+                            data-testid={IDS.NEST_TRUST_GRANT_KEEP_BUTTON}
+                            disabled={gate(() => trustGrantKeepPossibility(g)).disabled}
+                            title={gate(() => trustGrantKeepPossibility(g)).reason || undefined}
+                            onclick={() => keepGrant(g)}
+                          >{t.nests.grant_keep_button}</button>
                         {/if}
                         <button class="btn" data-testid={IDS.NEST_TRUST_GRANT_RENEW} onclick={() => renew(g.grant_id)}>{t.nests.renew}</button>
                         <button class="btn danger" data-testid={IDS.NEST_TRUST_GRANT_REVOKE} onclick={() => revoke(g.grant_id)}>{t.nests.revoke}</button>
@@ -956,11 +1053,13 @@
                       {g.status === 'Unreachable' ? t.nests.generation_status_unreachable : t.nests.generation_status_listed}
                     </span>
                   </div>
-                  {#if generationShowsRestore(g)}
+                  {#if gate(() => trustGenerationRestorePossibility(g)).shown}
                     <div class="grant-actions">
                       <button
                         class="btn suggested-action"
                         data-testid={IDS.NEST_TRUST_GENERATION_RESTORE}
+                        disabled={gate(() => trustGenerationRestorePossibility(g)).disabled}
+                        title={gate(() => trustGenerationRestorePossibility(g)).reason || undefined}
                         onclick={() => restoreGeneration(g)}
                       >{t.nests.generation_restore}</button>
                     </div>
@@ -990,11 +1089,13 @@
               <!-- The per-nest blessing (nests.md § Expiry / renewal → Duration
                    and blessing) — home row only, like the rest of the facet;
                    `data-state` mirrors it for a driver (the toggle convention). -->
-              {#if p.is_home}
+              {#if gate(() => linkedNestBlessedPossibility(p)).shown}
                 <label class="blessed-toggle">
                   <input
                     type="checkbox"
                     data-testid={IDS.NEST_TRUST_BLESSED_TOGGLE}
+                    disabled={gate(() => linkedNestBlessedPossibility(p)).disabled}
+                    title={gate(() => linkedNestBlessedPossibility(p)).reason || undefined}
                     data-state={p.blessed ? 'on' : 'off'}
                     checked={p.blessed}
                     onclick={(e) => { e.preventDefault(); void setBlessed(p); }}
@@ -1002,11 +1103,13 @@
                   {t.nests.blessed_toggle}
                 </label>
               {/if}
-              {#if p.mint_options.length > 0}
+              {#if gate(() => linkedNestMintPossibility(p)).shown}
                 <div class="mint-flow">
                   <button
                     class="btn"
                     data-testid={IDS.NEST_TRUST_GRANT_MINT_BUTTON}
+                    disabled={gate(() => linkedNestMintPossibility(p)).disabled}
+                    title={gate(() => linkedNestMintPossibility(p)).reason || undefined}
                     onclick={() => openMint(p.nest_id)}
                   >{t.nests.mint_button}</button>
                   {#if mintOpen[p.nest_id]}
@@ -1050,7 +1153,8 @@
                       <button
                         class="btn primary"
                         data-testid={IDS.NEST_TRUST_MINT_CONFIRM_BUTTON}
-                        disabled={!opt}
+                        disabled={mintGate(p).disabled}
+                        title={mintGate(p).reason || undefined}
                         onclick={() => confirmMint(p)}
                       >{t.nests.mint_confirm}</button>
                     </div>
@@ -1090,7 +1194,8 @@
               <button
                 class="btn danger"
                 data-testid={IDS.NEST_TRUST_CUSTODY_REVOKE_BUTTON}
-                disabled={c.pending}
+                disabled={gate(() => custodyHolderRevokePossibility(c)).disabled}
+                title={gate(() => custodyHolderRevokePossibility(c)).reason || undefined}
                 onclick={() => revokeCustodyNest(c)}
               >{t.devices.custody_revoke}</button>
               <!-- The warm explicit gesture: the row's own address, the

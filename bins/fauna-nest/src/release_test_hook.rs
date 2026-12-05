@@ -48,6 +48,13 @@ pub(crate) fn seeded() -> Option<Option<String>> {
     seed
 }
 
+/// Whether the harness has seeded an answer — read without counting, by the
+/// per-app field beside it (`discovery_core::newest_release_for`), which a
+/// seed blanks so the app compares the seeded version alone.
+pub(crate) fn is_seeded() -> bool {
+    SEED.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+}
+
 async fn reads_since_seed() -> impl IntoResponse {
     Json(json!({ "reads": READS.load(Ordering::SeqCst) }))
 }

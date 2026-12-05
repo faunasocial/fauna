@@ -1,5 +1,6 @@
 package com.fauna.app.ui.screen.backups
 
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -10,6 +11,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import uniffi.fauna_backups_machine.BackupFolderRow
+import uniffi.fauna_backups_machine.BackupOp
 import uniffi.fauna_backups_machine.CheckOutcome
 import uniffi.fauna_backups_machine.BackupsSnapshot
 import uniffi.fauna_backups_machine.PolicyState
@@ -55,22 +58,40 @@ class PrunePreviewContentTest {
         policyState = policyState,
     )
 
+    /** The page holding [preview] (a running prune when [busy]), so the
+     *  execute answer is the shared `prune_execute_possibility` over UniFFI —
+     *  the same answer the screen passes. */
+    private fun pageOver(preview: PrunePreview, busy: Boolean) = BackupsSnapshot(
+        folders = listOf(BackupFolderRow(name = "f", snapshotCount = 0, lastSnapshotAt = null, messageKind = null)),
+        selectedFolder = "f",
+        snapshots = emptyList(),
+        lastBackedUp = null,
+        inProgressOp = if (busy) BackupOp.PRUNE else null,
+        checkResult = null,
+        prunePreview = preview,
+        detail = null,
+        error = null,
+    )
+
+    @Composable
+    private fun PreviewOver(preview: PrunePreview, busy: Boolean) = PrunePreviewContent(
+        preview = preview,
+        execute = pruneExecuteAnswer(pageOver(preview, busy)),
+        onExecute = {},
+        onCancel = {},
+    )
+
     private fun candidate(id: Long) =
         PruneCandidate(id = id, createdAt = 1_700_000_000L, tags = emptyList())
 
     @Test
     fun aPreviewNamingACandidate_offersExecute() {
         composeTestRule.setContent {
-            PrunePreviewContent(
-                preview = preview(
+            PreviewOver(preview(
                     PolicyState.APPLIED,
                     candidates = listOf(candidate(7)),
                     wouldPrune = 1,
-                ),
-                busy = false,
-                onExecute = {},
-                onCancel = {},
-            )
+                ), busy = false)
         }
         composeTestRule.onNodeWithTag("snapshot-prune-preview").assertExists()
         composeTestRule.onNodeWithTag("snapshot-prune-execute-button").assertExists()
@@ -83,12 +104,7 @@ class PrunePreviewContentTest {
         // cannot have — and would make the e2e's "the prune was applied" read
         // permanently false.
         composeTestRule.setContent {
-            PrunePreviewContent(
-                preview = preview(PolicyState.APPLIED),
-                busy = false,
-                onExecute = {},
-                onCancel = {},
-            )
+            PreviewOver(preview(PolicyState.APPLIED), busy = false)
         }
         composeTestRule.onNodeWithTag("snapshot-prune-preview").assertExists()
         composeTestRule.onNodeWithTag("snapshot-prune-execute-button").assertDoesNotExist()
@@ -98,12 +114,7 @@ class PrunePreviewContentTest {
     @Test
     fun aPreviewWithNoPolicy_offersNoExecute() {
         composeTestRule.setContent {
-            PrunePreviewContent(
-                preview = preview(PolicyState.NOT_SET),
-                busy = false,
-                onExecute = {},
-                onCancel = {},
-            )
+            PreviewOver(preview(PolicyState.NOT_SET), busy = false)
         }
         composeTestRule.onNodeWithTag("snapshot-prune-preview").assertExists()
         composeTestRule.onNodeWithTag("snapshot-prune-execute-button").assertDoesNotExist()
@@ -118,12 +129,7 @@ class PrunePreviewContentTest {
     fun theTwoNoOpVerdicts_rideThePreviewsOwnText() {
         var state by mutableStateOf(PolicyState.NOT_SET)
         composeTestRule.setContent {
-            PrunePreviewContent(
-                preview = preview(state),
-                busy = false,
-                onExecute = {},
-                onCancel = {},
-            )
+            PreviewOver(preview(state), busy = false)
         }
         val node = composeTestRule.onNodeWithTag("snapshot-prune-preview", useUnmergedTree = true)
         node.assertTextContains("No retention policy configured", substring = true)
@@ -136,20 +142,17 @@ class PrunePreviewContentTest {
     }
 
     @Test
-    fun aBusyMachine_withdrawsExecute() {
+    fun aBusyMachine_holdsExecute() {
         composeTestRule.setContent {
-            PrunePreviewContent(
-                preview = preview(
+            PreviewOver(preview(
                     PolicyState.APPLIED,
                     candidates = listOf(candidate(7)),
                     wouldPrune = 1,
-                ),
-                busy = true,
-                onExecute = {},
-                onCancel = {},
-            )
+                ), busy = true)
         }
-        composeTestRule.onNodeWithTag("snapshot-prune-execute-button").assertDoesNotExist()
+        // The shared answer holds execute disabled (its reason the busy line),
+        // never withdrawn: the preview still names a candidate.
+        composeTestRule.onNodeWithTag("snapshot-prune-execute-button").assertIsNotEnabled()
     }
 
     @Test

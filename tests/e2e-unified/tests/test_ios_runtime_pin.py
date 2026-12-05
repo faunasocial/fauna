@@ -103,3 +103,51 @@ def test_the_golden_settle_rule_is_capped():
     _cores, waited, capped = conftest._wait_until_simulator_settled(
         "U", tree_cpu_s=read, sleep=sleep, clock=lambda: clock[0])
     assert capped and waited >= conftest._SIM_SETTLE_MAX_S
+
+
+# The iPad lane (`ui/README.md` § Navigation model, *Page shape per class*): a
+# second pinned device type, so an iPad window reads medium and wider. Its
+# golden device lives beside the iPhone's — neither is "of another pin".
+
+def test_the_ipad_golden_device_is_named_apart_and_the_iphone_name_is_unchanged():
+    iphone = conftest._ios_golden_name(conftest.IOS_SIM_RUNTIME_VERSION, conftest.IOS_SIM_DEVICE_NAME)
+    ipad = conftest._ios_golden_name(conftest.IOS_SIM_RUNTIME_VERSION, conftest.IOS_SIM_IPAD_DEVICE_NAME)
+    assert ipad != iphone
+    assert iphone == f"{conftest.IOS_GOLDEN_PREFIX}{conftest.IOS_SIM_RUNTIME_VERSION}-iPhone-17-Pro"
+    # One keeper per pinned device type: the iPhone's, the iPad lane's and the
+    # store listing's display-class seats.
+    keepers = set(conftest._ios_golden_keepers(conftest.IOS_SIM_RUNTIME_VERSION))
+    assert {iphone, ipad} <= keepers
+    assert keepers == {conftest._ios_golden_name(conftest.IOS_SIM_RUNTIME_VERSION, n)
+                       for n in conftest.IOS_SIM_DEVICE_NAMES}
+
+
+def test_both_pinned_goldens_are_kept_and_only_another_pins_is_stale():
+    keep = conftest._ios_golden_keepers(conftest.IOS_SIM_RUNTIME_VERSION)
+    iphone = conftest._ios_golden_name(conftest.IOS_SIM_RUNTIME_VERSION, conftest.IOS_SIM_DEVICE_NAME)
+    ipad = conftest._ios_golden_name(conftest.IOS_SIM_RUNTIME_VERSION, conftest.IOS_SIM_IPAD_DEVICE_NAME)
+    old = conftest._ios_golden_name("26.5", conftest.IOS_SIM_IPAD_DEVICE_NAME)
+    devices = {"iOS-27-0": [
+        {"name": iphone, "udid": "U-PHONE", "state": "Shutdown", "isAvailable": True},
+        {"name": ipad, "udid": "U-PAD", "state": "Shutdown", "isAvailable": True},
+    ], "iOS-26-5": [
+        {"name": old, "udid": "U-OLD", "state": "Shutdown", "isAvailable": True},
+    ]}
+    assert conftest._stale_ios_goldens(devices, keep) == ["U-OLD"]
+
+
+def _dt(name: str) -> dict:
+    return {"name": name,
+            "identifier": "com.apple.CoreSimulator.SimDeviceType." + name.replace(" ", "-")}
+
+
+def test_the_device_type_pick_takes_the_pinned_name_else_the_same_family():
+    types = [_dt("iPhone 16"), _dt("iPhone 17 Pro"), _dt("iPad Air 11-inch (M4)"),
+             _dt(conftest.IOS_SIM_IPAD_DEVICE_NAME)]
+    pick = conftest._pick_ios_devicetype
+    assert pick(types, conftest.IOS_SIM_DEVICE_NAME)["name"] == "iPhone 17 Pro"
+    assert pick(types, conftest.IOS_SIM_IPAD_DEVICE_NAME)["name"] == conftest.IOS_SIM_IPAD_DEVICE_NAME
+    # The pin missing: the same family, never the other one.
+    assert pick(types[:3], conftest.IOS_SIM_IPAD_DEVICE_NAME)["name"] == "iPad Air 11-inch (M4)"
+    assert pick([_dt("iPhone 16")], conftest.IOS_SIM_IPAD_DEVICE_NAME) is None
+    assert pick([_dt("iPad Air 11-inch (M4)")], conftest.IOS_SIM_DEVICE_NAME) is None

@@ -1,0 +1,50 @@
+# The product vocabulary: words of Fauna's own, or of the protocols it speaks,
+# that a person cannot be assumed to know. The cost and benefit ledger charges
+# comprehension for each one an element's English string uses and the target
+# user's `knows` entry does not hold (docs/goal/architecture/ui-tooling.md
+# § The cost and benefit ledger; the `knows` entries live in target-users.yaml,
+# docs/goal/behavior/main-use-cases.md § Target users). A judgement like a
+# frequency: edit a line to change it. Matched case-insensitively, as whole
+# words; a term of several words matches as written.
+terms:
+  - nest
+  - bridge
+  - grant
+  - scope
+  - custody
+  - sealed
+  - unsealed
+  - federation
+  - federated
+  - peer
+  - relay
+  - replica
+  - snapshot
+  - recovery kit
+  - backup destination
+  - sync set
+  - capability
+  - enrollment
+  - materialization
+  - DKIM
+  - SPF
+  - DMARC
+  - MX
+  - DNS
+  - ACME
+  - TLS
+  - IMAP
+  - SMTP
+  - CalDAV
+  - CardDAV
+  - alias
+  - MLS
+  - atproto
+  - AT Protocol
+  - PDS
+  - DID
+  - labeler
+  - P2P
+  - quarantine
+  - tier
+  - custody hosting

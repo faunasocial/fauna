@@ -478,7 +478,17 @@ def test_user_page_reentries_draw_no_fresh_nest_info_reads(
 # import's capability probe) read before the connection was numbered and the
 # memo remembered nothing; `read_nest_info` now tickets on the ready
 # connection, so that read is remembered for it.
-LAUNCH_BOUND = 3
+# 4 since 2026-11-26: the connection's memo read, the identity cross-check,
+# and one sync-engine peer-leg read per pump pass (`peer_leg::fetch_nest_facts`
+# on the runtime's own connection, never memoised — `transport-trust.md` §
+# Transport trust → *Every reader that reads itself, and why*) for TWO passes:
+# the prologue, and a pass the runtime starts right after it, still in flight
+# when the journey ends (`fauna.sync.devices.list` then `fauna.nest.info` on
+# the runtime's connection, measured at the 0.1.7 tip on tui, every run). The
+# sign-in bound below already gives that second pass its room. What starts
+# the second pass so soon after the prologue is open; a memo
+# regression still reads 5 or more here.
+LAUNCH_BOUND = 4
 
 
 def test_one_launch_and_the_folders_page_draw_a_bounded_nest_info_count(

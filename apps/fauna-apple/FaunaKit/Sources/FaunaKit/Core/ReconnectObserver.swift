@@ -32,6 +32,13 @@ public extension View {
         onFaunaNotification(.faunaDevicesStale, action: action)
     }
 
+    /// Re-run `action` whenever the `bridges` surface goes stale
+    /// (`.faunaBridgesStale`, from `FfiStaleSurfaces.bridges`): after a
+    /// `fauna.bridges.push.link_changed`, a reconnect and `ResyncRequired`.
+    func onBridgesStale(_ action: @escaping () async -> Void) -> some View {
+        onFaunaNotification(.faunaBridgesStale, action: action)
+    }
+
     /// Run `action` when a client's WS-RPC supervisor stops on a session-ending
     /// verdict (`.faunaSessionEnding`, posted by `FaunaClient`'s connection-state
     /// observer). Attached once, at the app root, where the per-platform

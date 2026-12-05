@@ -15,13 +15,13 @@ import Foundation
     /// which is why this hangs off the app binary rather than a separate tool.
     ///
     /// `run` returns `nil` for argv it does not own (normal GUI launch — including
-    /// zero args), else the process exit code. Only the ten exact FP verbs are
+    /// zero args), else the process exit code. Only the eleven exact FP verbs are
     /// intercepted, so ordinary app argv (URLs, Finder flags) falls through.
     ///
     /// **DEBUG-only, and it must be** (convention 15,
     /// `e2e-automation-surface-gating.md` § The convention): `provision` writes a
     /// nest URL, bearer and backup key from argv into the File Provider credential
-    /// store, and `revoke`/`register`/`remove`/`signal`/`evict`/`read`/`write` act on the user's domain, so
+    /// store, and `revoke`/`register`/`remove`/`switch-off`/`signal`/`evict`/`read`/`write` act on the user's domain, so
     /// in a Release build any process running as the user could repoint or revoke
     /// that user's File Provider through the signed binary. There is deliberately NO
     /// `#else` twin: the Release build receives nothing from this file, and the one
@@ -39,6 +39,8 @@ import Foundation
                     arguments.count > 1 ? arguments[1] : nil,
                     arguments.count > 2 ? arguments[2] : nil,
                     alwaysEnabled: arguments.count > 3 && arguments[3] == "always-enabled")
+            case "switch-off":
+                return switchOffCommand(arguments.count > 1 ? arguments[1] : nil)
             case "signal":
                 return signalCommand(
                     arguments.count > 1 ? arguments[1] : nil,
@@ -230,6 +232,70 @@ import Foundation
 
             done.wait()
             return exitCode
+        }
+
+        /// `switch-off <set-ref>` — take the set's domain away the way the APP
+        /// does when a person switches the set off, signs out or binds a folder:
+        /// through `FileProviderDomains.remove`, which keeps a change the nest
+        /// has not recorded (macOS `.preserveDirtyUserData`; iOS the
+        /// upload-drain gate, which refuses while one is pending). `remove`
+        /// above is the fixture teardown's plain `NSFileProviderManager.remove`,
+        /// which discards — so a check of "switching off keeps an unsent
+        /// change" drives THIS verb, never `remove`
+        /// (`on-demand-files-apple.md` § Apple File Provider binding,
+        /// *Headless-first testing*). Exit 0 with `switch-off OK`; 1 with
+        /// `switch-off REFUSED: … pending=<n>` when the gate held the domain
+        /// (a measurement, like `evict`'s) or `switch-off FAILED` on any other
+        /// error. The domain is scoped as `register` scopes it, so `provision`
+        /// runs first.
+        private static func switchOffCommand(_ refArg: String?) -> Int32 {
+            guard let ref = refArg, folderRefIsValid(wire: ref) else {
+                stderrLine("usage: Fauna switch-off <set-ref>")
+                return 2
+            }
+            guard let creds = FileProviderCredentialStore.load(),
+                let identity = FileProviderDomainIdentity(
+                    actorIdHex: data_to_hex(creds.actorId), folderId: ref)
+            else {
+                stderrLine(
+                    "switch-off FAILED: a set's domain is scoped to the provisioned account — run `provision` first"
+                )
+                return 1
+            }
+            let id = identity.domainId
+            let exitCode = LockedExit()
+            let done = DispatchSemaphore(value: 0)
+            Task.detached {
+                do {
+                    try await FileProviderDomains.remove(domainId: id)
+                    print("switch-off OK: \(id)")
+                } catch let refused as FileProviderRemovalRefused {
+                    print("switch-off REFUSED: \(id) pending=\(refused.pendingCount)")
+                    exitCode.set(1)
+                } catch {
+                    stderrLine("switch-off FAILED: \(error)")
+                    exitCode.set(1)
+                }
+                done.signal()
+            }
+            done.wait()
+            return exitCode.value
+        }
+
+        /// The exit code a detached task hands back across the semaphore.
+        private final class LockedExit: @unchecked Sendable {
+            private let lock = NSLock()
+            private var code: Int32 = 0
+            func set(_ new: Int32) {
+                lock.lock()
+                code = new
+                lock.unlock()
+            }
+            var value: Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                return code
+            }
         }
 
         /// `evict <set-ref> <set-name> <rel>` — ask the OS to evict one item of the

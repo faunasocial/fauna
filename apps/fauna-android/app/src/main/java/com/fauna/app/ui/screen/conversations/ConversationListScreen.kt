@@ -41,6 +41,10 @@ import uniffi.fauna_conversations.nextSortOrder
 import uniffi.fauna_conversations.roomInvitationText
 import uniffi.fauna_conversations.roomRoleAttrToken
 import social.fauna.generated.Ids
+import com.fauna.app.ui.controls.Button
+import com.fauna.app.ui.navigation.LocalListBesideDetail
+import com.fauna.app.ui.controls.OutlinedButton
+import com.fauna.app.ui.controls.OutlinedTextField
 
 /**
  * Conversation list pane (mobile-collapsed list screen) — observer-driven
@@ -67,9 +71,13 @@ fun ConversationListScreen(
     // — keep it in the stateful Screen so the Content stays JVM/Robolectric-testable.
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // The `Archive` rail's re-read on each visit to the page (archive-import.md
+    // § What each category becomes; apple's tab-shown `refreshArchiveThreads`).
+    LaunchedEffect(Unit) { vm.refreshArchiveThreads() }
 
     ConversationsListContent(
         threads = snapshot?.threads ?: emptyList(),
+        loaded = snapshot?.loaded ?: false,
         invitations = snapshot?.roomInvitations ?: emptyList(),
         // Accept follows the manager into the room's thread — it selects it on
         // success, so the page pushes the detail screen like a tapped row.
@@ -77,7 +85,7 @@ fun ConversationListScreen(
         onAcceptInvitation = { id ->
             scope.launch {
                 manager.acceptRoomInvitation(id)?.let { threadId ->
-                    navController.navigate("conversation/$threadId")
+                    navController.openConversation(threadId)
                 }
             }
         },
@@ -101,7 +109,7 @@ fun ConversationListScreen(
             // Select the thread on the shared manager, then push the detail
             // screen (mobile collapse — conversations.md §"Mobile collapse").
             manager.selectThread(threadId)
-            navController.navigate("conversation/$threadId")
+            navController.openConversation(threadId)
         },
         onNewConversation = {
             // Open the in-pane new-thread compose (conversations.md §"New-thread
@@ -125,6 +133,9 @@ fun ConversationListScreen(
 @Composable
 fun ConversationsListContent(
     threads: List<ThreadSummary>,
+    // The shared `ConversationsSnapshot.loaded` bit: the empty line paints only
+    // once it is true (`ui/conversations.md` § Loading is not empty).
+    loaded: Boolean = false,
     sort: SortOrder,
     searchQuery: String,
     // The community-room invitations standing for this account, atop the list
@@ -197,7 +208,10 @@ fun ConversationsListContent(
         },
     ) { padding ->
         Column(modifier = Modifier.padding(padding).fillMaxSize()) {
-            if (unopenableMail > 0u) {
+            // Beside an open thread the detail's stack carries this floor
+            // (`ConversationDetailScreen`'s `unopenableMail`), so the page
+            // paints one `error-message`, not two (`AdaptiveShell.kt`).
+            if (unopenableMail > 0u && !LocalListBesideDetail.current) {
                 Text(
                     localized(
                         LocalizedText(
@@ -226,7 +240,7 @@ fun ConversationsListContent(
                     .weight(1f)
                     .fillMaxWidth(),
             ) {
-                if (threads.isEmpty()) {
+                if (threads.isEmpty() && loaded) {
                     Column(
                         modifier = Modifier.align(Alignment.Center),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -383,4 +397,14 @@ private fun ThreadRow(thread: ThreadSummary, formatTime: (Long) -> String, onCli
             .clickable(onClick = onClick)
             .testTag(Ids.CONVERSATION_ITEM),
     )
+}
+
+/**
+ * Open a thread over the list: the detail replaces any thread already open
+ * rather than stacking on it, so in a two-pane window picking another row
+ * swaps the detail beside the list and back returns to the list, as it does
+ * from a pushed detail on a phone (`ui/README.md` § Page shape per class).
+ */
+fun androidx.navigation.NavController.openConversation(threadId: String) {
+    navigate("conversation/$threadId") { popUpTo("conversations") }
 }

@@ -70,6 +70,9 @@ struct MacSnapshotTimelineView: View {
                 .automationActivate(Ids.snapshotDeleteButton) {
                     pendingDelete = snapshot
                 }
+                // Only an active row soft-deletes (a pending or soft-deleted one
+                // would have the nest schedule a second pending action).
+                .faunaPossible(vm.deletePossibility(id: snapshot.id))
 
                 // Owner-only immediate delete — OPENS the friction-bar modal,
                 // never a one-click delete (backups.md rule 4). Sibling of the
@@ -89,27 +92,26 @@ struct MacSnapshotTimelineView: View {
                 .automationActivate(Ids.snapshotImmediateDeleteButton) {
                     vm.openImmediateDelete(snapshotId: snapshot.id)
                 }
+                // Live in every row state; held only by the single-flight gate.
+                .faunaPossible(vm.immediateDeletePossibility(id: snapshot.id))
 
                 // Undelete — presence IS the state (§ Snapshot-list shape →
-                // *Soft-deleted rows*): renders ONLY on a SoftDeleted row, same
-                // shape as `snapshot-prune-execute-button`. Single-flight via
-                // vm.busy, mirroring the create/check/prune buttons above.
-                if case .softDeleted = snapshot.state {
-                    Button {
-                        Task { await vm.undeleteSnapshot(id: snapshot.id) }
-                    } label: {
-                        Image(systemName: "arrow.uturn.backward")
-                    }
-                    .buttonStyle(.borderless)
-                    .controlSize(.small)
-                    .disabled(vm.busy)
-                    .help(L.backups.snapshotUndeleteButton)
-                    .accessibilityIdentifier(Ids.snapshotUndeleteButton)
-                    .automationActivate(Ids.snapshotUndeleteButton,
-                                        isEnabled: { !vm.busy }) {
-                        Task { await vm.undeleteSnapshot(id: snapshot.id) }
-                    }
+                // *Soft-deleted rows*): the shared answer is absent off a
+                // SoftDeleted row and held there by the single-flight gate
+                // (`undelete_possibility`).
+                Button {
+                    Task { await vm.undeleteSnapshot(id: snapshot.id) }
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
                 }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .help(L.backups.snapshotUndeleteButton)
+                .accessibilityIdentifier(Ids.snapshotUndeleteButton)
+                .automationActivate(Ids.snapshotUndeleteButton) {
+                    Task { await vm.undeleteSnapshot(id: snapshot.id) }
+                }
+                .faunaPossible(vm.undeletePossibility(id: snapshot.id))
             }
             .padding(.vertical, 2)
             .tag(snapshot.id)
@@ -147,8 +149,12 @@ struct MacSnapshotTimelineView: View {
         // padding) keeps the largest seeded set's oldest row realized without
         // scrolling — the lifecycle journey's five snapshots, whose
         // non-`Active` rows sit at the old end of the newest-first list (4 rows
-        // left the fifth unrendered).
-        .frame(minWidth: 280, minHeight: 215)
+        // left the fifth unrendered). In a compact window that floor would
+        // push the page's foot and the compact bar past the window's bottom
+        // (the walk's first-view-reachable invariant), so there the list keeps
+        // two rows' worth and scrolls.
+        .frame(minWidth: 280,
+               minHeight: FaunaLayout.shared.layoutClass == .compact ? 96 : 215)
         .accessibilityIdentifier(Ids.snapshotList)
         // Read-only anchor for `is_visible("snapshot-list")` (the List itself).
         .automationValue(Ids.snapshotList, text: { "" })

@@ -19,7 +19,17 @@ import Critter from '../components/Critter.astro';
 //   this table links). It once took the newest version the release table
 //   records, which at a version's sync point is still the PREVIOUS version
 //   (the table records a version only during its release), so 0.1.6's deploy
-//   linked 0.1.5 — four of those files 0.1.5 never had.
+//   linked 0.1.5 — four of those files 0.1.5 never had. A patch release
+//   builds only its artifact set, and every other artifact keeps its version
+//   (patch-release.md § What is built and what is read): when the tree's
+//   installer/patch-artifacts.json is of this version, a cell links its file
+//   at the version of the artifact it names (installer/release-set.py reads
+//   the same file the same way). A train that leaves an app out writes the
+//   same file, marked `"kind": "train"` (release-attempt.md § The release
+//   attempt, *An app is left out of a train only on the owner's word*), and
+//   it is read the same way whatever its kind. Links from an earlier release
+//   than this tree's version are followed by the release they come from
+//   (`fromEarlier`, the page's marked public text), which the lead names.
 import manifest from '../../../../installer/official-apps.json';
 import downloads from '../../../../installer/downloads.json';
 import cargoToml from '../../../../Cargo.toml?raw';
@@ -43,7 +53,28 @@ if (version === null) {
   throw new Error('Cargo.toml carries no [workspace.package] version');
 }
 
-interface Cell { label: string; file?: string; href?: string }
+// The artifact versions of a patch release, or of a train that leaves an app
+// out, when the tree carries a set file of this version (of either kind);
+// otherwise every cell is at this version.
+interface ArtifactSet { version: string; versions: Record<string, string> }
+const sets = import.meta.glob('../../../../installer/patch-artifacts.json',
+  { eager: true, import: 'default' }) as Record<string, ArtifactSet>;
+const artifactSet = Object.values(sets)[0];
+const versionOf = (artifact: string | undefined) => {
+  if (artifactSet === undefined || artifactSet.version !== version) return version;
+  const at = artifact === undefined ? undefined : artifactSet.versions[artifact];
+  if (at === undefined) {
+    throw new Error(`installer/patch-artifacts.json names no version for ${artifact}`);
+  }
+  return at;
+};
+
+// public-text: site-official-apps
+// Said after the links of a cell that come from an earlier release than this
+// tree's version (`at`, escaped by the caller).
+const fromEarlier = (at: string) => ` (from Fauna ${at})`;
+// public-text-end: site-official-apps
+interface Cell { label: string; file?: string; href?: string; artifact?: string }
 interface Row { label: string; cells: Record<string, Cell[]> }
 const rows = downloads.rows as Row[];
 // Only operating systems the release carries something for get a column.
@@ -51,11 +82,25 @@ const columns = downloads.columns.filter((column) =>
   rows.some((row) => (row.cells[column.id] ?? []).length > 0));
 const escape = (s: string) =>
   s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
-const link = (cell: Cell) => {
+const link = (cell: Cell, at: string) => {
   const href = cell.file
-    ? `${releasesUrl}/download/v${version}/${cell.file.replaceAll('{version}', version)}`
+    ? `${releasesUrl}/download/v${at}/${cell.file.replaceAll('{version}', at)}`
     : cell.href!;
   return `<a href="${escape(href)}">${escape(cell.label)}</a>`;
+};
+// One cell: its links in order, each run of links at one version joined, and
+// a run from an earlier release followed by the release it comes from.
+const cellHtml = (cells: Cell[]) => {
+  const runs: { at: string; links: string[] }[] = [];
+  for (const cell of cells) {
+    const at = cell.file ? versionOf(cell.artifact) : version;
+    const last = runs[runs.length - 1];
+    if (last !== undefined && last.at === at) last.links.push(link(cell, at));
+    else runs.push({ at, links: [link(cell, at)] });
+  }
+  return runs
+    .map((run) => run.links.join(' · ') + (run.at === version ? '' : fromEarlier(escape(run.at))))
+    .join(' · ');
 };
 const table = [
   '<table class="downloads">',
@@ -65,7 +110,7 @@ const table = [
   ...rows.map((row) => [
     `<tr><th scope="row">${escape(row.label)}</th>`,
     ...columns.map((column) =>
-      `<td>${(row.cells[column.id] ?? []).map(link).join(' · ')}</td>`),
+      `<td>${cellHtml(row.cells[column.id] ?? [])}</td>`),
     '</tr>',
   ].join('')),
   '</tbody></table>',

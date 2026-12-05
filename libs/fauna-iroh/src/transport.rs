@@ -729,6 +729,183 @@ mod tests {
         );
     }
 
+    /// A loopback port nothing listens on: a UDP socket is bound, its port
+    /// read, and the socket dropped. A datagram sent there draws an ICMP
+    /// port-unreachable from the local stack.
+    fn dead_loopback_port() -> SocketAddr {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve a port");
+        let addr = socket.local_addr().expect("reserved addr");
+        drop(socket);
+        addr
+    }
+
+    /// One request and its echo on a fresh stream of `conn`, the dialer
+    /// speaking first, as a requester does.
+    async fn echo_round_trip(conn: &Connection, msg: &[u8; 4]) -> Result<(), String> {
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| format!("open_bi: {e}"))?;
+        send.write_all(msg)
+            .await
+            .map_err(|e| format!("write: {e}"))?;
+        let mut back = [0u8; 4];
+        recv.read_exact(&mut back)
+            .await
+            .map_err(|e| format!("read: {e}"))?;
+        if &back != msg {
+            return Err(format!("echo mismatch: {back:?}"));
+        }
+        Ok(())
+    }
+
+    /// A trait listener on loopback that echoes the first four bytes of every
+    /// stream any peer opens to it, holding every connection for the test's
+    /// life. Returns the listener (kept alive by the caller) and the address
+    /// a dialer reaches it at.
+    async fn echo_listener(seed: u8) -> (IrohTransport, EndpointAddr) {
+        let mut sk = [0u8; 32];
+        sk[0] = seed;
+        let listener = IrohTransport::builder(sk)
+            .bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .build()
+            .await
+            .expect("listener build");
+        let target = loopback_addrs(&listener.endpoint).into_iter().fold(
+            EndpointAddr::new(
+                EndpointId::from_bytes(listener.local_identity().as_bytes()).expect("listener id"),
+            ),
+            |a, sa| a.with_ip_addr(sa),
+        );
+        let mut incoming = listener.listen().await.expect("listen");
+        tokio::spawn(async move {
+            use futures_util::StreamExt;
+            while let Some(Ok(conn)) = incoming.next().await {
+                let conn: Arc<dyn PeerConn> = Arc::from(conn);
+                tokio::spawn(async move {
+                    while let Ok(mut stream) = conn.accept_stream().await {
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4];
+                            if stream.read_exact(&mut buf).await.is_ok() {
+                                let _ = stream.write_all(&buf).await;
+                                let _ = stream.flush().await;
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        (listener, target)
+    }
+
+    /// **One send into a dead port must not leave the endpoint deaf** — the
+    /// Windows defect `p2p.md` § Implementation status today records for
+    /// iroh 1.0.0. On Windows an unconnected UDP socket that receives an ICMP
+    /// port-unreachable fails its next receive with `WSAECONNRESET` (os error
+    /// 10054), and iroh 1.0.0's socket then delivered no datagram at all: the
+    /// endpoint kept sending, and every connection it held, healthy ones
+    /// included, timed out. Linux and macOS ignore that ICMP, so this witness
+    /// is green there whatever iroh does; it is the Windows run that decides.
+    ///
+    /// A production-shaped endpoint (the builder's default all-interfaces
+    /// bind, as [`peer_leg_transport`] binds) holds a connection to one live
+    /// listener, then dials a peer whose only candidate is a dead loopback
+    /// port — a sibling that stopped, a stale published candidate — and then
+    /// dials a second live listener with that dead port among its candidates.
+    /// After the dead sends, the held connection must still carry an echo, and
+    /// the second dial must still complete and carry one. The dials go through
+    /// the raw endpoint because [`IrohTransport::dial`]'s PT-4 filter drops
+    /// loopback candidates by design; the socket under test is the transport's
+    /// own.
+    ///
+    /// The ceilings are budgets a green run never pays (convention 14): an echo
+    /// over loopback takes milliseconds, and the dead-only dial is cut short on
+    /// purpose because it can never complete.
+    #[tokio::test]
+    async fn a_send_into_a_dead_port_leaves_the_endpoint_hearing() {
+        const BUDGET: Duration = Duration::from_secs(15);
+        let (_first, first_addr) = echo_listener(0xf1).await;
+        let (_second, second_addr) = echo_listener(0xf2).await;
+
+        let mut d_sk = [0u8; 32];
+        d_sk[0] = 0xf3;
+        let dialer = IrohTransport::builder(d_sk)
+            .build()
+            .await
+            .expect("dialer build");
+
+        let held = tokio::time::timeout(BUDGET, dialer.endpoint.connect(first_addr, DEFAULT_ALPN))
+            .await
+            .expect("the first dial timed out")
+            .expect("the first dial");
+        tokio::time::timeout(BUDGET, echo_round_trip(&held, b"one!"))
+            .await
+            .expect("the first echo timed out")
+            .expect("the first echo");
+
+        // The dead sends: a peer reachable only at a port nothing listens on.
+        let dead = dead_loopback_port();
+        // The trigger is real here: on windows a plain unconnected socket's
+        // send to that port is answered by an ICMP port-unreachable, which its
+        // next receive reports as a reset. So a green below is iroh surviving
+        // the trigger, never a run in which it did not fire.
+        #[cfg(windows)]
+        {
+            let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("probe");
+            probe
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("probe timeout");
+            probe.send_to(b"x", dead).expect("probe send");
+            let mut buf = [0u8; 8];
+            let err = probe
+                .recv_from(&mut buf)
+                .expect_err("nothing answers at a dead port");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset,
+                "a send into the dead port must draw the port-unreachable this witness \
+                 is about ({err})"
+            );
+        }
+        let ghost_id =
+            EndpointId::from_bytes(SecretKey::from_bytes(&[0x42; 32]).public().as_bytes())
+                .expect("ghost id");
+        let ghost = EndpointAddr::new(ghost_id).with_ip_addr(dead);
+        let ghost_dial = tokio::time::timeout(
+            Duration::from_secs(3),
+            dialer.endpoint.connect(ghost, DEFAULT_ALPN),
+        )
+        .await;
+        assert!(
+            !matches!(ghost_dial, Ok(Ok(_))),
+            "a dial to a dead port cannot complete"
+        );
+
+        tokio::time::timeout(BUDGET, echo_round_trip(&held, b"two!"))
+            .await
+            .expect(
+                "after a send into a dead port the endpoint no longer hears its held connection \
+                 (the Windows WSAECONNRESET deafness)",
+            )
+            .expect("the held connection's echo after the dead send");
+
+        let fresh = tokio::time::timeout(
+            BUDGET,
+            dialer
+                .endpoint
+                .connect(second_addr.with_ip_addr(dead), DEFAULT_ALPN),
+        )
+        .await
+        .expect(
+            "after a send into a dead port the endpoint can no longer complete a dial \
+             (the Windows WSAECONNRESET deafness)",
+        )
+        .expect("a dial to a live listener with a dead candidate beside its live one");
+        tokio::time::timeout(BUDGET, echo_round_trip(&fresh, b"tri!"))
+            .await
+            .expect("the fresh connection's echo timed out")
+            .expect("the fresh connection's echo");
+
+        dialer.close().await;
+    }
+
     /// The slice-4 deliverable: a `fauna_peer_channel::PeerChannel`
     /// round-trips a real Y.1 `Request`/`Reply` over a **live iroh loopback
     /// connection** — proving the substrate-agnostic Y.1 channel (length-prefixed

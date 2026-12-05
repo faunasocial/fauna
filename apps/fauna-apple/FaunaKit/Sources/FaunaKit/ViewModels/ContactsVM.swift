@@ -9,6 +9,10 @@ public class ContactsVM {
     /// The peer nest `findResult`'s actor resolved on — nil for a home-nest actor.
     /// Travels with the knock as `recipient_nest_url` (``addContact(actorId:)``).
     public private(set) var findNestUrl: String?
+    /// The Find User result whose knock went out: `contacts-add-button` then
+    /// reads Sent and disables (`contacts.md` § Controls). The result stays on
+    /// screen so the sender sees what the knock did; a new lookup clears it.
+    public private(set) var knockSentPeer: String?
     public var findError: String?
     public var isLoading = false
     public var errorMessage: String?
@@ -61,6 +65,7 @@ public class ContactsVM {
         findQuery = ""
         findResult = nil
         findNestUrl = nil
+        knockSentPeer = nil
         findError = nil
         isLoading = false
         errorMessage = nil
@@ -86,8 +91,12 @@ public class ContactsVM {
         // store beside the knocks, so each row's `knock-guardian-pending` follows
         // the ward's policy as of this read rather than the post-auth snapshot (the
         // Bridges page's open-time re-read; android folds the same read at its
-        // `familyStatus()` choke point).
-        await familyStatus?.refresh(api: api)
+        // `familyStatus()` choke point). It runs BESIDE the two list reads, never
+        // ahead of them: a policy read that has not answered must not hold the
+        // knocks and the roster off the page — the controls it gates say they are
+        // loading meanwhile (`docs/goal/ui/README.md` § Offer only what is
+        // possible, rule 5), the rows themselves do not wait for it.
+        let statusReread = Task { [familyStatus] in await familyStatus?.refresh(api: api) }
         do {
             async let k = api.fetchKnocks(actorId: actorId)
             async let c = api.fetchContacts(actorId: actorId)
@@ -105,6 +114,7 @@ public class ContactsVM {
             guard self.api === api else { return }
             errorMessage = DisplayError.http(error)
         }
+        await statusReread.value
         #if !FAUNA_KIDS
         await archiveLinks?.refresh()
         #endif
@@ -112,6 +122,7 @@ public class ContactsVM {
 
     public func acceptKnock(peerId: String) async {
         guard let api, let actorId else { return }
+        guard admit(acceptPossibility()) else { return }
         do {
             let queued = try await api.acceptKnockOrQueue(actorId: actorId, peerId: peerId)
             guard self.api === api else { return }   // the in-flight clause
@@ -176,6 +187,7 @@ public class ContactsVM {
         guard !query.isEmpty else { return }
         findResult = nil
         findNestUrl = nil
+        knockSentPeer = nil
         findError = nil
 
         do {
@@ -201,16 +213,22 @@ public class ContactsVM {
         await findUser()
     }
 
+    /// Whether the knock to `peerId` from the Find User result has gone out.
+    public func knockSent(peerId: String) -> Bool { knockSentPeer == peerId }
+
     public func addContact(actorId: String) async {
         guard let api, let myId = self.actorId else { return }
+        if knockSent(peerId: actorId) { return }
+        guard admit(knockPossibility(peerId: actorId)) else { return }
         do {
             // The knock goes to the nest the lookup resolved the actor on — the
             // lookup's URL, never a second derivation.
             let peerNest = findResult?.actorId == actorId ? findNestUrl : nil
             try await api.sendKnock(actorId: myId, peerId: actorId, recipientNestUrl: peerNest)
             guard self.api === api else { return }   // the in-flight clause
-            findResult = nil
-            findNestUrl = nil
+            // Keep the result: its button now reads Sent (web's and android's
+            // shape), rather than vanishing as though nothing happened.
+            knockSentPeer = actorId
             await refresh()
         } catch {
             guard self.api === api else { return }
@@ -235,7 +253,55 @@ public class ContactsVM {
     /// (``ContactAsk/state(peer:store:)``) — the ask button after a guardian-refused
     /// knock, the pending label once one is outstanding, nothing otherwise.
     public func askState(peerId: String) -> ContactAsk.State {
-        contactAsk.state(peer: peerId, store: familyStatus)
+        let state = contactAsk.state(peer: peerId, store: familyStatus)
+        // The guardian decides this peer: the ask is the result's one step,
+        // offered before anything is refused (`ui/README.md` § Offer only what
+        // is possible, rule 3).
+        if state == .none, guardianDecides(peerId: peerId) { return .offered }
+        return state
+    }
+
+    /// The caller's roster edge to `peerId` (`nil` with none) — the shared
+    /// knock predicates' `peer_status`.
+    private func rosterStatus(peerId: String) -> String? {
+        contacts.first { $0.peerId.lowercased() == peerId.lowercased() }?.status
+    }
+
+    /// Whether the guardian decides contact with `peerId`
+    /// (`wardGuardianDecidesContact`, over the store's status read).
+    public func guardianDecides(peerId: String) -> Bool {
+        wardGuardianDecidesContact(
+            statusRead: familyStatus?.statusRead ?? false,
+            ownPolicy: familyStatus?.ownPolicy,
+            peerStatus: rosterStatus(peerId: peerId))
+    }
+
+    /// What `contacts-add-button` paints from on the Find User result, and what
+    /// ``addContact(actorId:)`` asks before it sends — the shared
+    /// `wardKnockPossibility` (`contacts.md` § Errors & edge cases). A host with
+    /// no family store has no supervision to read: the knock is possible.
+    public func knockPossibility(peerId: String) -> Possibility {
+        guard let familyStatus else { return .possible }
+        return wardKnockPossibility(
+            statusRead: familyStatus.statusRead, ownPolicy: familyStatus.ownPolicy,
+            peerStatus: rosterStatus(peerId: peerId))
+    }
+
+    /// What each `contacts-accept-button` paints from, and what
+    /// ``acceptKnock(peerId:)`` asks first — the shared `wardAcceptPossibility`.
+    public func acceptPossibility() -> Possibility {
+        guard let familyStatus else { return .possible }
+        return wardAcceptPossibility(
+            statusRead: familyStatus.statusRead, ownPolicy: familyStatus.ownPolicy)
+    }
+
+    /// Refuse a gesture whose answer is blocked, with the answer's own reason
+    /// on `error-message` (rule 6: the action asks what the paint asks; rule 7:
+    /// a refusal is never silent). `true` when the gesture may go ahead.
+    func admit(_ answer: Possibility) -> Bool {
+        guard case .blocked = answer else { return true }
+        errorMessage = answer.reasonText
+        return false
     }
 
     /// The ward's ask (`contact-request-guardian-button`): `fauna.family.contact.

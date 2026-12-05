@@ -4243,6 +4243,43 @@ async fn the_authoritative_roster_is_the_engine_roster_the_flag_is_raised_off() 
     );
 }
 
+/// **A first share's group is not polled before the nest claims its
+/// channel.** The nest seats whoever reads an *unclaimed* channel onto its
+/// roster, and `claim_folder_channel` refuses a populated one — so a folder
+/// poll tick between the owner's `create_folder_group` and its
+/// `fauna.folders.share` failed the owner's own share with `already_claimed`
+/// (the share-pump gate's three-seat journey, red 2026-11-22). The hold is
+/// stamped before the group is listed and lifted by `mark_folder_group_bound`.
+#[tokio::test]
+async fn a_first_share_group_is_held_out_of_the_folder_poll_until_its_bind() {
+    let alice = Arc::new(MlsEngine::new_in_memory(ActorKeypair::generate()).unwrap());
+    let bob = MlsEngine::new_in_memory(ActorKeypair::generate()).unwrap();
+    let nest = Arc::new(MockNest::default());
+    let alice_actor = alice.identity_actor_id();
+    let backend = FaunaMlsBackend::new(alice.clone(), nest, "alice", alice_actor);
+
+    let kp = bob.generate_key_packages(1).unwrap();
+    let (folder, _welcome) = alice.create_folder_group(&kp).unwrap();
+    assert_eq!(
+        alice.folder_channel_owner(&folder),
+        Some(alice_actor),
+        "the folder mint stamps its owner, as the adapter's mint always did"
+    );
+    assert!(alice.is_awaiting_first_bind(&folder));
+    assert!(
+        !backend.folder_poll_channels().contains(&folder),
+        "before the claim lands, no poll may read the channel"
+    );
+
+    alice.mark_folder_group_bound(&folder);
+    assert!(!alice.is_awaiting_first_bind(&folder));
+    assert_eq!(
+        backend.folder_poll_channels(),
+        vec![folder],
+        "once bound, the folder is polled like any other"
+    );
+}
+
 /// **The production wiring of rule (5)'s seat classification** (the
 /// ratification, `identity-succession.md` § Propagation). The manager-level
 /// class-dispatch pins run over `MockRailBackend`, which can only prove the
@@ -4968,6 +5005,11 @@ async fn run_add_successor(
     nest.channel_send(channel_id.to_string(), envelope, None, vec![])
         .await
         .expect("the add-successor commit goes on the log");
+    // Staged, never merged by the ceremony: the author merges once the nest
+    // accepted it (fauna_mls::succession's module doc).
+    alice
+        .merge_pending_commit(channel_id)
+        .expect("the old leaf merges its accepted add-successor");
 }
 
 /// Run the ceremony's **second** half: the successor's new leaf commits
@@ -4985,6 +5027,9 @@ async fn run_remove_old(
     nest.channel_send(channel_id.to_string(), envelope, None, vec![])
         .await
         .expect("the remove-old commit goes on the log");
+    successor_engine
+        .merge_pending_commit(channel_id)
+        .expect("the successor merges its accepted remove-old");
 }
 
 fn succession_receive_setup() -> SuccessionSetup {
@@ -16952,6 +16997,7 @@ async fn reconcile_retains_a_predecessor_through_a_two_hop_chain_while_any_hop_i
         )
         .await
         .expect("bob's add-successor commit sits on the log");
+    g.bob.merge_pending_commit(&g.channel_id).unwrap();
     b_engine.join_from_welcome(add1.welcome).unwrap();
     poll_inbound_conv(
         &carol.backend,
@@ -16983,6 +17029,7 @@ async fn reconcile_retains_a_predecessor_through_a_two_hop_chain_while_any_hop_i
         )
         .await
         .expect("B's remove-old commit sits on the log");
+    b_engine.merge_pending_commit(&g.channel_id).unwrap();
     poll_inbound_conv(
         &carol.backend,
         &carol.manager,
@@ -17058,6 +17105,7 @@ async fn reconcile_retains_a_predecessor_through_a_two_hop_chain_while_any_hop_i
         )
         .await
         .expect("B's add-successor commit sits on the log");
+    b_engine.merge_pending_commit(&g.channel_id).unwrap();
     c_engine.join_from_welcome(add2.welcome).unwrap();
     poll_inbound_conv(
         &carol.backend,
@@ -17087,6 +17135,7 @@ async fn reconcile_retains_a_predecessor_through_a_two_hop_chain_while_any_hop_i
         )
         .await
         .expect("C's remove-old commit sits on the log");
+    c_engine.merge_pending_commit(&g.channel_id).unwrap();
     poll_inbound_conv(
         &carol.backend,
         &carol.manager,

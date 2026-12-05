@@ -43,13 +43,6 @@ export function generationPathText(g: TrustGenerationRow): string {
   return g.path ? t.nests.generation_path({ path: g.path }) : t.nests.generation_path_unknown({ hash: g.path_hash });
 }
 
-/** Whether `nest-trust-generation-restore` renders (nests.md:122). An
- *  `Unreachable` row carries no restore address — offering the affordance
- *  would imply we knew something we do not. */
-export function generationShowsRestore(g: TrustGenerationRow): boolean {
-  return g.status !== 'Unreachable';
-}
-
 /** The `nest-trust-generation-notice` text for the page's last restore
  *  action (nests.md § Trust facet — generation recovery). Never an error —
  *  `PastRecoveryWindow` is a product state, not a failure. */

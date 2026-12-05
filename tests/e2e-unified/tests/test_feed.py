@@ -16,6 +16,7 @@ from helpers.png_chunks import png_with_chunk as _png_with_chunk
 from helpers.png_chunks import png_with_exif_chunk as _png_with_exif_chunk
 from tests.api import ws_api
 from tests.api.bare import media_item, sign_and_encode_post
+from helpers.use_case_walk import assert_use_case_walked
 
 pytestmark = [pytest.mark.tier1, pytest.mark.tier_3]
 
@@ -28,6 +29,8 @@ def _unique(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex[:8]}"
 
 
+@pytest.mark.release_digest  # the digest set's post written and read back
+@pytest.mark.use_case("read-feed-and-post")
 @pytest.mark.feature("feed-compose")
 def test_create_post(logged_in_app):
     """Create a post and verify it appears in the feed."""
@@ -37,6 +40,39 @@ def test_create_post(logged_in_app):
         f"created post {text!r} should be first in feed; got "
         f"{logged_in_app.feed.first_post_text()!r} error={logged_in_app.error_text()!r}"
     )
+    assert_use_case_walked(logged_in_app.driver, "read-feed-and-post")
+
+
+@pytest.mark.use_case("read-the-feed")
+def test_a_post_someone_else_wrote_is_read_in_the_feed(logged_in_app, api_actor_peer):
+    """The reading use case (docs/use-cases/read-the-feed.md): a post another
+    person on the nest wrote is in the feed, with its author and its words.
+
+    The other person's post is the test's world, arranged through the API
+    (convention 8, carve-out (b)); the reading is the app's alone."""
+    app = logged_in_app
+    feed = app.feed
+    text = _unique("read-the-feed")
+    api_actor_peer.post_to_feed("", text)
+    # No app live-reloads on another actor's out-of-band post; re-select the
+    # feed the way a user would (the `test_feed_post_delete.py` pattern).
+    feed.open_feed("General")
+    row = feed.wait_for_post_state_by_text(text)
+    assert row is not None and row.get("post_id"), (
+        f"the other person's post {text!r} should reach the feed; "
+        f"error={app.error_text()!r}"
+    )
+    index = feed.card_index_by_id(row["post_id"])
+    # Stripped: a rendered body may end in a newline — layout, not content.
+    assert feed.post_text(index).strip() == text, (
+        f"the card should read the other person's words {text!r}; got "
+        f"{feed.post_text(index)!r}; error={app.error_text()!r}"
+    )
+    assert feed.post_author(index).strip(), (
+        f"the card should name who wrote it: "
+        f"{app.driver.diagnose('post-author')}"
+    )
+    assert_use_case_walked(app.driver, "read-the-feed")
 
 
 @pytest.mark.feature("feed-interactions")

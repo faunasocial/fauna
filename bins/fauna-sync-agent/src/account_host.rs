@@ -238,6 +238,17 @@ pub async fn run(state: Arc<SyncServiceState>, mut shutdown: watch::Receiver<boo
             },
         };
 
+        // And again before the delay, for the same reason: a stint that ended
+        // because shutdown fired consumed that transition, so the `changed()`
+        // arm below would never wake this sleep — and the stop would pay the
+        // re-mount delay (1 s, or the assembly backoff) on top of the pass's
+        // cut, inside a 3 s stop budget (`crate::stop_deadline`; measured with
+        // a pump pass in flight against a nest that stopped answering, 2.0 s
+        // from SIGTERM to the exit — `tests/agent_pump_sigterm_tier3.rs`).
+        if *shutdown.borrow() {
+            return;
+        }
+
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
             _ = shutdown.changed() => {

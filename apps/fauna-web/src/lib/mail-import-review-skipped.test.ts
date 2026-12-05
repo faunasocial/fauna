@@ -2,7 +2,7 @@
 // (`docs/goal/behavior/mailbox-migration.md` § Wizard steps step 6). Mirrors
 // tui's `show_skipped` toggle. Web cannot reach Done end to end (no source
 // transport — § Implementation status today), so the render is pinned to the
-// component by a source check, as `mail-export-failed.test.ts` pins its own.
+// component by a source check, as `mail-possibility-contract.test.ts` pins its own.
 //
 // Run: `deno test --allow-read --no-check apps/fauna-web/src/lib/`
 

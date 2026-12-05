@@ -497,11 +497,19 @@ window.__faunaTestAgent = {
     const bannerMounted = (window.__fauna_message_banner_mount_count || 0) > 0;
     const msgs = (window.__fauna_messages) || {};
     const bannerHasMessage = !!(msgs.error || msgs.warning || msgs.info);
-    const messages = (bannerMounted && bannerHasMessage) ? {
-      error: msgs.error || null,
-      warning: msgs.warning || null,
-      info: msgs.info || null,
-    } : null;
+    // Per LEVEL, too: a banner holding only a warning is no authority on the
+    // page's error either, and a published `error: null` beside that warning
+    // read as "no error" (`_message_from_state` answers "" for a present null
+    // key) while the page's own `error-message` showed one. So each level is
+    // published only when it carries text; an absent level falls back to the
+    // DOM and reads n/a to the frame-invariant checker.
+    let messages = null;
+    if (bannerMounted && bannerHasMessage) {
+      messages = {};
+      for (const level of ["error", "warning", "info"]) {
+        if (msgs[level]) messages[level] = msgs[level];
+      }
+    }
 
     // --- The connection-gap journeys' window counters ---
     // `connection_reports` (every report the transport published vs. how many
@@ -518,12 +526,28 @@ window.__faunaTestAgent = {
       typeof window.__fauna_paintedErrors === "function"
         ? window.__fauna_paintedErrors()
         : null;
+    // What each painted frame showed at the tab's root
+    // (`fauna_e2e_agent::ROOT_SURFACE_KEY`, `#lib/e2e-root-surface`): null
+    // with no hook, which the in-place witness refuses loudly.
+    const rootSurface =
+      typeof window.__fauna_rootSurface === "function"
+        ? window.__fauna_rootSurface()
+        : null;
+
+    // --- The layout class (docs/goal/ui/README.md § Navigation model) ---
+    // The SPA's one width observer (`#lib/layout`) writes the class it decided
+    // on the root element, where page CSS keys on it; reading it there means
+    // the published class is the painted one. Absent attribute (no observer
+    // ran yet) ⇒ null, which the driver reads as the fixed `medium`.
+    const layoutClass = document.documentElement.dataset.layoutClass || null;
 
     return {
       session,
       nav,
+      layout_class: layoutClass,
       connection_reports: connectionReports,
       painted_errors: paintedErrors,
+      root_surface: rootSurface,
       barrier_probe: barrierProbe,
       barrier_ack_probe: barrierAckProbe,
       session_generation: sessionGeneration,

@@ -419,14 +419,23 @@ def unknown_id_list_keys(doc: dict) -> dict[str, list[str]]:
 # 2026-08-21). Gradle source sets for android; the `*Tests` project/target
 # directories for windows (`FaunaApp.Tests`) and apple (`Fauna-macOSTests`,
 # `FaunaKitTests`). Web/linux/tui keep their tests beside the code with no
-# id-setting syntax of their own, so they need no entry.
+# id-setting syntax of their own, so they need no entry. A Gradle test set may
+# carry a variant suffix (`testDebug`, `androidTestDebug`): a unit test calling
+# debug-only code lives in `src/testDebug/`, and is no more a render site there.
 _TEST_SOURCE_PARTS = frozenset({"test", "androidTest"})
+
+
+def _is_test_source_set(part: str) -> bool:
+    for base in _TEST_SOURCE_PARTS:
+        if part == base or (part.startswith(base) and part[len(base):][:1].isupper()):
+            return True
+    return False
 
 
 def _is_test_source(rel: Path) -> bool:
     parts = rel.parts
     for i, part in enumerate(parts[:-1]):
-        if part in _TEST_SOURCE_PARTS and i > 0 and parts[i - 1] == "src":
+        if _is_test_source_set(part) and i > 0 and parts[i - 1] == "src":
             return True
         if part.endswith("Tests"):
             return True

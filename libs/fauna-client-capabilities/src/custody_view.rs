@@ -225,6 +225,103 @@ pub struct CustodyHolderRowView {
     pub pending: bool,
 }
 
+/// The revoke answer every custody row shares (`custody-holder-revoke-button`
+/// on Devices, `nest-trust-custody-revoke-button` on Nests): a pending
+/// ceremony has minted nothing to revoke, so the control is blocked with
+/// `devices.custody_revoke_pending` until it completes
+/// (`docs/goal/ui/README.md` § Offer only what is possible, rule 6). The
+/// revoke action asks it first.
+pub fn custody_revoke_possibility_for(pending: bool) -> fauna_core::possibility::Possibility {
+    if pending {
+        fauna_core::possibility::Possibility::blocked(LocalizedText::key(
+            "devices.custody_revoke_pending",
+        ))
+    } else {
+        fauna_core::possibility::Possibility::Possible
+    }
+}
+
+impl CustodyRowView {
+    /// [`custody_revoke_possibility_for`] over this row's `pending` fact.
+    pub fn revoke_possibility(&self) -> fauna_core::possibility::Possibility {
+        custody_revoke_possibility_for(self.pending)
+    }
+}
+
+impl CustodyHolderRowView {
+    /// [`custody_revoke_possibility_for`] over this row's `pending` fact.
+    pub fn revoke_possibility(&self) -> fauna_core::possibility::Possibility {
+        custody_revoke_possibility_for(self.pending)
+    }
+}
+
+/// [`CustodyHolderRowView::revoke_possibility`] over FFI (a UniFFI record
+/// carries no methods).
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn custody_holder_revoke_possibility(
+    row: CustodyHolderRowView,
+) -> fauna_core::possibility::Possibility {
+    row.revoke_possibility()
+}
+
+/// The stop answer every held custody shares (`custody-held-stop-button`):
+/// stopping is a one-way pause, so a hold already stopped has nothing left to
+/// stop and the control is blocked with the stopped state's own honest words
+/// (`devices.custody_stopped_bytes_remain` — the bytes stay until the custody is
+/// removed, which `custody-held-remove-button` still offers;
+/// `docs/goal/ui/README.md` § Offer only what is possible, rule 6). The stop
+/// action asks it first.
+pub fn custody_stop_possibility_for(stopped: bool) -> fauna_core::possibility::Possibility {
+    if stopped {
+        fauna_core::possibility::Possibility::blocked(LocalizedText::key(
+            "devices.custody_stopped_bytes_remain",
+        ))
+    } else {
+        fauna_core::possibility::Possibility::Possible
+    }
+}
+
+impl HeldCustodyView {
+    /// [`custody_stop_possibility_for`] over this hold's `stopped` fact.
+    pub fn stop_possibility(&self) -> fauna_core::possibility::Possibility {
+        custody_stop_possibility_for(self.stopped)
+    }
+}
+
+impl CustodyHeldRowView {
+    /// [`custody_stop_possibility_for`] over this hold's `stopped` fact.
+    pub fn stop_possibility(&self) -> fauna_core::possibility::Possibility {
+        custody_stop_possibility_for(self.stopped)
+    }
+}
+
+/// [`CustodyHeldRowView::stop_possibility`] over FFI (a UniFFI record carries
+/// no methods).
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn custody_held_stop_possibility(
+    row: CustodyHeldRowView,
+) -> fauna_core::possibility::Possibility {
+    row.stop_possibility()
+}
+
+/// Whether the consent card offers its target select
+/// (`custody-offer-target-select`): only for an offer a nest can hold (the
+/// owner named its own nest) AND while this app holds a pinned identity for
+/// its home nest (TOFU state, a local read the caller makes — never the
+/// nest's own claim). Otherwise the select is ABSENT, never disabled, and the
+/// accept binds this device: no step on this card could make a nest hold an
+/// offer whose owner named none (`ui/devices.md` § Custody facet).
+pub fn custody_offer_target_possibility(
+    nest_can_hold: bool,
+    nest_pinned: bool,
+) -> fauna_core::possibility::Possibility {
+    if nest_can_hold && nest_pinned {
+        fauna_core::possibility::Possibility::Possible
+    } else {
+        fauna_core::possibility::Possibility::Absent
+    }
+}
+
 impl From<&CustodyRowView> for CustodyHolderRowView {
     fn from(r: &CustodyRowView) -> Self {
         Self {
@@ -653,5 +750,55 @@ mod tests {
         // And the degraded bit specifically survives — it is the one field a
         // consumer must render alongside, never instead of, the status line.
         assert!(back.held[0].receipt.degraded);
+    }
+
+    #[test]
+    fn a_stopped_hold_cannot_be_stopped_again() {
+        use fauna_core::possibility::Possibility;
+        assert_eq!(custody_stop_possibility_for(false), Possibility::Possible);
+        assert_eq!(
+            custody_stop_possibility_for(true)
+                .reason()
+                .map(|r| r.key.as_str()),
+            Some("devices.custody_stopped_bytes_remain")
+        );
+    }
+
+    #[test]
+    fn the_offer_target_select_needs_both_halves() {
+        use fauna_core::possibility::Possibility;
+        assert_eq!(
+            custody_offer_target_possibility(true, true),
+            Possibility::Possible
+        );
+        for (can_hold, pinned) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(
+                custody_offer_target_possibility(can_hold, pinned),
+                Possibility::Absent,
+                "absent, never disabled: can_hold={can_hold} pinned={pinned}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pending_custody_cannot_be_revoked_yet() {
+        use fauna_core::possibility::Possibility;
+        let minted = holder_row();
+        assert_eq!(minted.revoke_possibility(), Possibility::Possible);
+        let mut pending = holder_row();
+        pending.pending = true;
+        assert_eq!(
+            pending
+                .revoke_possibility()
+                .reason()
+                .map(|r| r.key.as_str()),
+            Some("devices.custody_revoke_pending")
+        );
+        let view = CustodyHolderRowView::from(&pending);
+        assert_eq!(view.revoke_possibility(), pending.revoke_possibility());
+        assert_eq!(
+            custody_holder_revoke_possibility(CustodyHolderRowView::from(&minted)),
+            Possibility::Possible
+        );
     }
 }

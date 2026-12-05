@@ -45,6 +45,15 @@ def write_package_workspace(ws_dir: Path, package_dir: Path) -> Path:
 #: store-safe build one complement further).
 KIDS_SWIFT_FLAGS = "OTHER_SWIFT_FLAGS=$(inherited) -D FAUNA_KIDS -D FAUNA_EXCISE_PAYMENTS -D FAUNA_EXCISE_P2P_SHARE"
 
+#: The store-safe build's conditions — the two excisions the App Store archive
+#: passes (`docs/goal/architecture/installers/ios.md` § Upload mechanics, step 2),
+#: which the store-listing screenshots are taken under.
+STORE_SAFE_SWIFT_FLAGS = "OTHER_SWIFT_FLAGS=$(inherited) -D FAUNA_EXCISE_PAYMENTS -D FAUNA_EXCISE_P2P_SHARE"
+
+#: Each iOS build variant's (`conftest._ios_build_variant`) Swift conditions; the
+#: default Debug build passes none.
+IOS_SWIFT_FLAGS = {"": "", "kids": KIDS_SWIFT_FLAGS, "store-safe": STORE_SAFE_SWIFT_FLAGS}
+
 
 def write_app_bundle(app_dir: Path, exe: Path, bundle_id: str, *, kids: bool = False) -> None:
     """Wrap the bare SPM executable `exe` in the `.app` bundle `simctl install` takes.
@@ -69,7 +78,7 @@ def write_app_bundle(app_dir: Path, exe: Path, bundle_id: str, *, kids: bool = F
     name = "Fauna Kids" if kids else "Fauna"
     photos = "" if kids else (
         "    <key>NSPhotoLibraryUsageDescription</key>\n"
-        "    <string>Fauna backs up your photos to your own nest.</string>\n"
+        "    <string>Fauna backs up your photos and videos to your own nest.</string>\n"
     )
     info_plist.write_text(f"""\
 <?xml version="1.0" encoding="UTF-8"?>

@@ -55,6 +55,9 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _py_parse  # noqa: E402
+
 REPO = Path(__file__).resolve().parent.parent
 E2E_ROOT = REPO / "tests" / "e2e-unified"
 ACTIONS_DIR = E2E_ROOT / "actions"
@@ -170,7 +173,7 @@ def violations_in_file(path: Path) -> list[tuple[int, str]]:
     raises nor returns a value after it, and isn't `# deadline-ok:`-annotated."""
     try:
         source = path.read_text()
-        tree = ast.parse(source, filename=str(path))
+        tree = _py_parse.parse(source, filename=str(path))
     except (OSError, UnicodeDecodeError, SyntaxError):
         return []
     lines = source.splitlines()

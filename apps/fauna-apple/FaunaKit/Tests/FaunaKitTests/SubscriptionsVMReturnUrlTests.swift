@@ -38,6 +38,16 @@ struct SubscriptionsVMReturnUrlTests {
             #expect(url.contains(kind))
         }
     }
+
+    @Test("the copy button asks the shared answer: blocked with a reason without an origin, possible with one")
+    func copyAnswerIsTheSharedOne() {
+        let vm = SubscriptionsVM()
+        let blocked = vm.returnUrlCopyAnswer(origin: nil)
+        #expect(!blocked.isPossible)
+        #expect(blocked.reasonText != nil)
+        #expect(blocked == paymentsReturnUrlCopyPossibility(siteOrigin: nil))
+        #expect(vm.returnUrlCopyAnswer(origin: "https://alice.example.org").isPossible)
+    }
 }
 
 #endif

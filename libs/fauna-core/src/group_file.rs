@@ -258,11 +258,11 @@ pub fn group_file_signing_bytes(
     authorization: &[u8],
 ) -> Result<Vec<u8>, Error> {
     let core_bytes = canonical_encode(core)?;
-    let mut out = Vec::with_capacity(GROUP_FILE_SIG_CONTEXT.len() + 64);
-    out.extend_from_slice(GROUP_FILE_SIG_CONTEXT);
-    out.extend_from_slice(blake3::hash(&core_bytes).as_bytes());
-    out.extend_from_slice(blake3::hash(authorization).as_bytes());
-    Ok(out)
+    Ok(crate::group_record_sig::signing_bytes(
+        GROUP_FILE_SIG_CONTEXT,
+        &core_bytes,
+        authorization,
+    ))
 }
 
 impl GroupFileRecord {
@@ -450,8 +450,14 @@ pub fn verify_group_file(
         }
     }
     // Arm (c): the signature.
-    let signed =
-        group_file_signing_bytes(core, &record.authorization).map_err(|e| e.to_string())?;
+    // Over the core bytes as they arrived, never a re-encode of the parsed
+    // core (decision 10): a field this build does not name stays signed.
+    let received = crate::group_record_sig::received_core(value)?;
+    let signed = crate::group_record_sig::signing_bytes(
+        GROUP_FILE_SIG_CONTEXT,
+        received,
+        &record.authorization,
+    );
     if !crate::identity::verify_detached(&cert.device_key, &signed, &record.signature) {
         return Err("file row signature does not verify".into());
     }
@@ -662,6 +668,62 @@ mod tests {
         assert!(refused.contains("stamped after the removal"), "{refused}");
         verdict(row(&kept_device, &kept_core, &kept_cert, i64::MAX / 2))
             .expect("an enrolled member's row is untouched by the bound");
+    }
+
+    /// Decision 10, *the core is verified over the bytes it arrived as*: a
+    /// newer writer's row whose core carries a field this build does not
+    /// name is honoured by the fields it knows (the parse ignores the field
+    /// — no `deny_unknown_fields` on the core), the signature checked over
+    /// the received core span; one byte of the unknown field changed after
+    /// signing is refused at the signature.
+    #[test]
+    fn a_core_field_this_build_does_not_name_verifies_over_the_received_bytes() {
+        use crate::group_record_sig::test_support::with_unknown_core_field;
+        use crate::identity::ActorKeypair;
+        let authority_actor = ActorKeypair::from_secret([21; 32]);
+        let authority =
+            GroupAuthority::build(&SCOPE, &authority_actor.actor_id(), &[], std::iter::empty());
+        let roster = RosterView::build(&SCOPE, &authority, std::iter::empty());
+        let enrolment = GroupGenerationEnrolment::default();
+        let device = SigningKey::from_bytes(&[0x61; 32]);
+        let cert = carriage(&authority_actor, device.verifying_key().to_bytes());
+        let record = GroupFileRecord::sign(core(Some([0x44; 32])), &device, cert).unwrap();
+        let key = record.logical_key();
+        let value = canonical_encode(&record).unwrap();
+        let ours = verify_group_file(&SCOPE, &key, &value, &authority, &roster, &enrolment)
+            .expect("a row this build wrote verifies");
+        assert_eq!(ours.record, record);
+
+        let field = "zz_later_field";
+        let newer = with_unknown_core_field(
+            &value,
+            GROUP_FILE_SIG_CONTEXT,
+            Some(&device),
+            field,
+            fauna_cbor::Value::Bytes(vec![0x5a; 9]),
+        );
+        let _: GroupFileCore =
+            canonical_decode(crate::group_record_sig::received_core(&newer).unwrap())
+                .expect("the core parse ignores a field it does not know");
+        let honoured = verify_group_file(&SCOPE, &key, &newer, &authority, &roster, &enrolment)
+            .expect("a newer writer's row verifies over the core it arrived as");
+        assert_eq!(
+            honoured.record.core, record.core,
+            "honoured by the known fields"
+        );
+
+        let relayed = with_unknown_core_field(
+            &newer,
+            GROUP_FILE_SIG_CONTEXT,
+            None,
+            field,
+            fauna_cbor::Value::Bytes(vec![0x5b; 9]),
+        );
+        assert_eq!(
+            verify_group_file(&SCOPE, &key, &relayed, &authority, &roster, &enrolment).unwrap_err(),
+            "file row signature does not verify",
+            "the unknown field is signed: a relay that changes it breaks the row"
+        );
     }
 
     #[test]

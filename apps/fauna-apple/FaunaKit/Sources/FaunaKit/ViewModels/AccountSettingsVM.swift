@@ -184,10 +184,8 @@ public class AccountSettingsVM {
             let result = try await api.linkBridge(
                 bridgeId: "bluesky", mode: "oauth",
                 fields: ["handle": bskyInputHandle.trimmingCharacters(in: .whitespaces)])
-            // Open OAuth URL in default browser
-            if let redirect = result.redirectUrl, let url = URL(string: redirect) {
-                OpenURL.open(url)
-            }
+            // Open the OAuth URL in the default browser, only when https.
+            if let refusal = result.openRedirect() { bskyError = refusal }
         } catch {
             report(\.bskyError, DisplayError.http(error))
         }

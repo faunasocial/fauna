@@ -2,6 +2,7 @@ pub mod check;
 pub(crate) mod custody_charge;
 pub mod diff;
 pub mod gc;
+mod gc_late_refs;
 pub mod gc_scheduler;
 pub(crate) mod materialize;
 pub mod message_kind;

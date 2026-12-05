@@ -210,7 +210,7 @@ public struct MailImportView: View {
                 get: { draftKind },
                 set: { selectKind($0) }
             )) {
-                ForEach(Self.sourceKinds, id: \.self) { kind in
+                ForEach(sourceKindOptions, id: \.self) { kind in
                     Text(kindLabel(kind)).tag(kind)
                 }
             }
@@ -218,9 +218,9 @@ public struct MailImportView: View {
             .automationSelect(
                 Ids.mailImportSourcePicker,
                 value: { kindLabel(draftKind) },
-                options: { Self.sourceKinds.map(kindLabel) },
+                options: { sourceKindOptions.map(kindLabel) },
                 set: { label in
-                    if let k = Self.sourceKinds.first(where: { kindLabel($0) == label }) {
+                    if let k = sourceKindOptions.first(where: { kindLabel($0) == label }) {
                         selectKind(k)
                     }
                 })
@@ -280,12 +280,12 @@ public struct MailImportView: View {
             // The account remembers the source a successful Connect reached;
             // Forget deletes the record and the machine resets the Source
             // fields (`mailbox-migration.md` § Credential handling → The
-            // remembered source). Every provider, while a record exists.
-            if vm.snapshot?.sourceRemembered ?? false {
-                Button(L.mailImport.sourceForgetButton) { forgetSource() }
-                    .accessibilityIdentifier(Ids.mailImportSourceForgetButton)
-                    .automationActivate(Ids.mailImportSourceForgetButton) { forgetSource() }
-            }
+            // remembered source). Every provider, while a record exists — the
+            // shared `forget_source_possibility` decides.
+            Button(L.mailImport.sourceForgetButton) { forgetSource() }
+                .accessibilityIdentifier(Ids.mailImportSourceForgetButton)
+                .automationActivate(Ids.mailImportSourceForgetButton) { forgetSource() }
+                .faunaPossible(vm.forgetSourceAnswer)
         }
     }
 
@@ -313,26 +313,26 @@ public struct MailImportView: View {
     }
 
     /// The Outlook source's Microsoft sign-in: the button, the code the grant is
-    /// waiting on beside **Open in browser**, and the sentence under them. A
-    /// deployment without a registration paints the unavailable sentence and
-    /// keeps the button inert (`MailImportSnapshot.microsoftSigninAvailable`).
+    /// waiting on beside **Open in browser**, and the sentence under them —
+    /// painted from the shared `outlook_source_possibility()`: absent → nothing
+    /// (a build that can never sign in), blocked → the button disabled with the
+    /// unavailable reason beside it, possible → live.
     @ViewBuilder
     private var microsoftSignInRows: some View {
-        let available = vm.snapshot?.microsoftSigninAvailable ?? false
-        Button(L.mailImport.sourceOauthButton) {
-            Task { await vm.signInWithMicrosoft(username: draftUsername) }
+        let answer = vm.outlookAnswer
+        if answer.isShown {
+            Button(L.mailImport.sourceOauthButton) {
+                Task { await vm.signInWithMicrosoft(username: draftUsername) }
+            }
+            .disabled(vm.microsoftSignInInFlight)
+            .accessibilityIdentifier(Ids.mailImportSourceOauthButton)
+            .automationActivate(
+                Ids.mailImportSourceOauthButton,
+                perform: { Task { await vm.signInWithMicrosoft(username: draftUsername) } })
+            .faunaPossible(answer)
+            FaunaPossibilityReason(answer)
         }
-        .disabled(!available || vm.microsoftSignInInFlight)
-        .accessibilityIdentifier(Ids.mailImportSourceOauthButton)
-        .automationActivate(
-            Ids.mailImportSourceOauthButton,
-            isEnabled: { available && !vm.microsoftSignInInFlight },
-            perform: { Task { await vm.signInWithMicrosoft(username: draftUsername) } })
-        if !available {
-            Text(L.mailImport.microsoftUnavailable)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        } else if let view = vm.snapshot?.microsoftSignin,
+        if answer.isPossible, let view = vm.snapshot?.microsoftSignin,
                   view.state == .waiting, !view.userCode.isEmpty {
             // The code and the address each ride alone as attributes — the
             // observables the cross-app journey reads (tui's `.attr("code", …)`).
@@ -422,7 +422,11 @@ public struct MailImportView: View {
                     Button(L.mailImport.next) { scopeNext() }
                         .accessibilityIdentifier(Ids.wizardNextButton)
                         .automationActivate(Ids.wizardNextButton) { scopeNext() }
+                        // Blocked while no mailbox is selected or the typed since
+                        // date is malformed (the shared answer over the draft).
+                        .faunaPossible(vm.nextAnswer(dateFrom: draftDateFrom))
                 }
+                FaunaPossibilityReason(vm.nextAnswer(dateFrom: draftDateFrom))
             }
         }
     }
@@ -434,14 +438,18 @@ public struct MailImportView: View {
             automationText(Ids.mailImportConfirmSummary, confirmSummary)
             HStack {
                 backButton
-                Button(L.mailImport.startButton) { Task { await vm.dispatch(.start) } }
+                Button(L.mailImport.startButton) { Task { await vm.pressStart() } }
                     .accessibilityIdentifier(Ids.mailImportStartButton)
+                    .settingsSearchTarget(Ids.mailImportStartButton)
                     .automationActivate(Ids.mailImportStartButton) {
-                        Task { await vm.dispatch(.start) }
+                        Task { await vm.pressStart() }
                     }
                     // The durable commit — opens the `import_sessions` row.
                     .faunaGate("fauna.bridges.start_import_session")
+                    // The scope's answer, re-asked at Start.
+                    .faunaPossible(vm.startAnswer)
             }
+            FaunaPossibilityReason(vm.startAnswer)
         }
     }
 
@@ -459,20 +467,24 @@ public struct MailImportView: View {
         groupedSection(title: L.mailImport.progressTitle) {
             automationText(Ids.mailImportProgressSummary, progressSummary)
             automationProgressBar(Ids.mailImportProgressBar, fraction: progressFraction)
-            if vm.snapshot?.sessionState == .errored {
+            // The run controls' shared answer decides: absent on a failed
+            // import, whose one control is Dismiss (`dismiss_possibility`).
+            let run = vm.runControlAnswer
+            if !run.isShown {
                 // A failed import is a record the wizard shows until the user
                 // moves on (`mailbox-migration.md` § A failed import …): counters
                 // frozen, the reason as the log's last line, and Dismiss as the
                 // one control — no credential field, Pause, Resume, restart
                 // offer or Cancel (the machine refuses each with a sentence).
-                Button(L.mailImport.dismissFailedButton) { Task { await vm.dispatch(.dismiss) } }
+                Button(L.mailImport.dismissFailedButton) { Task { await vm.press(vm.dismissAnswer, .dismiss) } }
                     .accessibilityIdentifier(Ids.mailImportDismissButton)
                     .automationActivate(
                         Ids.mailImportDismissButton, text: { L.mailImport.dismissFailedButton }
                     ) {
-                        Task { await vm.dispatch(.dismiss) }
+                        Task { await vm.press(vm.dismissAnswer, .dismiss) }
                     }
                     .faunaGate("fauna.bridges.discard_import_session")
+                    .faunaPossible(vm.dismissAnswer)
             } else {
                 runControls
             }
@@ -493,16 +505,18 @@ public struct MailImportView: View {
         }
         Group {
             HStack {
-                Button(L.mailImport.pauseButton) { Task { await vm.dispatch(.pause) } }
+                Button(L.mailImport.pauseButton) { Task { await vm.press(vm.runControlAnswer, .pause) } }
                     .accessibilityIdentifier(Ids.mailImportPauseButton)
                     .automationActivate(Ids.mailImportPauseButton) {
-                        Task { await vm.dispatch(.pause) }
+                        Task { await vm.press(vm.runControlAnswer, .pause) }
                     }
                     .faunaGate("fauna.bridges.pause_import_session")
+                    .faunaPossible(vm.runControlAnswer)
                 Button(L.mailImport.resumeButton) { resume() }
                     .accessibilityIdentifier(Ids.mailImportResumeButton)
                     .automationActivate(Ids.mailImportResumeButton) { resume() }
                     .faunaGate("fauna.bridges.resume_import_session")
+                    .faunaPossible(vm.runControlAnswer)
                 Button(cancelLabel, role: .destructive) { tapCancel() }
                     .accessibilityIdentifier(Ids.mailImportCancelButton)
                     // `text:` reports the armed/unarmed label
@@ -511,32 +525,34 @@ public struct MailImportView: View {
                     // Arm and confirm are the same control (two-click inline),
                     // so this is the control that issues Cancel.
                     .faunaGate("fauna.bridges.cancel_import_session")
+                    .faunaPossible(vm.runControlAnswer)
             }
             // The full-mailbox notice (§ Failure handling → Nest-side errors):
             // Resume and Cancel are the buttons above, Skip the rest is here.
-            if let snap = vm.snapshot, snap.sessionState == .paused,
-               snap.pauseReason == .mailboxFull {
+            // The shared `skip_rest_possibility` decides.
+            if vm.skipRestAnswer.isShown {
                 automationText(Ids.mailImportQuotaNotice, L.mailImport.quotaNotice)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Button(L.mailImport.quotaSkipRestButton) { Task { await vm.dispatch(.skipRest) } }
+                Button(L.mailImport.quotaSkipRestButton) { Task { await vm.press(vm.skipRestAnswer, .skipRest) } }
                     .accessibilityIdentifier(Ids.mailImportQuotaSkipRestButton)
                     .automationActivate(Ids.mailImportQuotaSkipRestButton) {
-                        Task { await vm.dispatch(.skipRest) }
+                        Task { await vm.press(vm.skipRestAnswer, .skipRest) }
                     }
                     .faunaGate("fauna.bridges.resume_import_session")
+                    .faunaPossible(vm.skipRestAnswer)
             }
             // A source mailbox the provider rebuilt (UIDVALIDITY changed) paused
             // the session; this drops its cursors and resumes. The run is
-            // spawned by `MailImportVM` off `importActionStartsRun`.
-            if let snap = vm.snapshot, !snap.rebuiltMailboxes.isEmpty {
-                Button(L.mailImport.restartButton) { Task { await vm.dispatch(.restartRebuiltMailboxes) } }
-                    .accessibilityIdentifier(Ids.mailImportRestartButton)
-                    .automationActivate(Ids.mailImportRestartButton) {
-                        Task { await vm.dispatch(.restartRebuiltMailboxes) }
-                    }
-                    .faunaGate("fauna.bridges.resume_import_session")
-            }
+            // spawned by `MailImportVM` off `importActionStartsRun`. The shared
+            // `restart_possibility` decides.
+            Button(L.mailImport.restartButton) { Task { await vm.press(vm.restartAnswer, .restartRebuiltMailboxes) } }
+                .accessibilityIdentifier(Ids.mailImportRestartButton)
+                .automationActivate(Ids.mailImportRestartButton) {
+                    Task { await vm.press(vm.restartAnswer, .restartRebuiltMailboxes) }
+                }
+                .faunaGate("fauna.bridges.resume_import_session")
+                .faunaPossible(vm.restartAnswer)
         }
     }
 
@@ -666,7 +682,7 @@ public struct MailImportView: View {
     /// afresh.
     private func forgetSource() {
         Task {
-            await vm.dispatch(.forgetSource)
+            guard await vm.press(vm.forgetSourceAnswer, .forgetSource) else { return }
             draftUsername = ""
             draftPassword = ""
             draftAppPassword = ""
@@ -682,16 +698,18 @@ public struct MailImportView: View {
         Task { await vm.dispatch(.setImportDuplicates(value: next)) }
     }
 
-    /// Step 2→3: commit both Scope drafts, then advance. `scopeNextActions`
-    /// also owns the unparseable-max-size fallback.
+    /// Step 2→3: commit both Scope drafts, then advance — refused with the
+    /// painted answer's reason when it cannot (`MailImportVM.pressScopeNext`).
     private func scopeNext() {
-        let actions = scopeNextActions(dateFrom: draftDateFrom, maxSizeInput: draftMaxSizeMb)
-        Task { await vm.dispatchSequence(actions) }
+        let from = draftDateFrom
+        let size = draftMaxSizeMb
+        Task { await vm.pressScopeNext(dateFrom: from, maxSizeInput: size) }
     }
 
     /// Step 5's Resume as one ordered dispatch — the shared `resumeActions`
     /// commits the credential the restart prompt painted before the `Resume`.
     private func resume() {
+        if refusePress(vm.runControlAnswer, errorMessage: &vm.errorMessage) { return }
         guard let snap = vm.snapshot else { return }
         let secret = (snap.sourceKind == .gmail || snap.sourceKind == .iCloud)
             ? draftAppPassword : draftPassword
@@ -734,9 +752,10 @@ public struct MailImportView: View {
     /// `Button` and its `.automationActivate` so the e2e's two taps on the same
     /// id arm then dispatch Cancel.
     private func tapCancel() {
+        if refusePress(vm.runControlAnswer, errorMessage: &vm.errorMessage) { return }
         if cancelArmed {
             cancelArmed = false
-            Task { await vm.dispatch(.cancel) }
+            Task { await vm.press(vm.runControlAnswer, .cancel) }
         } else {
             cancelArmed = true
             Task {
@@ -774,6 +793,14 @@ public struct MailImportView: View {
     // MARK: - Derived text
 
     private static let sourceKinds: [ImportSourceKind] = [.gmail, .outlook, .iCloud, .generic]
+
+    /// The picker's options: every kind, except Outlook on a build whose shared
+    /// answer is absent (`ui/README.md` § Offer only what is possible, rule 2:
+    /// what can never work here is not shown) — tui's `source_kind_options`.
+    private var sourceKindOptions: [ImportSourceKind] {
+        let outlookShown = vm.outlookAnswer.isShown
+        return Self.sourceKinds.filter { $0 != .outlook || outlookShown }
+    }
     private static let tlsModes: [ImportTlsMode] = [.implicit, .startTls]
 
     private func kindLabel(_ kind: ImportSourceKind) -> String {

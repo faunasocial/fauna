@@ -72,11 +72,11 @@ pub fn group_endpoints_signing_bytes(
     authorization: &[u8],
 ) -> Result<Vec<u8>, Error> {
     let core_bytes = canonical_encode(core)?;
-    let mut out = Vec::with_capacity(GROUP_ENDPOINTS_SIG_CONTEXT.len() + 64);
-    out.extend_from_slice(GROUP_ENDPOINTS_SIG_CONTEXT);
-    out.extend_from_slice(blake3::hash(&core_bytes).as_bytes());
-    out.extend_from_slice(blake3::hash(authorization).as_bytes());
-    Ok(out)
+    Ok(crate::group_record_sig::signing_bytes(
+        GROUP_ENDPOINTS_SIG_CONTEXT,
+        &core_bytes,
+        authorization,
+    ))
 }
 
 /// The logical key of `device`'s cell — the device id hex.
@@ -179,8 +179,14 @@ pub fn verify_group_endpoints(
         return Err("endpoints cell names a node id that is not its writer's actor".into());
     }
     // Arm (d): the signature.
-    let signed =
-        group_endpoints_signing_bytes(core, &record.authorization).map_err(|e| e.to_string())?;
+    // Over the core bytes as they arrived, never a re-encode of the parsed
+    // core (decision 10): a field this build does not name stays signed.
+    let received = crate::group_record_sig::received_core(value)?;
+    let signed = crate::group_record_sig::signing_bytes(
+        GROUP_ENDPOINTS_SIG_CONTEXT,
+        received,
+        &record.authorization,
+    );
     if !crate::identity::verify_detached(&cert.device_key, &signed, &record.signature) {
         return Err("endpoints cell signature does not verify".into());
     }
@@ -330,6 +336,40 @@ mod tests {
             verify_group_endpoints(&SCOPE, &alice_key, &value, &s.authority, &s.roster)
                 .unwrap_err(),
             "endpoints cell sits under a key that is not its writer device"
+        );
+    }
+
+    /// Decision 10: a newer writer's cell whose core carries a field this
+    /// build does not name verifies over the received core span and is
+    /// honoured by the fields it knows; the field changed after signing is
+    /// refused at the signature.
+    #[test]
+    fn a_core_field_this_build_does_not_name_verifies_over_the_received_bytes() {
+        use crate::group_record_sig::test_support::with_unknown_core_field;
+        let s = scope();
+        let bob_device = device(0xB1);
+        let (key, value) = cell(&s.bob, &bob_device, s.bob.actor_id().0);
+        let ours = verify_group_endpoints(&SCOPE, &key, &value, &s.authority, &s.roster).unwrap();
+        let newer = with_unknown_core_field(
+            &value,
+            GROUP_ENDPOINTS_SIG_CONTEXT,
+            Some(&bob_device),
+            "zz_later_field",
+            fauna_cbor::Value::Integer(7),
+        );
+        let honoured = verify_group_endpoints(&SCOPE, &key, &newer, &s.authority, &s.roster)
+            .expect("a newer writer's cell verifies over the core it arrived as");
+        assert_eq!(honoured.record.core, ours.record.core);
+        let relayed = with_unknown_core_field(
+            &newer,
+            GROUP_ENDPOINTS_SIG_CONTEXT,
+            None,
+            "zz_later_field",
+            fauna_cbor::Value::Integer(8),
+        );
+        assert_eq!(
+            verify_group_endpoints(&SCOPE, &key, &relayed, &s.authority, &s.roster).unwrap_err(),
+            "endpoints cell signature does not verify"
         );
     }
 

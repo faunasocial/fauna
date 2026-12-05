@@ -163,6 +163,20 @@ class MailSettingsActions:
         except AssertionError:
             return False
 
+    def _press_enable_toggle(self) -> None:
+        """Press the enable toggle once it is LIVE, not merely painted.
+
+        The toggle is blocked *still loading* until the page's first hydrate
+        lands (mail-settings.md § Controls wait for their reads, ruled
+        2026-11-17), so a press right after it paints is refused as disabled
+        (convention 11), as linux's first runs met. Wait
+        for it to be enabled within the same ceiling ``ensure_mail_enabled``
+        gives it; a toggle still blocked then fails here naming the gate.
+        """
+        self.driver.wait_for(self.ENABLED_TOGGLE_ID, timeout=10.0)
+        self.driver.wait_until_enabled(self.ENABLED_TOGGLE_ID, timeout=self.ENABLE_SETTLE_S)
+        self.driver.click(self.ENABLED_TOGGLE_ID)
+
     def enable_mail(self, display_name: str = "Default") -> None:
         """Enable mail by minting the first credential (Flow F1).
 
@@ -175,8 +189,7 @@ class MailSettingsActions:
         MailSettingsAction::EnableMail with the default (OAUTHBEARER) credential
         kind through the shared machine.
         """
-        self.driver.wait_for("mail-settings-enabled-toggle", timeout=10.0)
-        self.driver.click("mail-settings-enabled-toggle")
+        self._press_enable_toggle()
         self._submit_add_credential_form(display_name)
 
     def enable_mail_plain(self, password: str, display_name: str = "Default") -> None:
@@ -194,8 +207,7 @@ class MailSettingsActions:
         "Default" → "default" — the credential_id the bridge's AUTH PLAIN path
         looks up (`plainCredentialID`).
         """
-        self.driver.wait_for("mail-settings-enabled-toggle", timeout=10.0)
-        self.driver.click("mail-settings-enabled-toggle")
+        self._press_enable_toggle()
         self.driver.wait_for("mail-add-credential-type-selector", timeout=10.0)
         self.driver.click("mail-add-credential-type-selector")  # OAUTHBEARER → PLAIN
         self.driver.wait_for("mail-add-credential-name-input", timeout=10.0)
@@ -239,8 +251,7 @@ class MailSettingsActions:
         import time
 
         self.navigate()
-        self.driver.wait_for("mail-settings-enabled-toggle", timeout=10.0)
-        self.driver.click("mail-settings-enabled-toggle")
+        self._press_enable_toggle()
         self.driver.wait_for("mail-add-credential-type-selector", timeout=15.0)
         self.driver.click("mail-add-credential-type-selector")  # OAUTHBEARER → PLAIN
         self.driver.wait_for("mail-add-credential-name-input", timeout=10.0)
@@ -274,8 +285,7 @@ class MailSettingsActions:
         "Default" → "default" — the credential_id the bridge's OAUTHBEARER AUTH
         path looks up (`plainCredentialID`, shared with PLAIN today).
         """
-        self.driver.wait_for("mail-settings-enabled-toggle", timeout=10.0)
-        self.driver.click("mail-settings-enabled-toggle")
+        self._press_enable_toggle()
         self.driver.wait_for("mail-add-credential-name-input", timeout=10.0)
         self.driver.clear_and_type("mail-add-credential-name-input", display_name)
         self.driver.click("mail-add-credential-submit-button")
@@ -342,8 +352,7 @@ class MailSettingsActions:
         caller standing inside the enable (``helpers.rpc_hold`` holding one of
         its writes). Same activation split: tui presses Enter on the submit
         button, every other app clicks."""
-        self.driver.wait_for("mail-settings-enabled-toggle", timeout=10.0)
-        self.driver.click("mail-settings-enabled-toggle")
+        self._press_enable_toggle()
         self.driver.wait_for("mail-add-credential-name-input", timeout=10.0)
         self.driver.clear_and_type("mail-add-credential-name-input", display_name)
         if self.driver.is_tui():
@@ -656,6 +665,16 @@ class MailSettingsActions:
         # once for the session-scoped nest, and every later call sees "on").
         self.driver.wait_for(self.ENABLED_TOGGLE_ID, timeout=10.0)
         if not self.wait_for_enabled_toggle_state("on", timeout=15.0):
+            # The toggle is also painted BLOCKED until the page's first read
+            # lands (the shared loading answer; every app paints a nest-bound
+            # control blocked while its connection is down too), reading off
+            # meanwhile — and under load that read outlasts the poll above
+            # (measured 2026-11-19 on a saturated host: the press refused as
+            # disabled). Wait
+            # for the toggle to be live, then ask again: a read that lands
+            # showing on needs no gesture.
+            self.driver.wait_until_enabled(self.ENABLED_TOGGLE_ID, timeout=self.ENABLE_SETTLE_S)
+        if self.enabled_toggle_state() != "on":
             from helpers.waiting import retry_through_first_listing
 
             retry_through_first_listing(
@@ -697,7 +716,24 @@ class MailSettingsActions:
                     f"no exclude checkbox for {name!r} on the rotate form; listed: {names!r}"
                 )
                 self.driver.click("mail-rotate-keys-exclude-item", names.index(name))
-        self.driver.click("mail-rotate-keys-confirm-button")
+        # The confirm's write needs a live nest — it re-wraps the MSEK through
+        # the add-credential submit's own call, so the offline gate greys it
+        # for a reconnect blip while the local opener above stays live: wait
+        # as a user would, and a confirm that never comes back fails naming
+        # its painted reason, not as a refused click (measured on a Windows
+        # host: a rotation right after a relaunch refused as disabled).
+        from helpers.connection import ONLINE_BUDGET_S
+
+        confirm = "mail-rotate-keys-confirm-button"
+        try:
+            self.driver.wait_until_enabled(confirm, timeout=ONLINE_BUDGET_S)
+        except TimeoutError as e:
+            try:
+                reason = self.driver.blocked_reason(confirm)
+            except Exception as read_error:  # noqa: BLE001 — diagnostic only
+                reason = f"<{type(read_error).__name__}: {read_error}>"
+            raise TimeoutError(f"{e}; its painted reason: {reason!r}") from e
+        self.driver.click(confirm)
 
     def wait_for_rotation_to_finish(self, timeout: float) -> bool:
         """After :meth:`rotate_keys`, wait until the rotation has finished —
@@ -743,8 +779,7 @@ class MailSettingsActions:
         agent drives it directly (unlike the single-credential revoke, which is a
         two-click inline confirm with no dialog).
         """
-        self.driver.wait_for("mail-settings-enabled-toggle", timeout=10.0)
-        self.driver.click("mail-settings-enabled-toggle")
+        self._press_enable_toggle()
         self.driver.wait_for("mail-settings-disable-confirm-button", timeout=10.0)
         self.driver.click("mail-settings-disable-confirm-button")
 

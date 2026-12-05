@@ -676,6 +676,17 @@ pub struct MlsEngine {
     /// in a fresh process. Writes go through to storage, so the in-memory set is
     /// the read side on every target.
     replica_listed: Mutex<HashSet<ChannelId>>,
+    /// Folder groups minted by a set's **first share** whose
+    /// `fauna.folders.share` has not yet claimed the channel on the nest
+    /// ([`Self::create_folder_group`] → [`Self::mark_folder_group_bound`]). The
+    /// folder poll skips them: the nest registers whoever reads an *unclaimed*
+    /// channel onto its roster, and a populated roster refuses the claim
+    /// (`already_claimed`), so a poll in the window between the mint and the
+    /// bind would fail the owner's own share. Session memory only, by design: a
+    /// relaunch polls everything again — a crash-orphaned group is never
+    /// re-bound (a retry mints a fresh one), and a share whose reply was lost
+    /// heals by being polled.
+    awaiting_first_bind: Mutex<HashSet<ChannelId>>,
     /// Set by [`MlsEngine::retire`] once the conversations-engine role has been
     /// handed to a successor: every group-touching method then refuses
     /// [`MlsError::Retired`].
@@ -1108,6 +1119,7 @@ impl MlsEngine {
             resumed_pending_channels: Mutex::new(resumed),
             unanswered_pending: Mutex::new(HashMap::new()),
             replica_listed: Mutex::new(replica_listed),
+            awaiting_first_bind: Mutex::new(HashSet::new()),
         };
         engine.lift_kept_epoch_secrets_from_sqlite();
         Ok(engine)
@@ -1205,6 +1217,7 @@ impl MlsEngine {
             resumed_pending_channels: Mutex::new(HashSet::new()),
             unanswered_pending: Mutex::new(HashMap::new()),
             replica_listed: Mutex::new(HashSet::new()),
+            awaiting_first_bind: Mutex::new(HashSet::new()),
         })
     }
 
@@ -1250,6 +1263,7 @@ impl MlsEngine {
             resumed_pending_channels: Mutex::new(HashSet::new()),
             unanswered_pending: Mutex::new(HashMap::new()),
             replica_listed: Mutex::new(HashSet::new()),
+            awaiting_first_bind: Mutex::new(HashSet::new()),
         })
     }
 
@@ -1495,6 +1509,58 @@ impl MlsEngine {
         &self,
         member_key_packages: &[KeyPackage],
     ) -> Result<(ChannelId, MlsMessageOut)> {
+        self.create_group_stamped(member_key_packages, |_| {})
+    }
+
+    /// Create a **folder** set's MLS group at its first share: as
+    /// [`Self::create_group`], with this engine's identity stamped as the
+    /// folder owner ([`Self::mark_folder_channel_owner`]) and the channel held
+    /// out of the folder poll ([`Self::is_awaiting_first_bind`]) — both before
+    /// the group becomes visible to any other caller, so no poll tick can see
+    /// it unmarked. The caller clears the hold with
+    /// [`Self::mark_folder_group_bound`] once the nest's claim has landed.
+    pub fn create_folder_group(
+        &self,
+        member_key_packages: &[KeyPackage],
+    ) -> Result<(ChannelId, MlsMessageOut)> {
+        let owner = self.identity_actor_id();
+        self.create_group_stamped(member_key_packages, |channel_id| {
+            self.awaiting_first_bind
+                .lock()
+                .expect("lock poisoned")
+                .insert(*channel_id);
+            self.mark_folder_channel_owner(channel_id, &owner);
+        })
+    }
+
+    /// The folder group's channel is claimed on the nest: the folder poll may
+    /// read it from now on ([`Self::create_folder_group`]). Idempotent, and a
+    /// no-op for a channel that was never held.
+    pub fn mark_folder_group_bound(&self, channel_id: &ChannelId) {
+        self.awaiting_first_bind
+            .lock()
+            .expect("lock poisoned")
+            .remove(channel_id);
+    }
+
+    /// Whether `channel_id` is a folder group minted by a first share whose
+    /// nest claim has not landed yet ([`Self::create_folder_group`]) — the
+    /// folder poll must not read it, or the read's roster registration refuses
+    /// the claim.
+    pub fn is_awaiting_first_bind(&self, channel_id: &ChannelId) -> bool {
+        self.awaiting_first_bind
+            .lock()
+            .expect("lock poisoned")
+            .contains(channel_id)
+    }
+
+    /// [`Self::create_group`]'s body, running `stamp` on the derived channel
+    /// after the group exists and before it is persisted or listed.
+    fn create_group_stamped(
+        &self,
+        member_key_packages: &[KeyPackage],
+        stamp: impl FnOnce(&ChannelId),
+    ) -> Result<(ChannelId, MlsMessageOut)> {
         self.ensure_live()?;
         // MLS-2: reject any member KeyPackage whose credential ≠ its leaf
         // signature key before admitting it to the new group.
@@ -1527,6 +1593,7 @@ impl MlsEngine {
             .map_err(|e| MlsError::OpenMls(format!("{e:?}")))?;
 
         let channel_id = ChannelId::from_group_id(group.group_id().as_slice());
+        stamp(&channel_id);
 
         #[cfg(feature = "native")]
         self.persist_group(&channel_id, &group);
@@ -2592,6 +2659,49 @@ impl MlsEngine {
                 &self.signer,
                 &[LeafNodeIndex::new(leaf_index)],
             )
+            .map_err(|e| MlsError::OpenMls(format!("{e:?}")))?;
+
+        let commit_bytes = commit
+            .to_bytes()
+            .map_err(|e| MlsError::Encoding(format!("{e:?}")))?;
+
+        self.record_pending_commit_hash(channel_id, &commit_bytes);
+        Ok(commit_bytes)
+    }
+
+    /// Build and **stage** one commit removing several leaves *without merging
+    /// it* — the gated twin of [`Self::remove_members`], for the succession
+    /// sweep's remove-old, which evicts every leaf bearing the succeeded
+    /// credential at once and gate-sends the commit like every other commit on
+    /// the channel (`fauna_client_recovery::group_sweep`). Merge/clear
+    /// discipline is [`Self::add_member_staged`]'s; an empty slice is refused as
+    /// in [`Self::remove_members`].
+    pub fn remove_members_staged(
+        &self,
+        channel_id: &ChannelId,
+        leaf_indices: &[u32],
+    ) -> Result<Vec<u8>> {
+        self.ensure_live()?;
+        if leaf_indices.is_empty() {
+            return Err(MlsError::PolicyViolation(
+                "remove_members_staged was called with no leaves — there is no empty-removal \
+                 commit"
+                    .into(),
+            ));
+        }
+        let leaves: Vec<LeafNodeIndex> = leaf_indices
+            .iter()
+            .copied()
+            .map(LeafNodeIndex::new)
+            .collect();
+
+        let mut groups = self.groups.lock().expect("lock poisoned");
+        let group = groups
+            .get_mut(channel_id)
+            .ok_or_else(|| MlsError::ChannelNotFound(channel_id.to_string()))?;
+
+        let (commit, _welcome, _group_info) = group
+            .remove_members(&self.provider, &self.signer, &leaves)
             .map_err(|e| MlsError::OpenMls(format!("{e:?}")))?;
 
         let commit_bytes = commit

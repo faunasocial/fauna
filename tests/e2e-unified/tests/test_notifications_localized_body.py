@@ -36,6 +36,8 @@ import requests
 
 from clients.ws_rpc_admin_client import WsRpcAdminClient
 from helpers.budgets import PUSH_REFRESH_S
+from helpers.nav_tab_click import click_nav_tab
+from helpers.use_case_walk import assert_use_case_walked
 from helpers.waiting import wait_until
 from i18n.strings import S
 
@@ -52,6 +54,7 @@ pytestmark = [pytest.mark.tier_2]
 # and is compile-proved; no android e2e venue exists yet to run this leg
 # (`testing.md` § Default app and nest mode → *Android's emulator placement*).
 @pytest.mark.android
+@pytest.mark.use_case("see-what-is-new")
 @pytest.mark.feature("notifications")
 def test_a_row_paints_its_localized_body_and_an_unknown_key_paints_the_summary(
     logged_in_app, nest_instance, test_user
@@ -112,7 +115,10 @@ def test_a_row_paints_its_localized_body_and_an_unknown_key_paints_the_summary(
 
     # ── Render leg.
     app = logged_in_app
-    app.notifications.navigate()
+    # The use case's first act is the person's tap on the tab: start elsewhere
+    # by a state write (it records no gesture) and tap Notifications.
+    app.feed.navigate()
+    click_nav_tab(app.driver, "notifications-tab")
 
     def painted() -> list[str]:
         return [
@@ -160,3 +166,11 @@ def test_a_row_paints_its_localized_body_and_an_unknown_key_paints_the_summary(
     assert not app.has_error(), (
         f"notifications page surfaced an error after load: {app.error_text()!r}"
     )
+
+    # The reading use case (docs/use-cases/see-what-is-new.md): the two rows
+    # just seeded are unread, so the page says how many are new beside them.
+    assert app.notifications.unread_badge_text().strip(), (
+        "with two unread rows the page should show its unread count: "
+        f"{app.driver.diagnose('notification-count-badge')}"
+    )
+    assert_use_case_walked(app.driver, "see-what-is-new")

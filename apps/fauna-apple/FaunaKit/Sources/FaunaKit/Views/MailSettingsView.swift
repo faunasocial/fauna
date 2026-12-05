@@ -116,7 +116,19 @@ public struct MailSettingsView: View {
                 if let pending = vm.snapshot?.pendingRotation {
                     pendingRotationBanner(pending)
                 }
-                if vm.credentialManagementReachable {
+                // The credential section, painted from the shared
+                // `credential_management_possibility()` (`mail-settings.md`
+                // § Errors & edge cases, *The in-page predicates*; tui's
+                // `mail_elements`): absent → nothing; blocked (mail off, nothing
+                // else reaching the credential) → Add password alone, disabled,
+                // its reason naming the enable toggle; possible → the section.
+                let credentials = vm.credentialManagementAnswer
+                if credentials.isShown && !credentials.isPossible {
+                    groupedSection {
+                        addCredentialButton(credentials)
+                    }
+                }
+                if credentials.isPossible {
                     manageSection
                     // Rotate-keys is likewise an inline reveal (same `.sheet`
                     // in-process-registration gap). Reachable only with ≥1 credential, so
@@ -151,6 +163,21 @@ public struct MailSettingsView: View {
         .onChange(of: client?.mailSettledGeneration) { _, _ in
             Task { await vm.rehydrateOnSettle() }
         }
+        // A visit hydrate refused because the account store was not up yet is
+        // read again the moment it comes, and — still refused, as a plain
+        // reader/writer behind the sync agent is until the agent's first
+        // listing lands — again at each store-change notice while unresolved,
+        // so the enable toggle goes live by waiting (`mail-settings.md` §
+        // Errors & edge cases, *Controls wait for their reads*).
+        .onStoreReady { await vm.rereadIfUnread() }
+        .onStoreChange { await vm.rereadIfUnread() }
+        // This page's machine is the one the person turns mail on with: hand
+        // every snapshot it reads to the session's mail-usable gate, so the
+        // mail sub-pages' rail rows come alive without leaving the page
+        // (`mail-settings.md` § Errors & edge cases, the mail-usable gate).
+        .onChange(of: vm.snapshot) { _, snapshot in
+            if let snapshot { client?.mailUsable.observe(snapshot) }
+        }
     }
 
     // MARK: - Enable toggle
@@ -166,16 +193,19 @@ public struct MailSettingsView: View {
                 get: { vm.enabled },
                 set: { wantOn in setEnabled(wantOn) }
             ))
-            .disabled(unavailable)
             .accessibilityIdentifier(Ids.mailSettingsEnabledToggle)
+            .settingsSearchTarget(Ids.mailSettingsEnabledToggle)
             .automationActivate(
                 Ids.mailSettingsEnabledToggle,
-                isEnabled: { !(!vm.enabled && (vm.snapshot?.mailUnavailableHere ?? false)) },
                 value: {
                     if vm.enabled { return "on" }
                     return (vm.snapshot?.mailUnavailableHere ?? false) ? "unavailable" : "off"
                 }
             ) { setEnabled(!vm.enabled) }
+            // One answer for both the never-read state and the unavailable box
+            // (mail-settings.md § Errors & edge cases, *Controls wait for their
+            // reads*): the enable form never opens on the never-read "off".
+            .faunaPossible(vm.enableAnswer)
             if unavailable {
                 Text(L.mailSettings.unavailableNotice)
                     .font(.caption)
@@ -184,6 +214,7 @@ public struct MailSettingsView: View {
                     .automationValue(Ids.mailSettingsUnavailableNotice,
                                      text: { L.mailSettings.unavailableNotice })
             } else if !vm.enabled {
+                FaunaPossibilityReason(vm.enableAnswer)
                 Text(L.settings.mail.sectionDescription)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -285,24 +316,33 @@ public struct MailSettingsView: View {
             Text(L.mailSettings.credentialsOnConnectedApps)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Button(L.settings.mail.addCredential) { openAddCredential() }
-                .accessibilityIdentifier(Ids.mailSettingsAddCredentialButton)
-                .automationActivate(Ids.mailSettingsAddCredentialButton) {
-                    openAddCredential()
-                }
+            addCredentialButton(vm.credentialManagementAnswer)
             if !(vm.snapshot?.credentials.isEmpty ?? true) {
-                Button(L.settings.mail.rotateKeys) { showingRotate = true }
+                Button(L.settings.mail.rotateKeys) { openRotate() }
                     .accessibilityIdentifier(Ids.mailSettingsRotateKeysButton)
-                    .automationActivate(
-                        Ids.mailSettingsRotateKeysButton,
-                        isEnabled: { !isRotating }
-                    ) { showingRotate = true }
-                    .disabled(isRotating)
+                    .settingsSearchTarget(Ids.mailSettingsRotateKeysButton)
+                    .automationActivate(Ids.mailSettingsRotateKeysButton) { openRotate() }
+                    .faunaPossible(vm.rotateKeysAnswer)
+                FaunaPossibilityReason(vm.rotateKeysAnswer)
             }
             automationText(Ids.mailSettingsKeysInfo, L.mailSettings.keysInfo)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    /// `mail-settings-add-credential-button`, painted from the credential
+    /// section's shared answer, its reason beside it when blocked.
+    @ViewBuilder
+    private func addCredentialButton(_ answer: Possibility) -> some View {
+        Button(L.settings.mail.addCredential) { openAddCredential() }
+            .accessibilityIdentifier(Ids.mailSettingsAddCredentialButton)
+            .settingsSearchTarget(Ids.mailSettingsAddCredentialButton)
+            .automationActivate(Ids.mailSettingsAddCredentialButton) {
+                openAddCredential()
+            }
+            .faunaPossible(answer)
+        FaunaPossibilityReason(answer)
     }
 
     // MARK: - Serve-here toggle
@@ -321,6 +361,7 @@ public struct MailSettingsView: View {
                 }
             }
             .accessibilityIdentifier(Ids.mailSettingsServeHereToggle)
+            .settingsSearchTarget(Ids.mailSettingsServeHereToggle)
             .automationActivate(
                 Ids.mailSettingsServeHereToggle,
                 value: { (vm.snapshot?.servingEnabled ?? true) ? "on" : "off" }
@@ -348,16 +389,22 @@ public struct MailSettingsView: View {
                     L.mailSettings.receiveLabel, L.mailSettings.receiveSubtitle,
                     isOn: { vm.switches?.receiveEnabled ?? false }
                 ) { Task { await vm.toggleReceive() } }
+                .settingsSearchTarget(Ids.mailSettingsReceiveToggle)
+                .faunaGate("fauna.bridges.set_mail_switches")
                 switchToggle(
                     Ids.mailSettingsSendToggle,
                     L.mailSettings.sendLabel, L.mailSettings.sendSubtitle,
                     isOn: { vm.switches?.sendEnabled ?? false }
                 ) { Task { await vm.toggleSend() } }
+                .settingsSearchTarget(Ids.mailSettingsSendToggle)
+                .faunaGate("fauna.bridges.set_mail_switches")
                 switchToggle(
                     Ids.mailSettingsScanResultVisibleToggle,
                     L.mailSettings.scanResultVisibleLabel, L.mailSettings.scanResultVisibleSubtitle,
                     isOn: { vm.switches?.scanResultVisible ?? true }
                 ) { Task { await vm.toggleScanResultVisible() } }
+                .settingsSearchTarget(Ids.mailSettingsScanResultVisibleToggle)
+                .faunaGate("fauna.bridges.set_mail_switches")
             }
             if vm.autorespond != nil {
                 Toggle(isOn: Binding(
@@ -372,24 +419,33 @@ public struct MailSettingsView: View {
                     }
                 }
                 .accessibilityIdentifier(Ids.mailSettingsAutorespondToggle)
+                .settingsSearchTarget(Ids.mailSettingsAutorespondToggle)
                 .automationActivate(
                     Ids.mailSettingsAutorespondToggle,
                     value: { (vm.autorespond?.enabled ?? false) ? "on" : "off" }
                 ) { toggleAutorespond() }
-                // No gate: the reply is a filter rule, and its create
+                // No offline gate: the reply is a filter rule, and its create
                 // (`fauna.email.filters.create`) is OfflineQueued — it never
                 // desensitizes, so neither the toggle nor the message declares.
+                // Both wait for the reply's own read (mail-settings.md § Errors
+                // & edge cases, *Controls wait for their reads*).
+                .faunaPossible(vm.autorespondAnswer)
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text(L.mailSettings.autorespondMessageLabel)
                 TextField(L.mailSettings.autorespondMessageLabel, text: $vm.autorespondMessageDraft)
                     .accessibilityIdentifier(Ids.mailSettingsAutorespondMessageInput)
+                    .settingsSearchTarget(Ids.mailSettingsAutorespondMessageInput, textField: true)
                     .automationField(
                         Ids.mailSettingsAutorespondMessageInput,
                         text: $vm.autorespondMessageDraft,
                         commit: { Task { await vm.commitAutorespondMessage() } }
                     )
                     .onSubmit { Task { await vm.commitAutorespondMessage() } }
+                    .faunaPossible(vm.autorespondAnswer)
+                // The input keeps its prompt as its label: the reason is a line
+                // of its own.
+                FaunaPossibilityReason(vm.autorespondAnswer)
             }
             if let quota = vm.mailboxQuotaText {
                 automationText(Ids.mailSettingsMailboxQuota, quota)
@@ -412,7 +468,9 @@ public struct MailSettingsView: View {
     /// One receive / send switch: a labelled toggle whose rendered value is the
     /// nest's (`isOn` reads the VM live, so the automation value never serves a
     /// stale capture), flipped through `toggle` (shared by the `Toggle`'s setter
-    /// and its `.automationActivate`).
+    /// and its `.automationActivate`). Each call site adds its Settings-search
+    /// target and then the offline gate, so the gate's disablement reaches the
+    /// target's enabled read.
     private func switchToggle(
         _ id: String, _ label: String, _ subtitle: String, isOn: @escaping () -> Bool,
         toggle: @escaping () -> Void
@@ -427,7 +485,6 @@ public struct MailSettingsView: View {
         }
         .accessibilityIdentifier(id)
         .automationActivate(id, value: { isOn() ? "on" : "off" }) { toggle() }
-        .faunaGate("fauna.bridges.set_mail_switches")
     }
 
     private func toggleAutorespond() {
@@ -446,6 +503,7 @@ public struct MailSettingsView: View {
                 Text(L.mailSettings.forwardAllToLabel)
                 TextField(L.mailSettings.forwardAllToLabel, text: $vm.forwardAllToDraft)
                     .accessibilityIdentifier(Ids.mailSettingsForwardAllToInput)
+                    .settingsSearchTarget(Ids.mailSettingsForwardAllToInput, textField: true)
                     .automationField(
                         Ids.mailSettingsForwardAllToInput,
                         text: $vm.forwardAllToDraft,
@@ -453,6 +511,10 @@ public struct MailSettingsView: View {
                     )
                     .onSubmit { Task { await vm.commitForwardAllTo() } }
                     .faunaGate("fauna.bridges.set_forward_all_to")
+                    // Waits for the forward-all read: an empty pre-read draft
+                    // never clears a forward. The reason is a line of its own.
+                    .faunaPossible(vm.forwardAllAnswer)
+                FaunaPossibilityReason(vm.forwardAllAnswer)
                 Text(L.mailSettings.forwardAllToSubtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -461,6 +523,7 @@ public struct MailSettingsView: View {
                 Text(L.mailSettings.forwardPerHourLabel)
                 TextField(L.mailSettings.forwardPerHourLabel, text: $vm.forwardPerHourDraft)
                     .accessibilityIdentifier(Ids.mailSettingsForwardPerHourInput)
+                    .settingsSearchTarget(Ids.mailSettingsForwardPerHourInput, textField: true)
                     .automationField(
                         Ids.mailSettingsForwardPerHourInput,
                         text: $vm.forwardPerHourDraft,
@@ -468,6 +531,9 @@ public struct MailSettingsView: View {
                     )
                     .onSubmit { Task { await vm.commitForwardPerHour() } }
                     .faunaGate("fauna.bridges.set_forward_per_hour")
+                    // Waits for the read that brings its ceiling.
+                    .faunaPossible(vm.forwardPerHourAnswer)
+                FaunaPossibilityReason(vm.forwardPerHourAnswer)
                 Text(vm.forwardPerHourHintText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -551,13 +617,11 @@ public struct MailSettingsView: View {
         mailStatusText(enabled: vm.enabled, status: vm.snapshot?.status ?? .idle)
     }
 
-    /// A rotation is running, or one was interrupted and is waiting to be resumed:
-    /// the rotate button stays disabled for both (`mail-settings.md` § Architectural
-    /// rules 5) — the shared machine already refuses a second `StartRotation`.
-    private var isRotating: Bool {
-        if vm.snapshot?.pendingRotation != nil { return true }
-        if case .rotationInProgress = vm.snapshot?.status { return true }
-        return false
+    /// Arm the rotate confirm — the press asks the rotate answer the button
+    /// painted from (rule 7), so a blocked press says why instead of opening.
+    private func openRotate() {
+        if refusePress(vm.rotateKeysAnswer, errorMessage: &vm.errorMessage) { return }
+        showingRotate = true
     }
 
     /// Flip the enable toggle. Shared by the `Toggle`'s `set` closure and its
@@ -565,6 +629,9 @@ public struct MailSettingsView: View {
     /// inline add-credential reveal in `.enable` mode (first credential = enable
     /// mail); turning off arms the inline disable-confirm overlay.
     private func setEnabled(_ wantOn: Bool) {
+        // The press asks what the paint asked (rule 7) — once the machine
+        // exists; a never-built machine is the dispatch's own refusal.
+        if vm.machine != nil, refusePress(vm.enableAnswer, errorMessage: &vm.errorMessage) { return }
         if wantOn {
             addCredentialMode = .enable
         } else {
@@ -579,6 +646,8 @@ public struct MailSettingsView: View {
     /// `open_form(FormMode::Add)` (the add button is always Add; only the
     /// enabled-toggle on-path is Enable).
     private func openAddCredential() {
+        // The press asks what the paint asked (rule 7).
+        if refusePress(vm.credentialManagementAnswer, errorMessage: &vm.errorMessage) { return }
         addCredentialMode = .add
     }
 
@@ -765,12 +834,14 @@ struct MailAddCredentialSheet: View {
                 Button(submitting ? "Saving…" : (mode == .enable ? L.settings.mail.submitEnable : L.settings.mail.submitAdd)) {
                     Task { await submit() }
                 }
-                .disabled(submitting || name.trimmingCharacters(in: .whitespaces).isEmpty)
                 .accessibilityIdentifier(Ids.mailAddCredentialSubmitButton)
-                .automationActivate(
-                    Ids.mailAddCredentialSubmitButton,
-                    isEnabled: { !submitting && !name.trimmingCharacters(in: .whitespaces).isEmpty }
-                ) { Task { await submit() } }
+                .automationActivate(Ids.mailAddCredentialSubmitButton) { Task { await submit() } }
+                // Outside the automation registration, so the registry reads the
+                // enabled-ness the paint shows: the shared submit answer (a PLAIN
+                // credential needs its password; the name is optional), with the
+                // form's own in-flight state beside it.
+                .disabled(submitting)
+                .faunaPossible(submitAnswer)
                 // Both modes (`.enable` and `.add`) provision the credential's
                 // resting blobs at the nest. Every field in this form, and the
                 // cancel below, stay live — the commit gates, not the buffer.
@@ -806,7 +877,17 @@ struct MailAddCredentialSheet: View {
         }
     }
 
+    /// `mail-add-credential-submit-button`'s answer — the shared
+    /// `add_credential_submit_possibility` over the kind and the password the
+    /// form shows. The paint and `submit()` both ask it.
+    private var submitAnswer: Possibility {
+        addCredentialSubmitPossibility(kind: kind, password: password)
+    }
+
     private func submit() async {
+        // Rule 7: the press asks what the paint asked.
+        if refusePress(submitAnswer, errorMessage: &error) { return }
+        guard !submitting else { return }
         submitting = true
         defer { submitting = false }
         let secretString: String
@@ -854,7 +935,6 @@ struct MailRotateKeysSheet: View {
     /// old `.sheet` `@Environment(\.dismiss)` — see `MailAddCredentialSheet.onClose`.
     let onClose: () -> Void
     @State private var excluded: Set<String> = []
-    @State private var rotating = false
 
     // Mounted INLINE inside `MailSettingsView`'s eager `VStack`: a `VStack` of
     // `groupedSection` cards (NOT a `Form`), the same eager shape as the host —
@@ -884,7 +964,7 @@ struct MailRotateKeysSheet: View {
                 }
             }
             .accessibilityIdentifier(Ids.mailRotateKeysExcludeList)
-            if rotating {
+            if vm.rotationInFlight {
                 groupedSection {
                     ProgressView()
                         .accessibilityIdentifier(Ids.mailRotateKeysProgressIndicator)
@@ -897,17 +977,17 @@ struct MailRotateKeysSheet: View {
                 Button(L.settings.mail.rotateConfirm, role: .destructive) {
                     confirmRotate()
                 }
-                .disabled(rotating)
                 .accessibilityIdentifier(Ids.mailRotateKeysConfirmButton)
-                .automationActivate(
-                    Ids.mailRotateKeysConfirmButton,
-                    isEnabled: { !rotating }
-                ) { confirmRotate() }
+                .automationActivate(Ids.mailRotateKeysConfirmButton) { confirmRotate() }
                 // Rotation revokes each old blob and provisions its replacement
                 // at the nest (`rotation.rs`). Arming — `mail-settings-rotate-
                 // keys-button` — and the per-credential exclusion checkboxes are
                 // local, so only this confirm declares.
                 .faunaGate("fauna.bridges.provision_wrapped_mls_blob")
+                // Painted from the rotate button's own answer (still saving
+                // while this rotation runs, pending while one waits to resume).
+                .faunaPossible(vm.rotateKeysAnswer)
+                FaunaPossibilityReason(vm.rotateKeysAnswer)
                 Button(L.settings.mail.cancel, role: .cancel) { onClose() }
                     .accessibilityIdentifier(Ids.mailRotateKeysCancelButton)
                     .automationActivate(Ids.mailRotateKeysCancelButton) { onClose() }
@@ -923,9 +1003,7 @@ struct MailRotateKeysSheet: View {
     /// `.automationActivate` (multi-statement `Task`, so extracted per convention).
     private func confirmRotate() {
         Task {
-            rotating = true
-            await vm.dispatch(.startRotation(excludedCredentials: Array(excluded)))
-            rotating = false
+            await vm.startRotation(excludedCredentials: Array(excluded))
             if vm.errorMessage == nil { onClose() }
         }
     }

@@ -23,6 +23,78 @@ use fauna_ws_substrate::supervisor::ConnectionState;
 
 use crate::pages::Page;
 
+/// The placement table the seam reads: the app passes
+/// `fauna_ui_ids::PLACEMENTS` ([`App::placements`]); walk.rs's fixtures pass
+/// rows of other tiers, and the preview renderer (`crate::preview`) a proposal's.
+/// Read only through `fauna_core::presentation::find` (one row) and
+/// `settings_rows_on` (a Settings sub-page's entries).
+pub type PlacementTable = &'static [fauna_core::presentation::Placement];
+
+/// An element's relevance (`ui/README.md` § Offer only what is possible →
+/// *The presentation answer*): what its placement row's `shown_when` gives.
+/// Nothing governs it (no row, or a row with no `shown_when`) → shown. Its
+/// `shown_when` names a switch of the same page → read from the page's own
+/// element list `declared`: a checkbox is on while checked, a radio while
+/// selected; off → hidden. Any other id is a condition (a key of ui.yaml's
+/// `relevance_conditions`), answered through a shared-Rust `condition_holds`
+/// that does not exist yet — until it does, a condition-governed element is
+/// shown, and walk.rs's I10 covers switches only. A switch id this state does
+/// not paint, or a `select` switch, is read the same way as a condition today.
+pub(crate) fn relevance_of(
+    row: Option<&fauna_core::presentation::Placement>,
+    declared: &[crate::element::Element],
+) -> fauna_core::presentation::Relevance {
+    use crate::element::Role;
+    use fauna_core::presentation::Relevance;
+    let Some(governor) = row.and_then(|row| row.shown_when) else {
+        return Relevance::Shown;
+    };
+    let on = declared
+        .iter()
+        .find(|e| e.id == governor)
+        .and_then(|switch| match switch.role {
+            Role::Checkbox { checked, .. } => Some(checked),
+            Role::Radio { selected, .. } => Some(selected),
+            _ => None,
+        });
+    match on {
+        Some(false) => Relevance::Hidden,
+        Some(true) | None => Relevance::Shown,
+    }
+}
+
+/// Which element the explain component holds open ([`App::explain_open`]):
+/// its id and which occurrence of that id in the page's element list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplainOpen {
+    pub id: String,
+    pub occurrence: usize,
+}
+
+/// Where `open`'s element sits in `elements`, if it is still on the page.
+fn explained_position(elements: &[crate::element::Element], open: &ExplainOpen) -> Option<usize> {
+    elements
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.id == open.id)
+        .nth(open.occurrence)
+        .map(|(i, _)| i)
+}
+
+/// A page's elements in the three containers the presentation seam fills
+/// (`ui/README.md` § Offer only what is possible → *The three containers*),
+/// each in the order the page declared them and sorted by
+/// `Presentation::container_on`: the primary area's (first-tier, plus the
+/// page's own disclosures and its own Settings rows), the overflow's, and the
+/// settings-tier elements another Settings sub-page paints, which the page
+/// itself never paints.
+#[derive(Debug, Default)]
+pub struct PresentedElements {
+    pub first: Vec<crate::element::Element>,
+    pub back: Vec<crate::element::Element>,
+    pub settings: Vec<crate::element::Element>,
+}
+
 /// Backend → UI message (the linux taxonomy: Data / Noop).
 ///
 /// `Action(ActionResult)` and `Realtime(RealtimeEvent)` were placeholders held
@@ -72,6 +144,10 @@ pub enum DataMessage {
     /// tick carries no payload (the observer contract: "the observer reads
     /// fresh snapshots via the machine's getters").
     WizardChanged,
+    /// The post-claim serving enablement ended with a step the nest refused
+    /// for good — the nest's own sentence(s), said on the page the person is on
+    /// (`onboarding.md` § 3b *The step completes; it is not fired once*).
+    ServingEnablementRefused(String),
     /// The post-auth `fauna.spam.get_preferences` read landed — the viewer's OWN
     /// spam/phishing thresholds, which the content-policy engine composes into
     /// every feed and conversation render (`family-safety.md` § Content policy:
@@ -274,6 +350,11 @@ pub enum DataMessage {
     /// its `UiMessage::RecoveryCustodyWarning`. Carried as a message because the leg is a
     /// fire-and-forget bg task (`crate::recovery::spawn_custody_leg`).
     RecoveryCustodyWarning(String),
+    /// A later custody-leg run (a reconnect's retry, or a later post-auth
+    /// edge) owes no warning: the custody warning on `warning-message` is
+    /// withdrawn — only while it is still the one shown
+    /// (`fauna_client_config::is_custody_leg_warning`).
+    RecoveryCustodyCleared,
     /// The `FeedManager` mutated — re-read its snapshot and redraw. Like
     /// `WizardChanged` the tick carries no payload: the observer contract is
     /// "read a fresh snapshot off the manager", so coalescing duplicate ticks
@@ -357,7 +438,12 @@ pub enum DataMessage {
     /// (`session::spawn_unsent_refresh`): the rows, or why the outbox could
     /// not be read (kept off `error-message` — a background read, the last
     /// rows stay).
-    UnsentChangesRead(Result<Vec<fauna_core::offline_intent::UnsentChange>, String>),
+    UnsentChangesRead {
+        read: Result<Vec<fauna_core::offline_intent::UnsentChange>, String>,
+        /// `SettingsState::unsent_gen` as the tick spawned the read: a retry or
+        /// a discard folded since outlives it (`settings::fold_unsent_tick`).
+        resync_of: crate::settings::GestureGen,
+    },
     /// The sync-agent folder model's rendered binding set changed (a reconcile
     /// adopted or pushed a binding) — re-read + redraw, the payload-free observer
     /// tick shape (`FeedChanged` / `MediaChanged`).
@@ -688,7 +774,14 @@ pub fn apply_page_outcome(app: &mut App, outcome: PageOutcome) {
             }
         }
         PageOutcome::Events(o) => crate::events::apply_outcome(app, o),
-        PageOutcome::Settings(o) => crate::settings::apply_outcome(app, o),
+        PageOutcome::Settings(o) => {
+            crate::settings::apply_outcome(app, o);
+            // A folders hydrate painted its rows and left the custody read
+            // owed: run it now, as its own op.
+            if let Some(op) = crate::settings::take_folders_custody_op(&mut app.settings) {
+                app.spawn_page_op(PageOp::Settings(op));
+            }
+        }
         PageOutcome::Search(o) => crate::search::apply_outcome(app, o),
         PageOutcome::Media(o) => {
             crate::media::apply_outcome(app, o);
@@ -821,6 +914,16 @@ pub fn gesture_work(app: &mut App, gesture: crate::element::Gesture) -> GestureW
             crate::account_scope::retry_residue(app);
             GestureWork::None
         }
+        // The overflow disclosure: purely local, on every page alike.
+        Gesture::ToggleOverflow => {
+            app.overflow_open = !app.overflow_open;
+            GestureWork::None
+        }
+        // The explain component's close: purely local, on every page alike.
+        Gesture::CloseExplain => {
+            app.close_explain();
+            GestureWork::None
+        }
 
         // --- purely local: no network half on either path ---
         // `Page::Exit` is a sidebar row, not a destination (`Page::Exit`'s doc
@@ -848,6 +951,9 @@ pub fn gesture_work(app: &mut App, gesture: crate::element::Gesture) -> GestureW
             crate::events::open_event_detail(app, event_id);
             GestureWork::None
         }
+        // A folder row's jump to its gate's step: another page's op, like
+        // `OpenSearchResult`.
+        Gesture::FoldersStep(step) => crate::settings::folders::go_to_step(app, step).into(),
 
         // --- the pages: one line each, the whole point of the door (the gated
         // admin shell among them) ---
@@ -1039,8 +1145,8 @@ fn on_nav_enter(app: &mut App, page: Page) -> Option<PageOp> {
         // Observer-backed (the manager ticks drive them) or nothing to refresh.
         Page::Conversations | Page::Profile | Page::Search => None,
         // The ring can rest here (`Page::Exit`'s doc comment) — nothing to
-        // refresh for an empty body.
-        Page::Exit => None,
+        // refresh for an empty body. The More hub is a fixed list.
+        Page::Exit | Page::More => None,
     }
 }
 
@@ -1149,6 +1255,22 @@ pub struct PageErrors {
 impl PageErrors {
     fn new() -> Self {
         Self::default()
+    }
+
+    /// A form submit asking its shared predicate before it runs
+    /// (`ui/README.md` § Offer only what is possible, rules 6 and 7): when the
+    /// answer is not possible its reason becomes `page`'s error — the same
+    /// reason the seam painted beside the disabled submit, never a silent
+    /// drop — and `true` tells the caller to issue nothing. A possible answer
+    /// writes nothing; the caller clears the error once it issues the op.
+    pub fn refuse(&mut self, page: Page, answer: &fauna_core::possibility::Possibility) -> bool {
+        if answer.is_possible() {
+            return false;
+        }
+        if let Some(reason) = answer.reason() {
+            self.insert(page, crate::wizard::localized(reason));
+        }
+        true
     }
 
     /// Ordinary write — what every non-guarded caller already does. A no-op
@@ -1273,6 +1395,16 @@ pub struct App {
     /// sidebar: at login the page pane may hold nothing focusable yet, and a
     /// user who lands with no visible focus has no way to discover ←/→.
     pub zone: Zone,
+    /// The frame the render loop last laid out (`crate::layout::FrameSize`) —
+    /// the one observer of the terminal's size, written before every draw
+    /// ([`Self::set_frame`]); [`Self::layout_class`] reads the class off it.
+    pub frame: crate::layout::FrameSize,
+    /// The placement table the presentation seam reads ([`Self::page_elements`]):
+    /// `fauna_ui_ids::PLACEMENTS`, the generated table, in every running app.
+    /// Only the preview renderer (`crate::preview`) sets another — the
+    /// optimal layout's proposal painted without ui.yaml being edited
+    /// (`ui-tooling.md` § The optimal layout, item 5).
+    pub placements: PlacementTable,
     /// The authenticated session, `None` pre-login. Gates the whole nav
     /// shell (ui.yaml `navigation.hidden_when: unauthenticated`).
     pub session: Option<crate::session::Session>,
@@ -1299,6 +1431,11 @@ pub struct App {
     /// fed beside [`Self::painted_errors`] from the frame's own page geometry
     /// ([`crate::ui::PaintedPage::laid_out_text`]), so only with an e2e agent.
     pub painted_text_area: fauna_e2e_agent::PaintedTextArea,
+    /// What each drawn frame showed at the root — the wizard, a launch
+    /// surface, the app, or nothing — behind `fauna_e2e_agent::ROOT_SURFACE_KEY`
+    /// (the in-place witness of `onboarding.md` § Wizard exit handling). Fed
+    /// beside [`Self::painted_errors`], so only with an e2e agent.
+    pub root_surface: fauna_e2e_agent::RootSurfaceJournal,
     /// Per-page `error-message` text (ui.yaml: every page has one).
     pub errors: PageErrors,
     /// Whether the last nav-edge check ([`Self::sync_recovery_message_nav_edge`])
@@ -1688,6 +1825,13 @@ pub struct App {
     /// The shared launch machine, alive for the process: `Retry` re-runs its
     /// silent challenge, and once `Online` it is the session's bearer source.
     pub launch_machine: Option<std::sync::Arc<fauna_launch_machine::LaunchMachine>>,
+    /// The work a finished first-run wizard deferred to the authenticated
+    /// session, held on the launch its `LoggedIn` started until that launch's
+    /// `Online` (`crate::wizard::DeferredFirstSetup`).
+    pub held_first_setup: Option<crate::wizard::DeferredFirstSetup>,
+    /// The account switcher's state on `launch_retry` — its pending Stage-2
+    /// prompt and a refused switch (`crate::launch::LaunchSwitchState`).
+    pub launch_switch: crate::launch::LaunchSwitchState,
     /// Delivered launch verdicts rendered / dropped as superseded — the two
     /// counters `fauna_e2e_agent::LAUNCH_VERDICTS_KEY` publishes, bumped only by
     /// [`crate::launch::deliver`].
@@ -1746,6 +1890,23 @@ pub struct App {
     /// *The nest hint*). Never persisted; an add-account wizard never sees it.
     pub pending_nest_hint: Option<String>,
     pub should_quit: bool,
+    /// Whether the page's overflow disclosure (`page-overflow-toggle`) is
+    /// open. Closed on every arrival at a page ([`Self::set_page`]), so a page
+    /// always opens on its first view (`ui/README.md` § Offer only what is
+    /// possible → *The three containers*).
+    pub overflow_open: bool,
+    /// The element whose explanation the explain component holds open, if
+    /// any (`ui/README.md` § Placement, cost and explanation, rule 8): its id
+    /// and which occurrence of that id in the page's element list, so an
+    /// indexed row explains the row it was opened on. Closed on every arrival
+    /// at a page ([`Self::set_page`]), like the overflow.
+    pub explain_open: Option<ExplainOpen>,
+    /// Explanations the unit tests give the page's elements by id — the
+    /// stand-in for a page module's own [`crate::element::Element::explained`]
+    /// call until a page's explanation moves behind the component (no page's
+    /// has yet). Never read by production.
+    #[cfg(test)]
+    pub test_explanations: Vec<(String, String)>,
     /// Every load-more [`Self::page_on_arrival`] fired, in order — the unit
     /// tests' view of a spawn they cannot otherwise observe (the gesture's
     /// work runs on a task the test runtime drops). Never read by production.
@@ -1817,12 +1978,15 @@ impl App {
         App {
             page: Page::ALL[0],
             zone: Zone::Sidebar,
+            frame: crate::layout::FrameSize::default(),
+            placements: fauna_ui_ids::PLACEMENTS,
             session: None,
             connection: ConnectionState::Disconnected,
             connection_reports: fauna_e2e_agent::ConnectionReports::default(),
             knock_notices: fauna_e2e_agent::KnockNotices::default(),
             painted_errors: fauna_e2e_agent::PaintedErrorTally::default(),
             painted_text_area: fauna_e2e_agent::PaintedTextArea::default(),
+            root_surface: fauna_e2e_agent::RootSurfaceJournal::default(),
             errors: PageErrors::new(),
             was_on_settings_account: false,
             stolen_ceremony_in_flight: false,
@@ -1875,6 +2039,8 @@ impl App {
             unlock: crate::unlock::UnlockState::default(),
             locked: crate::locked::LockedState::default(),
             launch_machine: None,
+            held_first_setup: None,
+            launch_switch: crate::launch::LaunchSwitchState::default(),
             launch_verdicts_routed: 0,
             launch_verdicts_superseded: 0,
             credentials,
@@ -1887,6 +2053,10 @@ impl App {
             pending_route: None,
             pending_nest_hint: None,
             should_quit: false,
+            overflow_open: false,
+            explain_open: None,
+            #[cfg(test)]
+            test_explanations: Vec::new(),
             #[cfg(test)]
             paging_fired: Vec::new(),
         }
@@ -1996,6 +2166,41 @@ impl App {
         self.adding_account = true;
         self.wizard.reset();
         self.launch = crate::launch::LaunchSurface::Wizard;
+        self.seed_held_provider_credentials();
+    }
+
+    /// An add-account run shows as already connected every provider whose
+    /// credential the signed-in account holds in its DNS record
+    /// (`onboarding-provisioning.md` § 3d *Held credentials*): the record is
+    /// read through the live account runtime and the credentials passed INTO
+    /// the machine, which re-runs each provider's checks before it shows the
+    /// row connected (a revoked token reads as not connected). Best-effort and
+    /// off the render loop: a failed read leaves every row unconnected, the
+    /// state a first-nest run starts in anyway.
+    fn seed_held_provider_credentials(&self) {
+        let Some(store) = self.settings.account_store.clone() else {
+            return;
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let machine = std::sync::Arc::clone(&self.wizard.machine);
+        let tx = self.tx.clone();
+        rt.spawn(async move {
+            match store.dns().await {
+                Ok(dns) => {
+                    let held = fauna_onboarding_machine::HeldDnsCredential::all_from(&dns)
+                        .into_iter()
+                        .map(Into::into)
+                        .collect();
+                    machine.seed_held_provider_credentials(held).await;
+                    let _ = tx.send(crate::app::UiMessage::Data(
+                        crate::app::DataMessage::WizardChanged,
+                    ));
+                }
+                Err(e) => tracing::info!("provider_choice: DNS record read failed: {e:#}"),
+            }
+        });
     }
 
     /// Abandon an in-flight append-mode "Add account" and return to the live
@@ -2023,13 +2228,13 @@ impl App {
     /// `Page::ALL` directly — so a gated row (dis)appearing re-seats the ring
     /// cleanly, and the highlight can never point past the end of a shrunk list.
     pub fn sidebar_pages(&self) -> Vec<Page> {
+        // Compact: the four bar entries; the rest of this list lives in the
+        // More hub, and the gated rows inside Settings (`crate::layout`).
+        if self.uses_bar() {
+            return crate::layout::BAR_PAGES.to_vec();
+        }
         let mut pages: Vec<Page> = Page::ALL.to_vec();
-        if self.am_i_admin {
-            pages.push(Page::Admin);
-        }
-        if self.has_family {
-            pages.push(Page::Family);
-        }
+        pages.extend(self.gated_pages());
         // Always last, below every gated row — the one sidebar entry that
         // isn't a navigation target (`Page::Exit`'s doc comment).
         pages.push(Page::Exit);
@@ -2041,7 +2246,8 @@ impl App {
     /// authenticated). The single "where is the ring" query both the ring
     /// movement and the paint's `ListState` selection resolve through.
     pub fn sidebar_index(&self) -> Option<usize> {
-        self.sidebar_pages().iter().position(|p| *p == self.page)
+        let row = self.nav_row();
+        self.sidebar_pages().iter().position(|p| *p == row)
     }
 
     /// The whole screen's ordered element list — the one source paint, the
@@ -2079,8 +2285,46 @@ impl App {
         }
         self.sidebar_pages()
             .into_iter()
-            .map(crate::element::Element::tab)
+            .map(|page| self.nav_tab(page))
             .collect()
+    }
+
+    /// One nav entry's `{page}-tab` element; the gated `admin-tab` declares
+    /// the answer that admitted it.
+    fn nav_tab(&self, page: Page) -> crate::element::Element {
+        let tab = crate::element::Element::tab(page);
+        if page == Page::Admin {
+            tab.possible(fauna_client_account::admin_entry_possibility(
+                self.am_i_admin,
+            ))
+        } else {
+            tab
+        }
+    }
+
+    /// The gated entries that pass their gates, as compact's Settings root
+    /// carries them (ui.yaml `navigation.gated_tabs`): `admin-tab`, then
+    /// `family-tab`, in the sidebar's own order.
+    fn gated_tab_elements(&self) -> Vec<crate::element::Element> {
+        self.gated_pages()
+            .into_iter()
+            .map(|page| self.nav_tab(page))
+            .collect()
+    }
+
+    /// The gated destinations whose gates pass, Admin then Family — on the
+    /// sidebar below the always-on rows, in compact on the Settings root.
+    fn gated_pages(&self) -> Vec<Page> {
+        let mut pages = Vec::new();
+        // The shared admin-entry answer: absent for a non-admin (`ui/README.md`
+        // § Offer only what is possible, rule 2).
+        if fauna_client_account::admin_entry_possibility(self.am_i_admin).is_shown() {
+            pages.push(Page::Admin);
+        }
+        if self.has_family {
+            pages.push(Page::Family);
+        }
+        pages
     }
 
     /// Land the page's focus ring on the page element at `index` — or, when that
@@ -2115,12 +2359,339 @@ impl App {
     ///
     /// This is the focus ring's list while the ring is in [`Zone::Page`], and
     /// the half of [`Self::screen_elements`] a page owns.
+    ///
+    /// **It is also the presentation seam** (`ui/README.md` § Offer only what
+    /// is possible → *The presentation answer*): the first-view list of
+    /// [`Self::presented_with`] over the table; on a Settings sub-page, the
+    /// Settings-entry rows the table aims at it; then, when the page has any
+    /// one-step-back element, the overflow's toggle and — while it is open —
+    /// those elements below it. Every element's possibility, its page's
+    /// declared predicate folded with the offline gate
+    /// ([`Self::element_possibility`]), is applied here and only here:
+    /// `Absent` drops the element, `Blocked` disables it with the reason.
+    /// walk.rs's I8 and I9 hold every page to it.
     pub fn page_elements(&self) -> Vec<crate::element::Element> {
-        let mut elements = self.page_elements_ungated();
-        for element in &mut elements {
-            self.apply_offline_gate(element);
+        self.page_elements_over(self.placements)
+    }
+
+    /// [`Self::page_elements`] over a given placement table — the three
+    /// containers, written once for every page (`ui/README.md` § Offer only
+    /// what is possible → *The three containers*). Each paints nothing while
+    /// it is empty, so a page whose elements are all first-view is exactly
+    /// its declared list.
+    pub(crate) fn page_elements_over(&self, table: PlacementTable) -> Vec<crate::element::Element> {
+        let presented = self.presented_with(table);
+        let mut elements = presented.first;
+        elements.extend(self.settings_entry_elements(table));
+        if !presented.back.is_empty() {
+            elements.push(crate::element::Element::overflow_toggle(self.overflow_open));
+            if self.overflow_open {
+                elements.extend(presented.back);
+            }
         }
+        #[cfg(test)]
+        for element in &mut elements {
+            if let Some((_, text)) = self
+                .test_explanations
+                .iter()
+                .find(|(id, _)| *id == element.id)
+            {
+                *element = element.clone().explained(text.clone());
+            }
+        }
+        self.insert_explanation(&mut elements);
         elements
+    }
+
+    /// The explain component, written once for every page (`ui/README.md`
+    /// § Placement, cost and explanation, rule 8): while an explanation is
+    /// open, `explain-text` and `explain-close` are painted on the lines right
+    /// below the explained element, and nothing above it moves. An open
+    /// explanation whose element has left the page paints nothing.
+    fn insert_explanation(&self, elements: &mut Vec<crate::element::Element>) {
+        let Some(open) = &self.explain_open else {
+            return;
+        };
+        let Some(at) = explained_position(elements, open) else {
+            return;
+        };
+        let Some(text) = elements[at].explanation().map(str::to_string) else {
+            return;
+        };
+        elements.insert(at + 1, crate::element::Element::explain_text(text));
+        elements.insert(at + 2, crate::element::Element::explain_close());
+    }
+
+    /// The focused page element's explanation, if it has one — what `?`/F1
+    /// would open, and what the key-hint footer names the key for.
+    pub fn focused_explanation(&self) -> Option<String> {
+        if self.in_sidebar() {
+            return None;
+        }
+        self.focused()?.explanation().map(str::to_string)
+    }
+
+    /// Open the focused element's explanation below it and move the focus to
+    /// `explain-close` (`?` outside a text input, or F1). An element with no
+    /// explanation opens nothing; returns whether one opened.
+    pub fn open_explain(&mut self) -> bool {
+        let Some(index) = self.focused_index() else {
+            return false;
+        };
+        let elements = self.page_elements();
+        let focused = &elements[index];
+        if focused.explanation().is_none() {
+            return false;
+        }
+        // Which occurrence of its id: the component's own two elements carry
+        // other ids, so an explanation already open above does not shift it.
+        let occurrence = elements[..index]
+            .iter()
+            .filter(|e| e.id == focused.id)
+            .count();
+        let open = ExplainOpen {
+            id: focused.id.clone(),
+            occurrence,
+        };
+        self.explain_open = Some(open.clone());
+        if let Some(at) = explained_position(&self.page_elements(), &open) {
+            self.focus_page_element(at + 2);
+        }
+        true
+    }
+
+    /// Close the open explanation (Esc, or `explain-close`) and hand the focus
+    /// back to the element it explained.
+    pub fn close_explain(&mut self) {
+        let Some(open) = self.explain_open.take() else {
+            return;
+        };
+        if let Some(at) = explained_position(&self.page_elements(), &open) {
+            self.focus_page_element(at);
+        }
+    }
+
+    /// The page's elements sorted into the three containers by each one's
+    /// [`fauna_core::presentation::Presentation`]: `Presentation::of` over its
+    /// placement row in `table` (the app's is `fauna_ui_ids::PLACEMENTS`;
+    /// walk.rs's fixtures pass rows of other tiers), the terminal's
+    /// [`Self::layout_class`], [`Self::element_possibility`] and its governing
+    /// switch or condition. An element not placed (absent, or hidden) is in no
+    /// list. A page module declares its elements in one list and names no
+    /// tier: the tier is the table's.
+    pub(crate) fn presented_with(&self, table: PlacementTable) -> PresentedElements {
+        use fauna_core::presentation::Container;
+        let mut presented = PresentedElements::default();
+        let declared = self.page_elements_ungated();
+        for element in &declared {
+            let element = element.clone();
+            match self.container(table, &element, &declared) {
+                Some(Container::Primary) => presented.first.push(element),
+                Some(Container::Overflow) => presented.back.push(element),
+                Some(Container::SettingsEntry) => presented.settings.push(element),
+                None => {}
+            }
+        }
+        self.apply_possibility_seam(&mut presented.first);
+        self.apply_possibility_seam(&mut presented.back);
+        presented
+    }
+
+    /// The Settings-entry container of the current Settings sub-page: for
+    /// every row the table places `Settings` on this sub-page
+    /// (`fauna_core::presentation::settings_rows_on`), that row's element as
+    /// its own page declares it, kept when its own answer still places it
+    /// `Settings`, with the possibility seam applied. Empty off Settings, on
+    /// a sub-page with no ui.yaml key of its own, and while no row names it —
+    /// so it paints nothing today. The element keeps its own id and gesture:
+    /// it is the same control, painted in another container.
+    pub(crate) fn settings_entry_elements(
+        &self,
+        table: PlacementTable,
+    ) -> Vec<crate::element::Element> {
+        if self.page != Page::Settings || self.showing_launch_surface() {
+            return Vec::new();
+        }
+        let Some(surface) = self.settings.sub.ui_page_key() else {
+            return Vec::new();
+        };
+        let class = self.layout_class();
+        let mut entries = Vec::new();
+        let mut built: Vec<(Page, Vec<crate::element::Element>)> = Vec::new();
+        for row in fauna_core::presentation::settings_rows_on(table, surface, class) {
+            let Some(home) = Page::from_view_name(row.page) else {
+                continue;
+            };
+            if !built.iter().any(|(page, _)| *page == home) {
+                built.push((home, self.page_body_elements_of(home)));
+            }
+            let Some((_, declared)) = built.iter().find(|(page, _)| *page == home) else {
+                continue;
+            };
+            for element in declared.iter().filter(|e| e.id == row.id) {
+                let answer = self.presentation_on(table, row.page, element, declared);
+                if answer.container_on(row.page)
+                    == Some(fauna_core::presentation::Container::SettingsEntry)
+                {
+                    entries.push(element.clone());
+                }
+            }
+        }
+        self.apply_possibility_seam(&mut entries);
+        entries
+    }
+
+    /// One element's [`fauna_core::presentation::Presentation`] on the
+    /// current page — the one computation the seam sorts by and I9 checks
+    /// against. `declared` is the page's own element list (before the seam),
+    /// where a governing switch is read. On the launch surface (no placement
+    /// rows) every element is answered as having no row.
+    pub(crate) fn presentation(
+        &self,
+        table: PlacementTable,
+        element: &crate::element::Element,
+        declared: &[crate::element::Element],
+    ) -> fauna_core::presentation::Presentation {
+        match self.placement_page() {
+            Some(page) => self.presentation_on(table, page, element, declared),
+            None => fauna_core::presentation::Presentation::of(
+                None,
+                self.layout_class(),
+                self.element_possibility(element),
+                fauna_core::presentation::Relevance::Shown,
+            ),
+        }
+    }
+
+    /// The container that paints `element` on the current page
+    /// ([`fauna_core::presentation::Presentation::container_on`] over its
+    /// [`Self::presentation`]), or `None` when it is not placed. The seam
+    /// sorts by it and I9 checks against it.
+    pub(crate) fn container(
+        &self,
+        table: PlacementTable,
+        element: &crate::element::Element,
+        declared: &[crate::element::Element],
+    ) -> Option<fauna_core::presentation::Container> {
+        self.presentation(table, element, declared)
+            .container_on(self.placement_page().unwrap_or(""))
+    }
+
+    /// One element's answer as an element of the ui.yaml page `page`, whose
+    /// own element list (before the seam) is `declared`.
+    pub(crate) fn presentation_on(
+        &self,
+        table: PlacementTable,
+        page: &str,
+        element: &crate::element::Element,
+        declared: &[crate::element::Element],
+    ) -> fauna_core::presentation::Presentation {
+        let row = fauna_core::presentation::find(table, page, &element.id);
+        fauna_core::presentation::Presentation::of(
+            row,
+            self.layout_class(),
+            self.element_possibility(element),
+            relevance_of(row, declared),
+        )
+    }
+
+    /// The ui.yaml page key the placement table is read under: the current
+    /// page's view name, or `None` on the launch surface (the wizard has no
+    /// placement rows).
+    fn placement_page(&self) -> Option<&'static str> {
+        (!self.showing_launch_surface()).then(|| self.page.view_name())
+    }
+
+    /// The terminal's layout class — derived here and nowhere else, from the
+    /// frame's columns through the shared thresholds
+    /// (`LayoutClass::from_columns`, `ui/README.md` § Navigation model).
+    pub fn layout_class(&self) -> fauna_core::presentation::LayoutClass {
+        self.frame.class()
+    }
+
+    /// Whether the class paints the compact bar + More hub in place of the
+    /// sidebar.
+    pub fn uses_bar(&self) -> bool {
+        crate::layout::uses_bar(self.layout_class())
+    }
+
+    /// Record the frame about to be drawn. A move out of `compact` while the
+    /// More hub itself is showing lands on Feed: the hub is compact's alone,
+    /// and it holds no selection to keep (a destination opened FROM it is
+    /// kept as it is — the selection survives a class change).
+    pub fn set_frame(&mut self, frame: crate::layout::FrameSize) {
+        self.frame = frame;
+        if self.page == Page::More && !self.uses_bar() {
+            self.set_page(Page::Feed);
+            self.clamp_focus();
+        }
+    }
+
+    /// The nav row the current page lives under: the page itself on the
+    /// sidebar; in compact its bar entry (`crate::layout::bar_row_of` — More
+    /// for the hub and everything reached through it).
+    pub fn nav_row(&self) -> Page {
+        if self.uses_bar() {
+            crate::layout::bar_row_of(self.page)
+        } else {
+            self.page
+        }
+    }
+
+    /// The whole answer for one element: the page's own predicate
+    /// ([`crate::element::Element::possibility`], `Possible` when it declared
+    /// none) folded with the offline gate over the wire kind its gesture
+    /// issues. The page's reason comes first, being the more specific one
+    /// (`Possibility::and`). The one computation the seam applies and I8
+    /// checks against.
+    pub fn element_possibility(
+        &self,
+        element: &crate::element::Element,
+    ) -> fauna_core::possibility::Possibility {
+        use fauna_core::possibility::Possibility;
+        let declared = element.possibility.clone().unwrap_or(Possibility::Possible);
+        let offline =
+            element
+                .gesture()
+                .and_then(|g| g.wire_kind())
+                .map_or(Possibility::Possible, |kind| {
+                    fauna_protocol::offline_class::affordance(kind, self.connection_state_word())
+                        .possibility()
+                });
+        declared.and(offline)
+    }
+
+    /// Apply every element's answer (see [`Self::page_elements`]): drop what
+    /// is absent, then run [`Self::apply_possibility`] over the rest. The
+    /// texts already on the page are collected first, so a reason the page
+    /// paints itself (the vps page's explainer line) is not painted twice.
+    pub(crate) fn apply_possibility_seam(&self, elements: &mut Vec<crate::element::Element>) {
+        elements.retain(|e| e.possibility.as_ref().is_none_or(|p| p.is_shown()));
+        let painted: std::collections::HashSet<String> =
+            elements.iter().map(|e| e.text.clone()).collect();
+        for element in elements.iter_mut() {
+            self.apply_possibility(element, &painted);
+        }
+        // Publish what is PAINTED as the `reason` attr a driver reads
+        // (`PlatformDriver.blocked_reason`): a disabled element whose answer
+        // gave a reason carries it only once that reason is on the surface —
+        // its own label, or a line of the page — so a reason computed but
+        // never shown answers nothing, the same test walk.rs's I8 applies.
+        let painted: std::collections::HashSet<String> = elements
+            .iter()
+            .flat_map(|e| std::iter::once(e.text.clone()).chain(e.label.clone()))
+            .collect();
+        for element in elements.iter_mut() {
+            if element.enabled || element.possibility.is_none() {
+                continue;
+            }
+            if let Some(reason) = self.element_possibility(element).reason() {
+                let text = reason.resolve(fauna_i18n::strings::lookup);
+                if painted.contains(&text) {
+                    element.attrs.push(("reason".to_string(), text));
+                }
+            }
+        }
     }
 
     /// The transport state as the lowercase wire word every app family carries
@@ -2136,44 +2707,66 @@ impl App {
         self.connection.as_wire_word()
     }
 
-    /// Desensitize `element` when the mutation behind it cannot happen without
-    /// a live nest — W4 phase 4's UI desensitizing
+    /// Desensitize `element` when its answer is not possible. Two sources
+    /// feed one answer ([`Self::element_possibility`]): the page's own
+    /// shared-Rust predicate, and the offline gate, W4 phase 4's UI
+    /// desensitizing for a mutation that cannot happen without a live nest
     /// (`account-data-plane.md` § The offline-mutation contract, class 3).
     ///
     /// **Why here and not at each call site.** This is the same reason the
     /// screen-time lock is applied in [`Self::page_elements`]: gating in the
     /// one place the three consumers read (paint, the automation registry, the
     /// focus ring) makes them agree by construction. It also keeps the rule
-    /// where the charter demands it — the decision is the SHARED classification
-    /// plus this app's connection state, never a per-app list of
+    /// where the charter demands it — the decision is the SHARED predicate and
+    /// classification plus this app's connection state, never a per-app list of
     /// widgets-to-grey. A page author adds no gate code at all; declaring what
-    /// their gesture calls (`Action::wire_kind`) is the whole contribution.
+    /// their gesture calls (`Action::wire_kind`) and what its predicate
+    /// answers (`Element::possible`) is the whole contribution.
     ///
     /// The reason rides [`Element::labelled`] — per affordance, never a global
     /// "you are offline" banner (`account-data-plane.md` § R11) — and only when
-    /// the page gave no label of its own, so a page's own hint (the
-    /// `folder-webdav-toggle` "set up mail first") is never overwritten by a
+    /// the page gave no label of its own and does not already paint that
+    /// reason as a line of its own, so a page's own hint (the
+    /// `folder-webdav-toggle`'s reason) is never overwritten by a
     /// weaker one. Disabled elements paint DIM (`crate::ui`), so a human sees
     /// the state and a driver reads it through `is_enabled` / the derived
     /// `disabled` attribute.
-    fn apply_offline_gate(&self, element: &mut crate::element::Element) {
+    fn apply_possibility(
+        &self,
+        element: &mut crate::element::Element,
+        painted: &std::collections::HashSet<String>,
+    ) {
         // An already-disabled element keeps the page's own reason: it is
         // unavailable for a stronger, more specific cause than the connection.
         if !element.enabled {
             return;
         }
-        let Some(kind) = element.gesture().and_then(|g| g.wire_kind()) else {
-            return;
-        };
-        let verdict = fauna_protocol::offline_class::affordance(kind, self.connection_state_word());
-        if verdict.is_available() {
+        let answer = self.element_possibility(element);
+        if answer.is_possible() {
             return;
         }
         element.enabled = false;
-        if element.label.is_none()
-            && let Some(reason) = verdict.reason()
-        {
-            element.label = Some(reason.resolve(fauna_i18n::strings::lookup));
+        if let Some(reason) = answer.reason() {
+            let text = reason.resolve(fauna_i18n::strings::lookup);
+            let on_screen = if painted.contains(&text) {
+                true
+            } else if element.label.is_none() {
+                element.label = Some(text.clone());
+                true
+            } else {
+                // The element's own label (an input's prompt) holds the line:
+                // the reason is not painted beside it, so it is not reported.
+                false
+            };
+            // The reason the person reads, as the automation surface's `reason`
+            // attr (`drivers/base.py::disabled_reason`) — only when it is
+            // painted, on this element's line or as a line the page already
+            // paints — so a journey asserts the words within eyeshot without
+            // reading the frame (`feature-catalog.md` § The coverage contract,
+            // the possibility-outcome bullet). An inline `reason` wins.
+            if on_screen && !element.attrs.iter().any(|(k, _)| k == "reason") {
+                element.attrs.push(("reason".to_string(), text));
+            }
         }
     }
 
@@ -2198,7 +2791,7 @@ impl App {
     /// [`Self::page_elements`] before the offline gate runs — the page's own
     /// view of its elements. Split out so the gate has exactly one seam to
     /// wrap, and so a test can compare the two.
-    fn page_elements_ungated(&self) -> Vec<crate::element::Element> {
+    pub(crate) fn page_elements_ungated(&self) -> Vec<crate::element::Element> {
         // The launch/wizard surface owns the screen when signed out AND during an
         // append-mode "Add account" over a live session (`adding_account`, whose
         // `launch` is `Wizard`) — so both route here, not to the page match below.
@@ -2223,7 +2816,9 @@ impl App {
                 }
                 _ => {
                     let identity = crate::session::launch_identity_line(self);
-                    self.launch.elements_with_identity(identity.as_deref())
+                    let mut elements = self.launch.elements_with_identity(identity.as_deref());
+                    elements.extend(crate::launch::switcher_elements(self));
+                    elements
                 }
             };
         }
@@ -2245,7 +2840,23 @@ impl App {
         {
             return crate::screen_lock::lock_elements(&message);
         }
-        let mut elements = self.page_body_elements();
+        // Compact's push stack (`ui/README.md` § Navigation model → *Page
+        // shape per class*): a destination opened from the More hub carries
+        // `more-back-button` back to the hub, and the Settings root carries the
+        // gated `admin-tab` and `family-tab` the sidebar would otherwise hold.
+        let compact_hub_child =
+            self.uses_bar() && crate::layout::bar_row_of(self.page) == Page::More;
+        let mut elements = Vec::new();
+        if compact_hub_child && self.page != Page::More {
+            elements.push(crate::layout::more_back_button());
+        }
+        elements.extend(self.page_body_elements());
+        if compact_hub_child
+            && self.page == Page::Settings
+            && self.settings.sub == crate::settings::SubPage::Root
+        {
+            elements.extend(self.gated_tab_elements());
+        }
         // The shared report sheet paints flat, once, after the page that opened
         // it — at most one is ever open, so its members read unscoped
         // (`crate::report` module docs).
@@ -2256,7 +2867,13 @@ impl App {
     /// The current page's own element list — [`Self::page_elements_ungated`]
     /// appends the report sheet after it.
     fn page_body_elements(&self) -> Vec<crate::element::Element> {
-        match self.page {
+        self.page_body_elements_of(self.page)
+    }
+
+    /// `page`'s own element list, whichever page is current — what the
+    /// Settings-entry container reads a settings-tier element from.
+    pub(crate) fn page_body_elements_of(&self, page: Page) -> Vec<crate::element::Element> {
+        match page {
             Page::Feed => crate::feed::elements(self),
             Page::Conversations => crate::conversations::elements(self),
             Page::Contacts => crate::contacts::elements(self),
@@ -2276,6 +2893,7 @@ impl App {
             // (`Page::Exit`'s doc comment); actuating it quits instead of
             // "opening" it.
             Page::Exit => Vec::new(),
+            Page::More => crate::layout::more_hub_elements(),
         }
     }
 
@@ -2327,6 +2945,9 @@ impl App {
             crate::launch::LaunchSurface::AccountLocked { .. }
             | crate::launch::LaunchSurface::IdentityStolenEntry { .. } => {
                 self.locked.error.clone().filter(|e| !e.is_empty())
+            }
+            crate::launch::LaunchSurface::TransientRetry { .. } => {
+                self.launch_switch.error.clone().filter(|e| !e.is_empty())
             }
             _ => self.launch.error_text(),
         }
@@ -2596,9 +3217,10 @@ impl App {
             let rows = self.sidebar_pages();
             // Clamp at the ends (like the linux `gtk::ListBox`): the next visible
             // row, or stay put when already on the last one.
+            let row = self.nav_row();
             if let Some(next) = rows
                 .iter()
-                .position(|p| *p == self.page)
+                .position(|p| *p == row)
                 .filter(|&i| i + 1 < rows.len())
                 .map(|i| rows[i + 1])
             {
@@ -2616,9 +3238,10 @@ impl App {
     pub fn focus_prev(&mut self) {
         if self.in_sidebar() {
             let rows = self.sidebar_pages();
+            let row = self.nav_row();
             if let Some(prev) = rows
                 .iter()
-                .position(|p| *p == self.page)
+                .position(|p| *p == row)
                 .filter(|&i| i > 0)
                 .map(|i| rows[i - 1])
             {
@@ -2640,7 +3263,7 @@ impl App {
     /// painted highlight.
     pub fn focused(&self) -> Option<crate::element::Element> {
         if self.in_sidebar() {
-            return Some(crate::element::Element::tab(self.page));
+            return Some(crate::element::Element::tab(self.nav_row()));
         }
         self.page_elements()
             .into_iter()
@@ -2691,6 +3314,12 @@ impl App {
     /// triggers it.
     pub(crate) fn set_page(&mut self, page: Page) {
         let edge = self.page != page;
+        // The overflow is closed on every arrival, a re-select included
+        // (`ui/README.md` § Offer only what is possible → *The three
+        // containers*): what is one step back is never left open behind a
+        // visit.
+        self.overflow_open = false;
+        self.explain_open = None;
         // The report sheet and its acknowledgement belong to the page they
         // opened over; leaving it closes the one and retires the other.
         crate::report::on_nav(&mut self.report, page);
@@ -3665,6 +4294,15 @@ impl App {
                 // landing re-read below asks for its identity afresh, since
                 // the transport's `fauna.nest.info` memo is per connection.
                 self.apply_resync(StaleSurfaces::on_reconnect());
+                // The admin page shown asks again a read that has not answered
+                // (`admin.md` § Errors & edge cases, *Controls wait for their
+                // read*) — reconnect-only, never on a push, and never over an
+                // answered page (`admin::reconnect_reread_op`).
+                if self.page == Page::Admin
+                    && let Some(op) = crate::admin::reconnect_reread_op(&self.admin)
+                {
+                    self.spawn_page_op(PageOp::Admin(op));
+                }
             }
             // A server push arrived on the one authenticated socket: refetch only
             // the surfaces its kind implies (the conversations rail owns its own
@@ -3715,6 +4353,9 @@ impl App {
                 self.clamp_focus();
                 self.on_wizard_changed();
             }
+            UiMessage::Data(DataMessage::ServingEnablementRefused(message)) => {
+                self.errors.insert(self.page, message);
+            }
             UiMessage::Data(DataMessage::RecoverySelfhostedCommand(command)) => {
                 self.wizard.selfhosted_command = Some(command);
             }
@@ -3737,6 +4378,15 @@ impl App {
             // injected line (the tui idiom of linux's transient recovery toast).
             UiMessage::Data(DataMessage::RecoveryCustodyWarning(message)) => {
                 self.injected_warning = Some(message);
+            }
+            // A later run confirmed custody: take the warning down, and only
+            // that warning — anything painted since stands.
+            UiMessage::Data(DataMessage::RecoveryCustodyCleared) => {
+                if self.injected_warning.as_deref().is_some_and(|shown| {
+                    fauna_client_config::is_custody_leg_warning(shown, crate::wizard::localized)
+                }) {
+                    self.injected_warning = None;
+                }
             }
             // The redraw at the top of the loop is most of the response: the
             // page re-reads the manager's snapshot each frame. The one extra
@@ -3920,14 +4570,10 @@ impl App {
                     // Re-read the hide list now that the store is up (the
                     // login-time read may have waited the handle bound out).
                     crate::report::spawn_load_hidden(self);
-                    // The Nostr page's npub-confirm check reads the plane
-                    // (`fauna.state.nostr-confirmation`); a visit that began
-                    // before this edge read no stamp and showed no banner, so
-                    // it re-asks now that the store exists.
-                    if self.page == Page::Nostr
-                        && let Some(op) = crate::nostr::nav_enter_op(self)
-                    {
-                        self.spawn_page_op(PageOp::Nostr(op));
+                    // The open page's reads that met no store (the Nostr
+                    // banner's stamp, the Settings mail custody).
+                    for op in self.store_ready_page_ops() {
+                        self.spawn_page_op(op);
                     }
                     // The conversations seams that rest on the store: a
                     // community room's wrap keypairs (its nest-side half
@@ -3990,21 +4636,9 @@ impl App {
             }
             // The rows' link prompts are a read of the archive folders: re-read
             // them only while the Contacts page is the one painted.
-            UiMessage::Data(DataMessage::UnsentChangesRead(read)) => match read {
-                Ok(rows) => {
-                    if self.settings.unsent_changes.as_ref() != Some(&rows) {
-                        // A discard armed on a row that has left the list
-                        // has nothing left to confirm.
-                        if let Some(armed) = self.settings.unsent_discard_armed.as_deref()
-                            && !rows.iter().any(|r| r.intent_id == armed)
-                        {
-                            self.settings.unsent_discard_armed = None;
-                        }
-                        self.settings.unsent_changes = Some(rows);
-                    }
-                }
-                Err(why) => tracing::debug!("unsent changes not re-read: {why}"),
-            },
+            UiMessage::Data(DataMessage::UnsentChangesRead { read, resync_of }) => {
+                crate::settings::fold_unsent_tick(&mut self.settings, read, resync_of);
+            }
             UiMessage::Data(DataMessage::ArchiveLinksMoved) => {
                 if self.page == Page::Contacts
                     && let Some(op) = crate::contacts::archive_views_op(&self.contacts)
@@ -4032,8 +4666,8 @@ impl App {
                 }
                 match self.page {
                     Page::Settings => {
-                        if let Some(op) = crate::settings::store_resync_op(&mut self.settings) {
-                            self.spawn_page_op(PageOp::Settings(op));
+                        for op in self.store_changed_settings_ops() {
+                            self.spawn_page_op(op);
                         }
                     }
                     Page::Backups => {
@@ -4053,10 +4687,20 @@ impl App {
                     // are the nest's): a refusal is the runtime's own
                     // background write, a source of the notice (part 2).
                     Page::Events => {
-                        if let Some(op) =
-                            crate::events::store_resync_op(self.settings.account_store.clone())
-                        {
+                        if let Some(op) = crate::events::store_resync_op(
+                            &self.events,
+                            self.settings.account_store.clone(),
+                        ) {
                             self.spawn_page_op(PageOp::Events(op));
+                        }
+                    }
+                    // An unresolved Address Book read (custody's first
+                    // listing, or the minted key, not landed yet) re-runs:
+                    // that landing is this notice (contacts.md § Errors &
+                    // edge cases).
+                    Page::Contacts => {
+                        if let Some(op) = crate::contacts::store_resync_op(&self.contacts) {
+                            self.spawn_page_op(PageOp::Contacts(op));
                         }
                     }
                     _ => {}
@@ -4380,6 +5024,20 @@ impl App {
             // this as a page-back instead of leaving append mode.
             KeyCode::Esc if self.adding_account => {
                 self.abandon_add_account();
+            }
+            // The explain component closes before anything it was opened
+            // over: it is the innermost thing on screen.
+            KeyCode::Esc if self.explain_open.is_some() => self.close_explain(),
+            // `?` opens the focused element's explanation only while no text
+            // input holds the ring (there it is a character, like `q`); F1
+            // opens it everywhere.
+            KeyCode::Char('?')
+                if self.focused_input().is_none() && self.focused_explanation().is_some() =>
+            {
+                self.open_explain();
+            }
+            KeyCode::F(1) => {
+                self.open_explain();
             }
             // The feed's two modal overlays close FIRST, innermost outward, and
             // before the sub-page arm below — Esc over an open lightbox must
@@ -4732,6 +5390,52 @@ impl App {
         }
     }
 
+    /// The open page's reads the account-store edge owes
+    /// (`DataMessage::AccountStoreReady`): a visit that began before the store
+    /// came up read against none, and nothing else reads again until the next
+    /// visit (`ui/README.md` § Offer only what is possible, rule 2 — what
+    /// becomes true by waiting is live once it has). The Nostr page re-asks its
+    /// npub-confirm stamp (`fauna.state.nostr-confirmation`), which a read with
+    /// no store found absent and so showed no banner; an open Settings page
+    /// re-reads a mail custody no read has resolved
+    /// ([`crate::settings::store_ready_reread`]), which left the Mail page's
+    /// enable toggle and the landing's mail rows blocked "still loading".
+    pub(crate) fn store_ready_page_ops(&self) -> Vec<PageOp> {
+        let mut ops = Vec::new();
+        if self.page == Page::Nostr
+            && let Some(op) = crate::nostr::nav_enter_op(self)
+        {
+            ops.push(PageOp::Nostr(op));
+        }
+        if self.page == Page::Settings
+            && let Some(op) = crate::settings::store_ready_reread(&self.settings)
+        {
+            ops.push(PageOp::Settings(op));
+        }
+        ops
+    }
+
+    /// The open Settings page's reads the account store's change notice owes
+    /// (`DataMessage::AccountStoreChanged`): the store-reading sub-page's own
+    /// resync ([`crate::settings::store_resync_op`]) and, while no read of it
+    /// has resolved, the mail custody ([`crate::settings::store_ready_reread`]).
+    /// The store-ready edge's one re-read is not enough where this app is a
+    /// plain reader/writer of the store: its reads are refused not-ready until
+    /// the sync agent's first listing of the fleet scope lands, which can come
+    /// after the edge, and that landing is a sibling's commit — this notice
+    /// (`ui/mail-settings.md` § *Controls wait for their reads*). A resolved
+    /// read is never read again here: the machine's live snapshot decides.
+    pub(crate) fn store_changed_settings_ops(&mut self) -> Vec<PageOp> {
+        let mut ops = Vec::new();
+        if let Some(op) = crate::settings::store_resync_op(&mut self.settings) {
+            ops.push(PageOp::Settings(op));
+        }
+        if let Some(op) = crate::settings::store_ready_reread(&self.settings) {
+            ops.push(PageOp::Settings(op));
+        }
+        ops
+    }
+
     /// Run a [`PageOp`] off the render loop, its `Outcome` riding the channel
     /// back as one [`DataMessage::Page`] for [`Self::apply_page_outcome`] to fold.
     ///
@@ -4824,9 +5528,20 @@ impl App {
             }
         }
         if r.atproto
-            && let Some(op) = crate::settings::atproto_resync_op(&self.settings)
+            && let Some(op) =
+                crate::settings::atproto_resync_op(&self.settings, self.bridges.gesture_gen)
         {
             self.spawn_page_op(PageOp::Settings(op));
+        }
+        // The bridge list — a link or an unlink committed on the nest
+        // (`StaleSurfaces::bridges`): the link an OAuth callback stored while
+        // the person was in their browser, or one made on another device. Not
+        // page-gated: the AT Protocol and Nostr pages paint their link panels
+        // from the same state, and a link moves once per gesture.
+        if r.bridges
+            && let Some(op) = crate::bridges::resync_op(&self.bridges, self.am_i_admin)
+        {
+            self.spawn_page_op(PageOp::Bridges(op));
         }
         // The consent card lives on Connected apps now, so the same push
         // re-reads its tray — same reasoning as the line above.
@@ -4886,7 +5601,7 @@ impl App {
         // file that lands while the user is looking at the page.
         if r.media
             && self.page == Page::Media
-            && let Some(op) = crate::media::nav_enter_op(&self.media)
+            && let Some(op) = crate::media::reread_op(&self.media)
         {
             self.spawn_page_op(PageOp::Media(op));
         }
@@ -5043,6 +5758,46 @@ pub(crate) mod tests {
         )
     }
 
+    /// A warned custody-leg run, then a later run that lands custody: the
+    /// warning the first painted on `warning-message` is taken down
+    /// (`box-recovery.md` § The plane-era recovery floor, *(c)*). A cleared
+    /// mark never wipes a warning that is not the custody leg's.
+    #[test]
+    fn a_later_landing_custody_run_withdraws_the_warning() {
+        let mut app = test_app();
+        let warning =
+            crate::wizard::localized(&fauna_client_config::custody_leg_unattempted_warning());
+        app.handle_message(UiMessage::Data(DataMessage::RecoveryCustodyWarning(
+            warning.clone(),
+        )));
+        assert_eq!(app.injected_warning.as_deref(), Some(warning.as_str()));
+        app.handle_message(UiMessage::Data(DataMessage::RecoveryCustodyCleared));
+        assert_eq!(app.injected_warning, None, "the custody warning stayed up");
+
+        app.injected_warning = Some("an unrelated warning".to_string());
+        app.handle_message(UiMessage::Data(DataMessage::RecoveryCustodyCleared));
+        assert_eq!(
+            app.injected_warning.as_deref(),
+            Some("an unrelated warning")
+        );
+    }
+
+    /// A post-claim serving-enablement step the nest refused for good is said
+    /// on the `error-message` of the page the person is on, not only logged
+    /// (`onboarding.md` § 3b *The step completes; it is not fired once*).
+    #[test]
+    fn a_serving_enablement_refusal_lands_on_the_current_page_error() {
+        let mut app = test_app();
+        let page = app.page;
+        app.handle_message(UiMessage::Data(DataMessage::ServingEnablementRefused(
+            "CalDAV is not available here.".to_string(),
+        )));
+        assert_eq!(
+            app.errors.get(&page).map(String::as_str),
+            Some("CalDAV is not available here.")
+        );
+    }
+
     /// A session whose client never connects (no IO until `connect()`), for
     /// exercising the authenticated shell in-process.
     pub(crate) fn test_session() -> crate::session::Session {
@@ -5124,9 +5879,9 @@ pub(crate) mod tests {
     /// The offline gate, applied to one element exactly as
     /// [`App::page_elements`] applies it.
     fn gated(app: &App, element: crate::element::Element) -> crate::element::Element {
-        let mut element = element;
-        app.apply_offline_gate(&mut element);
-        element
+        let mut elements = vec![element];
+        app.apply_possibility_seam(&mut elements);
+        elements.pop().expect("a shown element stays in the list")
     }
 
     /// A real `OnlineOnly` affordance — `profile-follow-button` issues
@@ -5165,6 +5920,45 @@ pub(crate) mod tests {
             Some(fauna_i18n::strings::common::NEEDS_NEST),
             "and it must say why, per affordance — never a global banner"
         );
+    }
+
+    /// The reason a gated element paints is also its `reason` automation attr
+    /// (`drivers/base.py::disabled_reason`), so a journey reads the words the
+    /// person sees; a reason the element's own label keeps off its line is not
+    /// reported, and a live element carries none.
+    #[test]
+    fn a_painted_reason_is_the_elements_reason_attr() {
+        let reason_of = |el: &crate::element::Element| {
+            el.attrs
+                .iter()
+                .find(|(k, _)| k == "reason")
+                .map(|(_, v)| v.clone())
+        };
+        let mut app = authed_app();
+        app.connection = ConnectionState::Disconnected;
+        assert_eq!(
+            reason_of(&gated(&app, follow_button())).as_deref(),
+            Some(fauna_i18n::strings::common::NEEDS_NEST)
+        );
+        let blocked = |label: Option<&str>| {
+            let mut el = submit_post_button();
+            el.label = label.map(str::to_string);
+            el.possibility = Some(fauna_core::possibility::Possibility::from_read(
+                fauna_core::possibility::ReadState::Failed,
+            ));
+            el
+        };
+        app.connection = ConnectionState::Connected;
+        assert_eq!(
+            reason_of(&gated(&app, blocked(None))).as_deref(),
+            Some(fauna_i18n::strings::common::LOAD_FAILED)
+        );
+        assert_eq!(
+            reason_of(&gated(&app, blocked(Some("A prompt")))),
+            None,
+            "a reason the element's own label keeps off its line is not painted"
+        );
+        assert_eq!(reason_of(&gated(&app, submit_post_button())), None);
     }
 
     /// Every non-connected transport state means "no nest", not just the
@@ -6078,6 +6872,28 @@ pub(crate) mod tests {
         );
     }
 
+    /// The root-surface journal's per-frame reading (`fauna_e2e_agent::ROOT_SURFACE_KEY`)
+    /// follows the same predicate: the app when the authenticated pages own the
+    /// screen, the wizard over a live session in append mode, the launch
+    /// progress view while launching — painted with its title alone, which is
+    /// still something on screen.
+    #[test]
+    fn root_surface_names_what_the_screen_shows() {
+        let none = || crate::ui::PaintedPage::unpainted(Vec::new());
+        assert_eq!(crate::ui::root_surface(&authed_app(), &none()), Some("app"));
+        let mut adding = authed_app();
+        adding.enter_add_account();
+        let page = crate::ui::PaintedPage::unpainted(adding.page_elements());
+        assert_eq!(crate::ui::root_surface(&adding, &page), Some("wizard"));
+        let mut launching = test_app();
+        launching.launch = crate::launch::LaunchSurface::Launching;
+        assert_eq!(
+            crate::ui::root_surface(&launching, &none()),
+            Some("launch_progress"),
+            "the launch progress view paints no element on a first launch, but its title"
+        );
+    }
+
     /// Entering "Add account" hands the screen to a FRESH wizard (create-or-import
     /// from scratch — a reset machine starts at `IdentityChoice`) over the live
     /// session, which is NOT torn down.
@@ -6429,7 +7245,7 @@ pub(crate) mod tests {
     /// **The subject is a real reachable instance, not a synthetic one.**
     /// `mail-spam-threshold-override-input` is an `input_commit` whose gesture
     /// is `fauna.bridges.set_spam_threshold_override`, classified `OnlineOnly`
-    /// (`fauna_protocol::offline_class`), so [`App::apply_offline_gate`]
+    /// (`fauna_protocol::offline_class`), so [`App::apply_possibility`]
     /// desensitizes it whenever the transport is not connected. A plain
     /// `Role::Input` carries no gesture and is therefore never offline-gated —
     /// an `InputCommit` under the offline gate is the ONLY way a tui input is
@@ -6440,6 +7256,10 @@ pub(crate) mod tests {
         app.connection = ConnectionState::Disconnected;
         app.page = Page::Settings;
         app.settings.sub = crate::settings::SubPage::MailSpam;
+        // The page's entry is gated on mail being usable (`ui/mail-settings.md`
+        // § Errors & edge cases, the mail-usable gate): mail is on here.
+        app.settings
+            .set_mail_machine_for_test(crate::settings::mail_machine_in_for_test("on"));
 
         let elements = app.page_elements();
         let index = elements
@@ -6490,6 +7310,12 @@ pub(crate) mod tests {
         app.connection = ConnectionState::Connected;
         app.page = Page::Settings;
         app.settings.sub = crate::settings::SubPage::MailSpam;
+        // The page's entry is gated on mail being usable (`ui/mail-settings.md`
+        // § Errors & edge cases, the mail-usable gate): mail is on here.
+        app.settings
+            .set_mail_machine_for_test(crate::settings::mail_machine_in_for_test("on"));
+        // The input waits for its read (`ui/mail-settings.md`): resolve it.
+        app.settings.resolve_spam_threshold_read_for_test(None);
 
         let elements = app.page_elements();
         let index = elements
@@ -7079,5 +7905,114 @@ pub(crate) mod tests {
         assert!(app.apply_route(route).is_none());
         assert_eq!(app.pending_route, None);
         assert_eq!(app.page, page);
+    }
+
+    /// A mail-settings machine over a nest that answers nothing: its first
+    /// read never resolves, the state a read refused before the account store
+    /// came up leaves it in.
+    fn unread_mail_machine() -> Arc<fauna_client_mail_settings::MailSettingsMachine> {
+        let nest = fauna_client::NestClient::new(
+            "http://127.0.0.1:1".to_string(),
+            fauna_core::identity::ActorKeypair::generate(),
+        );
+        let machine = crate::mail_glue::build_mail_settings_machine(
+            nest,
+            &"11".repeat(32),
+            Arc::new(fauna_client_config::test_helpers::FakeMailStore::empty()),
+            "http://127.0.0.1:1",
+            Arc::new(fauna_client_config::NoLedgerStore),
+            None,
+        )
+        .expect("build the mail-settings machine");
+        assert!(!machine.snapshot().read, "a fresh machine has not read");
+        Arc::new(machine)
+    }
+
+    /// The account-store edge re-reads a Settings visit's mail custody that
+    /// never resolved (`ui/README.md` § Offer only what is possible, rule 2:
+    /// what becomes true by waiting is live once it has). A Mail page visit
+    /// that began before the store came up was refused not-ready, which left
+    /// the enable toggle blocked "still loading" with nothing to read again
+    /// until the next visit; measured 2026-11-19 on a Windows host under
+    /// load, seven export journeys red waiting on it. The Mail page re-reads with its own heal;
+    /// the landing (whose rail rows wait on the same read) reads heal-free.
+    #[test]
+    fn the_account_store_edge_re_reads_an_unresolved_mail_custody() {
+        use crate::settings::{Op as SettingsOp, SubPage};
+        let mut app = authed_app();
+        app.settings
+            .set_mail_machine_for_test(unread_mail_machine());
+
+        app.page = Page::Settings;
+        app.settings.sub = SubPage::Mail;
+        let ops = app.store_ready_page_ops();
+        assert!(
+            matches!(
+                ops.as_slice(),
+                [PageOp::Settings(SettingsOp::MailStoreReread {
+                    heal: true,
+                    ..
+                })]
+            ),
+            "the open Mail page re-reads its custody, healing, once the store is up"
+        );
+
+        app.settings.sub = SubPage::Root;
+        let ops = app.store_ready_page_ops();
+        assert!(
+            matches!(
+                ops.as_slice(),
+                [PageOp::Settings(SettingsOp::MailStoreReread {
+                    heal: false,
+                    ..
+                })]
+            ),
+            "the landing re-reads the custody its rail waits on, heal-free"
+        );
+
+        app.page = Page::Feed;
+        assert!(
+            app.store_ready_page_ops().is_empty(),
+            "away from Settings nothing is read: the next visit reads for itself"
+        );
+    }
+
+    /// The account store's change notice re-reads a Settings visit's mail
+    /// custody no read has resolved, as the store-ready edge does
+    /// (`ui/mail-settings.md` § *Controls wait for their reads*: waiting alone
+    /// makes the toggle live, never a second visit). An app that is a plain
+    /// reader/writer of the store — the sync agent holding the engine role —
+    /// has its reads refused not-ready until the agent's first listing of the
+    /// fleet scope lands, and that landing can come after the store-ready
+    /// edge's one re-read: met on the 0.1.7 candidate reading, where the Mail
+    /// page's hydrate and the edge's re-read were both refused and the agent's
+    /// later commits re-read nothing, so the enable toggle stayed blocked.
+    #[test]
+    fn the_account_store_change_re_reads_an_unresolved_mail_custody() {
+        use crate::settings::{Op as SettingsOp, SubPage};
+        let mut app = authed_app();
+        app.settings
+            .set_mail_machine_for_test(unread_mail_machine());
+
+        app.page = Page::Settings;
+        app.settings.sub = SubPage::Mail;
+        let ops = app.store_changed_settings_ops();
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                PageOp::Settings(SettingsOp::MailStoreReread { heal: true, .. })
+            )),
+            "the open Mail page re-reads its unresolved custody, healing, on a store change"
+        );
+
+        app.settings.sub = SubPage::Root;
+        let ops = app.store_changed_settings_ops();
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                PageOp::Settings(SettingsOp::MailStoreReread { heal: false, .. })
+            )),
+            "the landing re-reads the unresolved custody its rail waits on, heal-free"
+        );
     }
 }

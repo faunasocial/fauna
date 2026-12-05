@@ -48,7 +48,7 @@ Stamped 2026-11-07 at 9e37a3a09c.
 | App | Status | Stamp |
 |---|---|---|
 | web | — absent | |
-| linux |  no run recorded | |
+| linux | ⚠ partial | |
 | windows | ⚠ partial | |
 | macos |  no run recorded | |
 | ios | ✅ full | 0.1.6-dev+ab9e138e standalone |
@@ -59,14 +59,14 @@ Stamped 2026-11-07 at 9e37a3a09c.
 
 | Outcome | Surface | Witness | Newest outcome |
 |---|---|---|---|
-| 1 | app | `tests/e2e-unified/tests/test_devices_in_step_without_the_nest.py::test_a_setting_changed_on_one_device_reaches_the_other_while_the_nest_is_down` | windows (windows): passed, tui (linux): passed, tui (macos): passed |
+| 1 | app | `tests/e2e-unified/tests/test_devices_in_step_without_the_nest.py::test_a_setting_changed_on_one_device_reaches_the_other_while_the_nest_is_down` | linux (linux): passed, windows (windows): passed, tui (linux): passed, tui (macos): passed |
 | 1 | app | `tests/e2e-unified/tests/test_devices_in_step_without_the_nest.py::test_a_setting_changed_on_tui_reaches_the_phone_while_the_nest_is_down` | ios (macos): passed |
-| 2 | app | `tests/e2e-unified/tests/test_devices_in_step_without_the_nest.py::test_a_conversation_read_on_one_device_shows_read_on_the_other_while_the_nest_is_down` | windows (windows): passed, tui (linux): passed, tui (macos): passed |
+| 2 | app | `tests/e2e-unified/tests/test_devices_in_step_without_the_nest.py::test_a_conversation_read_on_one_device_shows_read_on_the_other_while_the_nest_is_down` | linux (linux): passed, windows (windows): passed, tui (linux): passed, tui (macos): passed |
 | 2 | app | `tests/e2e-unified/tests/test_devices_in_step_without_the_nest.py::test_a_conversation_read_on_tui_shows_read_on_the_phone_while_the_nest_is_down` | ios (macos): passed |
-| 3 | app | `tests/e2e-unified/tests/test_devices_in_step_without_the_nest.py::test_a_setting_changed_on_one_device_reaches_the_other_while_the_nest_is_down` | windows (windows): passed, tui (linux): passed, tui (macos): passed |
+| 3 | app | `tests/e2e-unified/tests/test_devices_in_step_without_the_nest.py::test_a_setting_changed_on_one_device_reaches_the_other_while_the_nest_is_down` | linux (linux): passed, windows (windows): passed, tui (linux): passed, tui (macos): passed |
 | 3 | app | `tests/e2e-unified/tests/test_devices_in_step_without_the_nest.py::test_a_setting_changed_on_tui_reaches_the_phone_while_the_nest_is_down` | ios (macos): passed |
-| 3 | app | `tests/e2e-unified/tests/test_devices_in_step_without_the_nest.py::test_a_conversation_read_on_one_device_shows_read_on_the_other_while_the_nest_is_down` | windows (windows): passed, tui (linux): passed, tui (macos): passed |
+| 3 | app | `tests/e2e-unified/tests/test_devices_in_step_without_the_nest.py::test_a_conversation_read_on_one_device_shows_read_on_the_other_while_the_nest_is_down` | linux (linux): passed, windows (windows): passed, tui (linux): passed, tui (macos): passed |
 | 3 | app | `tests/e2e-unified/tests/test_devices_in_step_without_the_nest.py::test_a_conversation_read_on_tui_shows_read_on_the_phone_while_the_nest_is_down` | ios (macos): passed |
-| 4 | app | `tests/e2e-unified/tests/test_devices_in_step_without_the_nest.py::test_a_setting_changed_on_one_device_reaches_the_other_while_the_nest_is_down` | windows (windows): passed, tui (linux): passed, tui (macos): passed |
+| 4 | app | `tests/e2e-unified/tests/test_devices_in_step_without_the_nest.py::test_a_setting_changed_on_one_device_reaches_the_other_while_the_nest_is_down` | linux (linux): passed, windows (windows): passed, tui (linux): passed, tui (macos): passed |
 | 4 | app | `tests/e2e-unified/tests/test_devices_in_step_without_the_nest.py::test_a_setting_changed_on_tui_reaches_the_phone_while_the_nest_is_down` | ios (macos): passed |
 <!-- features-render:end -->

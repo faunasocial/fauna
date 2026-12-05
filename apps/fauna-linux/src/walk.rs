@@ -73,7 +73,9 @@ fn build_offline_window() -> (
         tx,
         machine,
     ));
-    let result = crate::app::build_main_window(&app, &client);
+    // What the app's startup installs before its first window (I10).
+    crate::read_text::install();
+    let result = crate::app::build_main_window(&app, &client, None);
     // GTK's `is_visible()` is ancestor-aware up to the toplevel, so an unshown
     // window reports every descendant hidden and every sweep below would pass
     // vacuously. Presenting it on the private display is what makes the walk
@@ -390,6 +392,846 @@ fn the_tooltip_invariant_catches_a_widget_wearing_its_own_id() {
     });
 }
 
+/// **I9 — enabled means possible** (`enabled-means-possible`; the rule is
+/// `ui/README.md` § Offer only what is possible, rule 6). The substance of
+/// tui's I8 (`apps/fauna-tui/src/walk.rs`), under linux's next free number:
+/// linux's I8 is the tooltip invariant above.
+///
+/// Every widget painted through the possibility seam (`possible.rs`) is
+/// sensitive only while its answer is *possible*, is not shown while its
+/// answer is *absent*, and, while insensitive with a *blocked* answer, carries
+/// that reason within eyeshot: on its reason line, shown, or as its tooltip.
+/// True by construction for a page that leaves both halves to
+/// [`crate::possible::paint`]; the ways to break it are a later write past the
+/// seam (a `set_sensitive(true)` on a control the answer blocks) and a reason
+/// line hidden or rewritten by the page.
+///
+/// It reads the seam's registry rather than the widget tree, like I6, so it
+/// covers every painted widget, including one on a surface the sweep's doors
+/// do not reach (the onboarding wizard).
+fn check_enabled_means_possible(ctx: &str) -> Result<(), String> {
+    check_possibility_over(&crate::possible::declarations(), ctx)
+}
+
+/// I9's body over a given list: the walk hands it the live registry, the
+/// red-verification a filtered slice of it after a write past the seam.
+fn check_possibility_over(painted: &[crate::possible::Painted], ctx: &str) -> Result<(), String> {
+    for p in painted {
+        let id = p.widget.widget_name();
+        if p.widget.is_visible() && !p.answer.is_shown() {
+            return Err(format!(
+                "{ctx}: `{id}` is shown, but its predicate answers absent — a choice \
+                 this person can never make here is offered"
+            ));
+        }
+        if p.widget.is_sensitive() && !p.answer.is_possible() {
+            return Err(format!(
+                "{ctx}: `{id}` is enabled, but its predicate answers {:?} — an \
+                 affordance offered that cannot succeed",
+                p.answer
+            ));
+        }
+        if !p.widget.is_sensitive()
+            && let Some(reason) = p.answer.reason()
+        {
+            let text = reason.resolve(crate::i18n::strings::lookup);
+            let on_line = p
+                .reason_line
+                .as_ref()
+                .is_some_and(|line| line.is_visible() && line.text() == text);
+            let on_tooltip = p.widget.tooltip_text().as_deref() == Some(text.as_str());
+            if !on_line && !on_tooltip {
+                return Err(format!(
+                    "{ctx}: `{id}` is disabled for {:?}, and that reason is painted \
+                     nowhere beside it",
+                    reason.key
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// I9's red-verification, kept as a test: the VPS page's Continue is painted
+/// from the machine's answer, which with nothing chosen is blocked. Through
+/// the seam I9 is green; enable the button past the seam and I9 must red;
+/// hide its reason line and I9 must red again.
+#[test]
+fn enabled_means_possible_reds_on_a_widget_that_bypasses_the_seam() {
+    run_on_gtk_thread(|| {
+        use fauna_onboarding_machine::OnboardingMachine;
+        use fauna_onboarding_machine::observer::NullObserver;
+        let m = OnboardingMachine::new(std::sync::Arc::new(NullObserver));
+        let (root, refresh) = crate::views::onboarding::vps_config::build(m.clone());
+        refresh();
+        let mine = || -> Vec<crate::possible::Painted> {
+            crate::possible::declarations()
+                .into_iter()
+                .filter(|p| p.widget.is_ancestor(&root))
+                .collect()
+        };
+        let cont = mine();
+        assert_eq!(
+            cont.len(),
+            1,
+            "the VPS page paints Continue through the seam"
+        );
+        assert_eq!(cont[0].widget.widget_name(), "vps-config-continue-button");
+        assert!(
+            !cont[0].answer.is_possible(),
+            "precondition: nothing is chosen, so the predicate answers blocked"
+        );
+        check_possibility_over(&cont, "through the seam")
+            .expect("the seam disables it and paints its reason");
+
+        cont[0].widget.set_sensitive(true);
+        let err = check_possibility_over(&mine(), "bypass")
+            .expect_err("I9 must red on a blocked control left enabled");
+        assert!(
+            err.contains("vps-config-continue-button") && err.contains("enabled"),
+            "{err}"
+        );
+
+        cont[0].widget.set_sensitive(false);
+        if let Some(line) = &cont[0].reason_line {
+            line.set_visible(false);
+        }
+        let err = check_possibility_over(&mine(), "silent")
+            .expect_err("I9 must red on a block whose reason is painted nowhere");
+        assert!(err.contains("painted nowhere"), "{err}");
+
+        refresh();
+        check_possibility_over(&mine(), "repainted").expect("a refresh restores the seam");
+    });
+}
+
+/// **I11 — shown as answered** (`shown-as-answered`; owned by
+/// `docs/goal/architecture/e2e-systematic-ui-walks.md`, the answer and its
+/// containers by `ui/README.md` § Offer only what is possible → *The
+/// presentation answer*). The substance of tui's I9, under linux's next free
+/// number (linux's I9 is `enabled-means-possible`, I10 read-only text).
+///
+/// Every element placed through the presentation seam (`presentation.rs`) is
+/// where its answer places it: in the primary area only when placed `First`;
+/// below its page's overflow toggle only when placed `Back`; in a
+/// Settings-entry container showing its surface (or held off-screen while
+/// that sub-page is not showing) when placed `Settings`, and never on its own
+/// page; and not visible anywhere when not placed. A page's toggle is painted
+/// exactly when the page has a back-tier element, and its overflow is open
+/// only while its toggle is. True by construction for a page that leaves the
+/// tier to [`crate::presentation::PageContainers::place`]; the ways to break
+/// it are a widget moved past the seam and an app-side condition that places
+/// one itself. An element hidden by its governing switch or condition is the
+/// hidden-governed invariant's, not this one's.
+fn check_shown_as_answered(ctx: &str) -> Result<(), String> {
+    check_presentation_over(&crate::presentation::placed(), ctx)?;
+    for (toggle, overflow) in crate::presentation::overflows() {
+        let backs = crate::presentation::placed()
+            .into_iter()
+            .filter(|p| p.location == crate::presentation::Location::Overflow)
+            .filter(|p| p.widget.is_ancestor(&overflow))
+            .count();
+        if toggle.is_visible() != (backs > 0) {
+            return Err(format!(
+                "{ctx}: a page's `page-overflow-toggle` is {} while it holds {backs} \
+                 one-step-back element(s)",
+                if toggle.is_visible() {
+                    "painted"
+                } else {
+                    "hidden"
+                }
+            ));
+        }
+        if overflow.is_visible() && !toggle.is_active() {
+            return Err(format!(
+                "{ctx}: a page's overflow is open while its toggle is closed"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// I11's body over a given list.
+fn check_presentation_over(
+    placed: &[crate::presentation::Placed],
+    ctx: &str,
+) -> Result<(), String> {
+    use crate::presentation::Location;
+    use fauna_core::presentation::Container;
+    for p in placed {
+        let what = format!("{ctx}: `{}` on `{}`", p.id, p.page);
+        match (p.answer.container_on(p.page), &p.location) {
+            (None, _) => {
+                if p.widget.is_visible() && p.location != Location::Unparented {
+                    return Err(format!(
+                        "{what} is painted, but its answer places it nowhere"
+                    ));
+                }
+            }
+            (Some(Container::Primary), Location::Primary) => {}
+            (Some(Container::Overflow), Location::Overflow) => {}
+            (Some(Container::SettingsEntry), Location::Unparented) => {}
+            (Some(Container::SettingsEntry), Location::SettingsEntry(surface))
+                if surface.as_deref() == Some(p.answer.surface.as_str()) => {}
+            (Some(container), location) => {
+                return Err(format!(
+                    "{what} belongs in {container:?} (tier {:?}, surface `{}`) but is painted in {location:?}",
+                    p.answer.tier, p.answer.surface
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The placement rows I11's fixtures stand on: one of each tier.
+static PRESENTATION_FIXTURE: &[fauna_core::presentation::Placement] = &[
+    fauna_core::presentation::Placement {
+        page: "walk-fixture",
+        id: "walk-fixture-back",
+        tier: fauna_core::presentation::TierByClass::all(fauna_core::presentation::Tier::Back),
+        surface: fauna_core::presentation::PAGE_SURFACE,
+        shown_when: None,
+        possibility: None,
+    },
+    fauna_core::presentation::Placement {
+        page: "walk-fixture",
+        id: "walk-fixture-first",
+        tier: fauna_core::presentation::TierByClass::all(fauna_core::presentation::Tier::First),
+        surface: fauna_core::presentation::PAGE_SURFACE,
+        shown_when: None,
+        possibility: None,
+    },
+    fauna_core::presentation::Placement {
+        page: "walk-fixture",
+        id: "walk-fixture-settings",
+        tier: fauna_core::presentation::TierByClass::all(fauna_core::presentation::Tier::Settings),
+        surface: "walk-fixture-sub-page",
+        shown_when: None,
+        possibility: None,
+    },
+];
+
+/// I11's red-verification, kept as a test: over fixture rows of the three
+/// tiers the seam places each where its answer says and I11 is green, the
+/// overflow open or closed and the settings row's sub-page showing or not;
+/// move the back-tier element into the primary area past the seam and I11
+/// must red; paint the settings-tier element on its own page and it must red
+/// again; hide the toggle while it holds an element and it must red.
+#[test]
+fn shown_as_answered_reds_on_an_element_moved_past_the_seam() {
+    run_on_gtk_thread(|| {
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let containers =
+            crate::presentation::PageContainers::over("walk-fixture", PRESENTATION_FIXTURE);
+        let first = gtk::Button::with_label("first");
+        let back = gtk::Button::with_label("back");
+        let settings = gtk::Button::with_label("settings");
+        containers.place("walk-fixture-first", &first, |w| body.append(w));
+        containers.place("walk-fixture-back", &back, |w| body.append(w));
+        containers.place("walk-fixture-settings", &settings, |w| body.append(w));
+        containers.attach_to(&body);
+        let entry = crate::presentation::SettingsEntry::new();
+        let mine = || -> Vec<crate::presentation::Placed> {
+            crate::presentation::placed()
+                .into_iter()
+                .filter(|p| p.page == "walk-fixture")
+                .collect()
+        };
+        assert_eq!(mine().len(), 3);
+        check_shown_as_answered("closed").expect("the seam places each by its tier");
+        containers.toggle().set_active(true);
+        check_shown_as_answered("open").expect("open overflow");
+        entry.show_for(Some("walk-fixture-sub-page"));
+        assert!(settings.is_ancestor(entry.widget()));
+        check_shown_as_answered("sub-page").expect("the entry holds its row");
+        entry.show_for(None);
+
+        body.remove(containers.overflow());
+        containers.overflow().remove(&back);
+        body.append(&back);
+        body.append(containers.overflow());
+        let err = check_presentation_over(&mine(), "bypass")
+            .expect_err("I11 must red on a back element in the primary area");
+        assert!(
+            err.contains("walk-fixture-back") && err.contains("Back"),
+            "{err}"
+        );
+        body.remove(&back);
+        containers.overflow().append(&back);
+
+        body.append(&settings);
+        let err = check_presentation_over(&mine(), "on its page")
+            .expect_err("I11 must red on a settings element painted on its own page");
+        assert!(err.contains("walk-fixture-settings"), "{err}");
+        body.remove(&settings);
+
+        containers.toggle().set_visible(false);
+        let err = check_shown_as_answered("no toggle")
+            .expect_err("I11 must red on a hidden toggle over a back element");
+        assert!(err.contains("page-overflow-toggle"), "{err}");
+        containers.toggle().set_visible(true);
+        check_shown_as_answered("restored").expect("restored");
+    });
+}
+
+/// The pilot page: Notifications' rows are every one first-tier, so its
+/// elements sit in its header bar exactly as before, no overflow toggle is
+/// painted, and I11 holds over it.
+#[test]
+fn the_notifications_page_paints_as_before_through_the_seam() {
+    run_on_gtk_thread(|| {
+        let (root, _handles) = crate::views::notifications::build_notifications_view();
+        let on_page: Vec<crate::presentation::Placed> = crate::presentation::placed()
+            .into_iter()
+            .filter(|p| p.widget.is_ancestor(&root))
+            .collect();
+        let mut ids: Vec<&str> = on_page.iter().map(|p| p.id).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            [
+                fauna_ui_ids::NOTIFICATION_CLEAR,
+                fauna_ui_ids::NOTIFICATION_COUNT_BADGE,
+                fauna_ui_ids::NOTIFICATION_MARK_READ,
+                fauna_ui_ids::PAGE_HEADING,
+            ]
+        );
+        // The first view: the header bar, and under it the row of page-wide
+        // actions that wraps at the narrowest class.
+        let header = root.first_child().expect("the header bar");
+        let actions = header.next_sibling().expect("the action row");
+        assert!(
+            actions.is::<gtk::FlowBox>(),
+            "the action row follows the header"
+        );
+        for p in &on_page {
+            assert_eq!(
+                p.location,
+                crate::presentation::Location::Primary,
+                "{}",
+                p.id
+            );
+            assert!(
+                p.widget.is_ancestor(&header) || p.widget.is_ancestor(&actions),
+                "{} left the first view",
+                p.id
+            );
+        }
+        // `find_in` prunes hidden subtrees, and a first-tier-only page's
+        // toggle is hidden: walk the body's own children instead.
+        let toggle = std::iter::successors(root.first_child(), |c| c.next_sibling())
+            .find(|c| c.widget_name() == fauna_ui_ids::PAGE_OVERFLOW_TOGGLE)
+            .expect("the overflow toggle is seated at the end of the page body");
+        assert!(
+            !toggle.is_visible(),
+            "a first-tier-only page paints no toggle"
+        );
+        check_presentation_over(&on_page, "notifications").expect("I11 holds");
+    });
+}
+
+/// The onboarding credential pages paint Verify through the seam: with a
+/// provider picked and its required fields empty, the shared answer
+/// (`verify_dns_possibility` / `verify_vps_possibility`) is blocked, the
+/// button is painted from it, and I9 holds over the page.
+#[test]
+fn the_credential_verify_buttons_are_painted_from_their_shared_answers() {
+    run_on_gtk_thread(|| {
+        use fauna_onboarding_machine::OnboardingMachine;
+        use fauna_onboarding_machine::observer::NullObserver;
+        type Build = fn(std::sync::Arc<OnboardingMachine>) -> (gtk::Box, std::rc::Rc<dyn Fn()>);
+        type Case = (&'static str, Build, fn(&OnboardingMachine), &'static str);
+        let pages: [Case; 2] = [
+            (
+                "dns_config",
+                crate::views::onboarding::dns_config::build,
+                |m| m.select_dns_provider("cloudflare".into()),
+                "dns-verify-button",
+            ),
+            (
+                "vps_config",
+                crate::views::onboarding::vps_config::build,
+                |m| m.select_vps_provider("hetzner".into()),
+                "vps-verify-button",
+            ),
+        ];
+        for (page, build, pick, verify_id) in pages {
+            let m = OnboardingMachine::new(std::sync::Arc::new(NullObserver));
+            pick(&m);
+            let (root, refresh) = build(m.clone());
+            refresh();
+            let painted: Vec<_> = crate::possible::declarations()
+                .into_iter()
+                .filter(|p| p.widget.is_ancestor(&root))
+                .collect();
+            let verify = painted
+                .iter()
+                .find(|p| p.widget.widget_name() == verify_id)
+                .unwrap_or_else(|| panic!("{page}: `{verify_id}` is painted through the seam"));
+            assert!(
+                verify.widget.is_visible() && !verify.answer.is_possible(),
+                "{page}: required fields empty, so Verify is shown and blocked"
+            );
+            check_possibility_over(&painted, page).expect("I9 holds over the page");
+        }
+    });
+}
+
+/// The signed-out wizard forms paint their submit from their shared draft
+/// answer (`ui/README.md` § Offer only what is possible, rule 4's form case),
+/// the twin of tui's `every_signed_out_form_paints_its_submit_from_its_draft`:
+/// for each form a blank, a malformed (where the form has one) and a complete
+/// draft, typed into the page's own fields, leave the submit disabled,
+/// disabled and live, and I9 holds over the page at every step.
+#[test]
+fn every_signed_out_form_paints_its_submit_from_its_draft() {
+    run_on_gtk_thread(|| {
+        use crate::views::onboarding as ob;
+        use fauna_onboarding_machine::OnboardingMachine;
+        use fauna_onboarding_machine::observer::NullObserver;
+        use fauna_ui_ids as ids;
+        type Build = Box<dyn Fn(std::sync::Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>)>;
+        type Draft = &'static [(&'static str, &'static str)];
+        // A placeholder swapped for a 64-hex key at run time: the literal in
+        // a shipped file reads as a key to the publish secret scan.
+        const KEY: &str = "<a 64-hex identity secret>";
+        type Case = (&'static str, Build, &'static str, Vec<(Draft, bool)>);
+        let cases: Vec<Case> = vec![
+            (
+                "identity_import",
+                Box::new(|m| ob::identity_import::build(m, false)),
+                ids::IMPORT_SUBMIT_BUTTON,
+                vec![
+                    (&[], false),
+                    (&[(ids::PASTE_SECRET_FIELD, "not a key")], false),
+                    (&[(ids::PASTE_SECRET_FIELD, KEY)], true),
+                ],
+            ),
+            (
+                "recovery_entry",
+                Box::new(|m| ob::recovery_entry::build(m, false)),
+                ids::RECOVERY_ENTRY_SUBMIT_BUTTON,
+                vec![
+                    (&[], false),
+                    (
+                        &[
+                            (ids::RECOVERY_ENTRY_PHRASE_FIELD, KEY),
+                            (ids::RECOVERY_ENTRY_ACCOUNT_FIELD, "alice"),
+                        ],
+                        false,
+                    ),
+                    (
+                        &[
+                            (ids::RECOVERY_ENTRY_PHRASE_FIELD, KEY),
+                            (ids::RECOVERY_ENTRY_ACCOUNT_FIELD, "alice@example.com"),
+                        ],
+                        true,
+                    ),
+                ],
+            ),
+            (
+                "emergency_lockout_entry",
+                Box::new(ob::emergency_lockout_entry::build),
+                ids::SESSIONS_LOCKOUT_BUTTON,
+                vec![
+                    (&[], false),
+                    (
+                        &[
+                            (ids::PASTE_SECRET_FIELD, KEY),
+                            (ids::RECOVERY_ENTRY_ACCOUNT_FIELD, "alice@example.com"),
+                            (ids::SESSIONS_LOCKOUT_CONFIRM_FIELD, "lock"),
+                        ],
+                        false,
+                    ),
+                    (
+                        &[
+                            (ids::PASTE_SECRET_FIELD, KEY),
+                            (ids::RECOVERY_ENTRY_ACCOUNT_FIELD, "alice@example.com"),
+                            (ids::SESSIONS_LOCKOUT_CONFIRM_FIELD, "LOCK"),
+                        ],
+                        true,
+                    ),
+                ],
+            ),
+            (
+                "handle_entry",
+                Box::new(ob::handle_entry::build),
+                ids::HANDLE_CHECK_BUTTON,
+                vec![
+                    (&[], false),
+                    (&[(ids::HANDLE_INPUT, "   ")], false),
+                    (&[(ids::HANDLE_INPUT, "alice@example.com")], true),
+                ],
+            ),
+            (
+                "invite_request",
+                Box::new(|m| ob::invite_request::build(m, false)),
+                ids::INVITE_CODE_CHECK_BUTTON,
+                vec![
+                    (&[], false),
+                    (&[(ids::INVITE_CODE_INPUT, "   ")], false),
+                    (&[(ids::INVITE_CODE_INPUT, "CODE")], true),
+                ],
+            ),
+            (
+                "claim_code",
+                Box::new(ob::claim_code::build),
+                ids::CLAIM_CODE_SUBMIT_BUTTON,
+                vec![
+                    (&[], false),
+                    (&[(ids::CLAIM_CODE_INPUT, "   ")], false),
+                    (&[(ids::CLAIM_CODE_INPUT, "CODE")], true),
+                ],
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (name, build, submit, drafts) in &cases {
+            for (i, (fields, enabled)) in drafts.iter().enumerate() {
+                let ctx = format!("{name} draft {i}");
+                let m = OnboardingMachine::new(std::sync::Arc::new(NullObserver));
+                let (root, refresh) = build(m.clone());
+                refresh();
+                for (id, value) in fields.iter() {
+                    let value = if *value == KEY {
+                        "01".repeat(32)
+                    } else {
+                        (*value).to_string()
+                    };
+                    crate::testid::find_by_test_id(&root, id)
+                        .and_then(|w| w.dynamic_cast::<gtk::Editable>().ok())
+                        .unwrap_or_else(|| panic!("{ctx}: `{id}` is an editable field"))
+                        .set_text(&value);
+                }
+                let painted: Vec<_> = crate::possible::declarations()
+                    .into_iter()
+                    .filter(|p| p.widget.is_ancestor(&root))
+                    .collect();
+                let Some(p) = painted.iter().find(|p| p.widget.widget_name() == *submit) else {
+                    failures.push(format!("{ctx}: `{submit}` is not painted through the seam"));
+                    continue;
+                };
+                if p.widget.is_sensitive() != *enabled || p.answer.is_possible() != *enabled {
+                    failures.push(format!(
+                        "{ctx}: `{submit}` sensitive={} answer={:?}, want enabled={enabled}",
+                        p.widget.is_sensitive(),
+                        p.answer
+                    ));
+                }
+                if let Err(e) = check_possibility_over(&painted, &ctx) {
+                    failures.push(e);
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "signed-out forms break the draft rule:\n  - {}",
+            failures.join("\n  - ")
+        );
+    });
+}
+
+/// The onboarding wizard's gates paint from the machine's answers
+/// (`ui/README.md` § Offer only what is possible, rule 6), the linux twin of
+/// tui's wizard paint: for each button a machine state the gate blocks and
+/// one it allows, the button is painted through the seam, its sensitivity is
+/// the machine's answer, and I9 holds over the page. The manual provider row
+/// covers DNS only and that pick is always possible, so it has no blocked
+/// state to pin; the other seven have both.
+#[test]
+fn the_wizard_gates_are_painted_from_the_machines_answers() {
+    run_on_gtk_thread(|| {
+        use crate::views::onboarding as ob;
+        use fauna_core::possibility::Possibility;
+        use fauna_onboarding_machine::observer::NullObserver;
+        use fauna_onboarding_machine::snapshots::{
+            HandleCheckOutcome, HandleCheckSnapshot, InviteRequestSnapshot, NatModeSnapshot,
+            OobCodeState,
+        };
+        use fauna_onboarding_machine::state::ProviderConnection;
+        use fauna_onboarding_machine::{GoalCover, OnboardingMachine, ProviderGoal};
+        use fauna_provisioning::dns::DnsZone;
+        use fauna_provisioning::registrar::RegistrarAvailability;
+        use fauna_provisioning::vps::{ServerTypeInfo, VpsLocation};
+        use fauna_ui_ids as ids;
+        use std::sync::Arc;
+
+        type Build = fn(Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>);
+        type Setup = fn(&OnboardingMachine);
+        type Gate = fn(&OnboardingMachine) -> Possibility;
+
+        /// A handle whose domain is bought, the price-agreement path.
+        const BUY_HANDLE: &str = "alice@fresh.test";
+        fn provider(server: bool, registrar: bool) -> ProviderConnection {
+            let mut creds = std::collections::HashMap::new();
+            creds.insert(
+                "api-token".to_string(),
+                fauna_core::secret::SecretString::from("t".to_string()),
+            );
+            ProviderConnection {
+                creds,
+                connected: true,
+                server_checked: server,
+                locations: if server {
+                    vec![VpsLocation {
+                        id: "fsn1".into(),
+                        name: "Falkenstein".into(),
+                        city: "Falkenstein".into(),
+                        country: "DE".into(),
+                    }]
+                } else {
+                    vec![]
+                },
+                server_types: if server {
+                    vec![ServerTypeInfo {
+                        id: "cx23".into(),
+                        vcpu: 2,
+                        mem_gb: 4.0,
+                        disk_gb: 40,
+                        price_monthly_cents: 500,
+                        currency: "EUR".into(),
+                    }]
+                } else {
+                    vec![]
+                },
+                listed_for_location: server.then(|| "fsn1".to_string()),
+                availability: registrar.then_some(RegistrarAvailability::Buyable {
+                    price_cents: 1200,
+                    currency: Some("EUR".into()),
+                    renewal_cents: Some(1500),
+                }),
+                ..Default::default()
+            }
+        }
+        /// Buying the handle's domain, DNS kept by hand: the other goals open.
+        fn buying(m: &OnboardingMachine) {
+            m.begin_create_identity();
+            m.set_current_handle(BUY_HANDLE.into());
+            m.select_goal_cover(ProviderGoal::Dns, GoalCover::Manual)
+                .expect("the manual row covers DNS");
+            m.set_handle_check_outcome_for_test(HandleCheckOutcome::DomainAvailable {
+                buyable_via_provider: true,
+                price: None,
+            });
+            m.toggle_buy_domain(true);
+        }
+        /// ... with a registrar and a server provider connected: covered.
+        fn covered(m: &OnboardingMachine) {
+            buying(m);
+            m.set_provider_connection_for_test("porkbun".into(), provider(false, true));
+            m.set_provider_connection_for_test("digitalocean".into(), provider(true, false));
+        }
+        /// ... and continued to the setting-up page, the price unagreed.
+        fn entered_unagreed(m: &OnboardingMachine) {
+            covered(m);
+            m.continue_from_providers()
+                .expect("every goal covered, Continue is possible");
+        }
+        /// A provider that rents servers too: the page keeps "same provider
+        /// for the server" ticked, which drops a DNS-only pick.
+        fn dns_picked(m: &OnboardingMachine) {
+            m.set_current_handle("alice@example.com".into());
+            m.select_dns_provider("hetzner".into());
+        }
+
+        type Case = (
+            &'static str,
+            Build,
+            &'static str,
+            Gate,
+            Option<Setup>,
+            Setup,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "provider_choice continue",
+                ob::provider_choice::build,
+                ids::PROVIDER_CHOICE_CONTINUE_BUTTON,
+                |m| {
+                    m.providers_continue_possibility()
+                        .resolving_nested_args(crate::i18n::strings::lookup)
+                },
+                Some(buying),
+                covered,
+            ),
+            (
+                "provider_choice manual DNS cell",
+                ob::provider_choice::build,
+                "provider-cell[manual][dns]",
+                |m| m.provider_cell_possibility("manual".into(), ProviderGoal::Dns),
+                None,
+                buying,
+            ),
+            (
+                "nest_provisioning start",
+                ob::nest_provisioning::build,
+                ids::PROVISIONING_START_BUTTON,
+                |m| m.provisioning_start_possibility(),
+                Some(entered_unagreed),
+                |m| {
+                    entered_unagreed(m);
+                    m.confirm_price();
+                },
+            ),
+            (
+                "dns_config continue",
+                ob::dns_config::build,
+                ids::DNS_CONFIG_CONTINUE_BUTTON,
+                |m| m.dns_continue_possibility(),
+                Some(dns_picked),
+                |m| {
+                    dns_picked(m);
+                    m.set_dns_state_for_test(|d| {
+                        d.verified = true;
+                        d.current_zones = vec![DnsZone {
+                            id: "zone-1".into(),
+                            name: "example.com".into(),
+                            nameservers: Vec::new(),
+                        }];
+                    });
+                },
+            ),
+            (
+                "handle_entry continue",
+                ob::handle_entry::build,
+                ids::HANDLE_ENTRY_CONTINUE_BUTTON,
+                |m| m.handle_continue_possibility(),
+                Some(|_| {}),
+                |m| {
+                    m.set_handle_check_snapshot_for_test(HandleCheckSnapshot {
+                        continue_enabled: true,
+                        ..HandleCheckSnapshot::idle()
+                    })
+                },
+            ),
+            (
+                "invite_request continue",
+                |m| ob::invite_request::build(m, false),
+                ids::INVITE_REQUEST_CONTINUE_BUTTON,
+                |m| m.invite_continue_possibility(),
+                Some(|_| {}),
+                |m| {
+                    m.set_invite_request_snapshot_for_test(InviteRequestSnapshot {
+                        out_of_band_code_state: OobCodeState::Valid {
+                            invite_id: "inv-1".into(),
+                            supervised_by: None,
+                        },
+                        ..InviteRequestSnapshot::idle()
+                    })
+                },
+            ),
+            (
+                "invite_request submit",
+                |m| ob::invite_request::build(m, false),
+                ids::INVITE_REQUEST_SUBMIT_BUTTON,
+                |m| m.invite_submit_possibility(),
+                Some(|m| m.set_loading_for_test(true)),
+                |_| {},
+            ),
+            (
+                "nat_mode_choice confirm",
+                ob::nat_mode_choice::build,
+                ids::NAT_MODE_CONFIRM_BUTTON,
+                |m| m.nat_mode_submit_possibility(),
+                Some(|m| {
+                    m.set_nat_mode_snapshot_for_test(NatModeSnapshot {
+                        submit_enabled: false,
+                        ..NatModeSnapshot::idle()
+                    })
+                }),
+                |_| {},
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (name, build, id, gate, blocked, possible) in &cases {
+            let states = [(false, *blocked), (true, Some(*possible))];
+            for (want, setup) in states {
+                let Some(setup) = setup else { continue };
+                let ctx = format!("{name} ({})", if want { "possible" } else { "blocked" });
+                let m = OnboardingMachine::new(Arc::new(NullObserver));
+                setup(&m);
+                let answer = gate(&m);
+                if answer.is_possible() != want {
+                    failures.push(format!("{ctx}: fixture gives {answer:?}"));
+                    continue;
+                }
+                let (root, refresh) = build(m.clone());
+                refresh();
+                let painted: Vec<_> = crate::possible::declarations()
+                    .into_iter()
+                    .filter(|p| p.widget.is_ancestor(&root))
+                    .collect();
+                let Some(p) = painted.iter().find(|p| p.widget.widget_name() == *id) else {
+                    failures.push(format!("{ctx}: `{id}` is not painted through the seam"));
+                    continue;
+                };
+                if p.answer != answer || p.widget.is_sensitive() != want {
+                    failures.push(format!(
+                        "{ctx}: `{id}` sensitive={} painted {:?}, the machine answers {answer:?}",
+                        p.widget.is_sensitive(),
+                        p.answer
+                    ));
+                }
+                if let Err(e) = check_possibility_over(&painted, &ctx) {
+                    failures.push(e);
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "wizard gates not painted from the machine:\n  - {}",
+            failures.join("\n  - ")
+        );
+    });
+}
+
+/// I10 — read-only text is selectable (`docs/goal/ui/README.md` § Text the
+/// person reads can be copied). Two halves: every showing label the rule
+/// calls read-only text IS selectable (nothing switched it back off after it
+/// mapped), and every showing label wearing a message, error or status id is
+/// read-only text — so a status line never ends up classed as a control's
+/// caption.
+fn check_read_text_is_selectable(root: &impl IsA<gtk::Widget>, ctx: &str) -> Result<(), String> {
+    fn is_message_id(id: &str) -> bool {
+        id == "error-message"
+            || id.ends_with("-error")
+            || id.ends_with("-message")
+            || id.ends_with("-status")
+    }
+    fn walk(w: &gtk::Widget, bad: &mut Vec<String>) {
+        if let Some(label) = w.downcast_ref::<gtk::Label>() {
+            let id = label.widget_name();
+            let read = crate::read_text::is_read_text(label);
+            if read && !label.is_selectable() {
+                bad.push(format!(
+                    "{id:?} ({:?}) is text but not selectable",
+                    label.text()
+                ));
+            } else if !read && is_message_id(&id) {
+                bad.push(format!(
+                    "{id:?} is a message line classed as a control's caption"
+                ));
+            }
+        }
+        let mut c = w.first_child();
+        while let Some(child) = c {
+            if crate::automation::find::is_showing(&child) {
+                walk(&child, bad);
+            }
+            c = child.next_sibling();
+        }
+    }
+    let mut bad = Vec::new();
+    walk(root.upcast_ref(), &mut bad);
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{ctx}: I10 read-only text: {}", bad.join("; ")))
+    }
+}
+
 /// Every invariant over one surface.
 fn check_all(
     root: &impl IsA<gtk::Widget>,
@@ -402,6 +1244,9 @@ fn check_all(
     check_online_only_affordances_are_disabled(ctx)?;
     check_declared_kinds_are_registered(ctx)?;
     check_no_tooltip_restates_a_test_id(root, ctx)?;
+    check_enabled_means_possible(ctx)?;
+    check_read_text_is_selectable(root, ctx)?;
+    check_shown_as_answered(ctx)?;
     Ok(())
 }
 
@@ -1089,4 +1934,879 @@ fn admin_tab_index() -> usize {
 
 fn feed_tab_index() -> usize {
     tab_index_of(crate::views::sidebar::SidebarItem::Feed)
+}
+
+/// The twin guard for I10, which an app with no selectable text at all would
+/// also satisfy: on the real feed and Settings pages some showing text IS
+/// selectable, and the sidebar's own row captions — controls — are not.
+#[test]
+fn the_walk_sees_selectable_text_and_unselectable_controls() {
+    fn showing_labels(root: &gtk::Widget, out: &mut Vec<gtk::Label>) {
+        if let Some(label) = root.downcast_ref::<gtk::Label>() {
+            out.push(label.clone());
+        }
+        let mut c = root.first_child();
+        while let Some(child) = c {
+            if crate::automation::find::is_showing(&child) {
+                showing_labels(&child, out);
+            }
+            c = child.next_sibling();
+        }
+    }
+    run_on_gtk_thread(|| {
+        let (_app, result) = offline_window();
+        for (tab, name) in [
+            (feed_tab_index(), "feed"),
+            (settings_tab_index(), "settings"),
+        ] {
+            click_sidebar_row(&result, tab);
+            let page = result.stack.visible_child().expect("a visible page");
+            let mut labels = Vec::new();
+            showing_labels(&page, &mut labels);
+            let selectable: Vec<_> = labels
+                .iter()
+                .filter(|l| l.is_selectable())
+                .map(|l| l.text().to_string())
+                .collect();
+            assert!(
+                !selectable.is_empty(),
+                "the {name} page shows no selectable text at all — the read-text hook did not run; \
+                 labels: {:?}",
+                labels
+                    .iter()
+                    .map(|l| (
+                        l.text().to_string(),
+                        l.is_mapped(),
+                        crate::read_text::is_read_text(l)
+                    ))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut captions = Vec::new();
+        showing_labels(result.widgets.sidebar_list_box.upcast_ref(), &mut captions);
+        assert!(!captions.is_empty(), "the sidebar shows no captions");
+        let selectable: Vec<_> = captions
+            .iter()
+            .filter(|l| l.is_selectable())
+            .map(|l| l.text().to_string())
+            .collect();
+        assert!(
+            selectable.is_empty(),
+            "sidebar row captions are controls, yet these are selectable: {selectable:?}"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Sweep 5 — every page at every layout class
+// ---------------------------------------------------------------------------
+//
+// `e2e-systematic-ui-walks.md` § Layout classes: the walk sizes its own window
+// to the narrowest width of each class (the floor for compact), checks that
+// the window could be made that narrow and that the shell decided the class,
+// and asserts the class invariants on every page it reaches.
+
+use fauna_core::presentation::LayoutClass;
+
+const CLASSES: [LayoutClass; 4] = [
+    LayoutClass::Compact,
+    LayoutClass::Medium,
+    LayoutClass::Expanded,
+    LayoutClass::Large,
+];
+
+/// Run the main loop until `done`, or 10 s.
+fn pump_until(done: impl Fn() -> bool) -> bool {
+    let ctx = gtk::glib::MainContext::default();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        if !ctx.iteration(false) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Let pending idles and the next layout land.
+fn settle() {
+    let ctx = gtk::glib::MainContext::default();
+    let until = Instant::now() + Duration::from_millis(60);
+    while Instant::now() < until {
+        if !ctx.iteration(false) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Size the walk's window to the narrowest width of `class` and wait until
+/// the shell decided `class` at that width.
+fn size_window_to(result: &crate::app::MainWindowResult, class: LayoutClass) -> Result<(), String> {
+    let width = crate::layout_class::narrowest_px(class);
+    crate::layout_class::size_window_to_class(&result.window, class);
+    let reached =
+        pump_until(|| crate::layout_class::current() == class && result.window.width() == width);
+    settle();
+    // The page stack crossfades: until it ends, the page left is painted too.
+    pump_until(|| !result.stack.is_transition_running());
+    settle();
+    if reached {
+        Ok(())
+    } else {
+        let min = |w: Option<gtk::Widget>| w.map(|w| w.measure(gtk::Orientation::Horizontal, -1).0);
+        let watch = result.window.content();
+        let bin = watch.as_ref().and_then(|w| w.first_child());
+        Err(format!(
+            "asked for a {width} px window ({class:?}); it is {} px and the shell decided {:?} \
+             (minimum widths: window {:?}, observer {:?}, bin {:?})",
+            result.window.width(),
+            crate::layout_class::current(),
+            min(Some(result.window.clone().upcast())),
+            min(watch.clone()),
+            min(bin),
+        ))
+    }
+}
+
+/// Invariant 1 — nothing scrolls sideways: the page asks for no more width
+/// than the window of its class has (a wider ask is a window GTK cannot make
+/// that narrow, or content clipped off its side).
+fn check_fits_the_width(result: &crate::app::MainWindowResult, ctx: &str) -> Result<(), String> {
+    let width = result.window.width();
+    // The shell's own content, under the observer (whose minimum is the floor
+    // whatever the shape asks for).
+    let Some(content) = result
+        .window
+        .content()
+        .and_then(|watch| watch.first_child())
+    else {
+        return Err(format!("{ctx}: the window has no shell content"));
+    };
+    let (minimum, _, _, _) = content.measure(gtk::Orientation::Horizontal, -1);
+    if minimum > width {
+        let mut culprits = Vec::new();
+        widest_asks(&content, width, &mut Vec::new(), &mut culprits);
+        return Err(format!(
+            "{ctx}: the page asks for {minimum} px of width in a {width} px window; \
+             the asks past it: {}",
+            culprits.join("; ")
+        ));
+    }
+    Ok(())
+}
+
+/// The deepest widgets under `w` whose own minimum width is over `width` — the
+/// widgets a fix for a `width` gap has to change, each named by its path of
+/// test ids (or GTK type names where a widget has none).
+fn widest_asks(w: &gtk::Widget, width: i32, path: &mut Vec<String>, out: &mut Vec<String>) {
+    // A stack's pages not showing are not child-visible: a homogeneous stack's
+    // hidden page that drives its width ends the path at the stack itself.
+    if !(w.is_visible() && w.is_child_visible()) {
+        return;
+    }
+    let (min, _, _, _) = w.measure(gtk::Orientation::Horizontal, -1);
+    if min <= width {
+        return;
+    }
+    let name = w.widget_name();
+    path.push(if looks_like_a_gtype(&name) {
+        w.type_().name().to_string()
+    } else {
+        name.to_string()
+    });
+    let before = out.len();
+    let mut child = w.first_child();
+    while let Some(c) = child {
+        widest_asks(&c, width, path, out);
+        child = c.next_sibling();
+    }
+    if out.len() == before {
+        let ask = w.width_request();
+        let label = w
+            .downcast_ref::<gtk::Label>()
+            .map(|l| {
+                format!(
+                    " label {:?}",
+                    l.label().chars().take(40).collect::<String>()
+                )
+            })
+            .unwrap_or_default();
+        // No one child is over: the children's sum is (a box laid out
+        // horizontally, a split view) — name each with its own minimum.
+        let mut parts = Vec::new();
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            if c.is_visible() && c.is_child_visible() {
+                let (m, _, _, _) = c.measure(gtk::Orientation::Horizontal, -1);
+                let n = c.widget_name();
+                parts.push(format!(
+                    "{}={m}",
+                    if looks_like_a_gtype(&n) {
+                        c.type_().name().to_string()
+                    } else {
+                        n.to_string()
+                    }
+                ));
+            }
+            child = c.next_sibling();
+        }
+        out.push(format!(
+            "{} ({min} px{}{label}{})",
+            path.join(" > "),
+            if ask > 0 {
+                format!(", width_request {ask}")
+            } else {
+                String::new()
+            },
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!(" = [{}]", parts.join(" + "))
+            }
+        ));
+    }
+    path.pop();
+}
+
+/// Invariant 2 — no painted text has zero area, read with the agent's own
+/// measure (`automation::painted_text_area`).
+fn check_text_has_area(root: &gtk::Widget, ctx: &str) -> Result<(), String> {
+    let mut laid_out = Vec::new();
+    crate::automation::painted_text_area::laid_out_text(root, &mut laid_out);
+    let starved: Vec<String> = laid_out
+        .iter()
+        .filter(|e| !e.text.trim().is_empty())
+        .filter(|e| {
+            e.width < fauna_e2e_agent::MIN_READABLE_LAYOUT_UNIT
+                || e.height < fauna_e2e_agent::MIN_READABLE_LAYOUT_UNIT
+        })
+        .map(|e| format!("{} ({}×{})", e.id, e.width, e.height))
+        .collect();
+    if starved.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{ctx}: text painted with no area: {}",
+            starved.join(", ")
+        ))
+    }
+}
+
+/// Invariant 3, its sideways half — every showing id'd widget lies inside the
+/// window's width (nothing reachable only by scrolling sideways).
+fn check_within_the_window(result: &crate::app::MainWindowResult, ctx: &str) -> Result<(), String> {
+    fn walk(w: &gtk::Widget, root: &gtk::Widget, width: f32, out: &mut Vec<String>) {
+        if !(w.is_visible() && w.is_child_visible()) {
+            return;
+        }
+        // A scroller built to scroll sideways owns what it scrolls.
+        if let Some(scroll) = w.downcast_ref::<gtk::ScrolledWindow>()
+            && scroll.hscrollbar_policy() != gtk::PolicyType::Never
+        {
+            return;
+        }
+        let name = w.widget_name();
+        if !looks_like_a_gtype(&name)
+            && let Some(bounds) = w.compute_bounds(root)
+            && bounds.x() + bounds.width() > width + 0.5
+            && bounds.width() > 0.0
+        {
+            out.push(format!(
+                "{name} (right edge {})",
+                bounds.x() + bounds.width()
+            ));
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            walk(&c, root, width, out);
+            child = c.next_sibling();
+        }
+    }
+    // The observer is the window's content: its box is the room the class
+    // was decided for (the window adds only its decoration's margin).
+    let Some(root) = result.window.content() else {
+        return Err(format!("{ctx}: the window has no content"));
+    };
+    let mut out = Vec::new();
+    walk(&root, &root, root.width() as f32, &mut out);
+    if out.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{ctx}: past the window's right edge: {}",
+            out.join(", ")
+        ))
+    }
+}
+
+/// The pages the walk reaches at `class`: every sidebar page, and in compact
+/// the More hub as well.
+fn pages_at(class: LayoutClass) -> Vec<String> {
+    let mut pages: Vec<String> = all_sidebar_items()
+        .iter()
+        .map(|i| i.stack_name().to_string())
+        .collect();
+    if class == LayoutClass::Compact {
+        pages.push(crate::layout_class::MORE_PAGE.to_string());
+    }
+    pages
+}
+
+/// Exhaustive sweep 5 — every page at every class, through the real doors
+/// (the sidebar row a click selects, which the compact bar and the More hub
+/// also go through), asserting the three layout invariants on each, by kind:
+/// `width` (1, the page's minimum width over the window's), `text` (2, painted
+/// text with no area), `edge` (3, an element past the window's right edge,
+/// read only where the width fits). The window always reaches the class (the
+/// shell's own shape fits its narrowest window), and every surface holds all
+/// three — no known gap is carried (the first run, 2026-11-21, found 45, every
+/// one a page whose own widgets were sized for an 800 px floor or wider; all
+/// fixed the same day).
+#[test]
+fn every_page_upholds_the_layout_invariants_at_every_class() {
+    run_on_gtk_thread(|| {
+        // The app's own stylesheet, as the app and the e2e agent load it: a
+        // width is the one a person sees, never the bare theme's (the
+        // mini-month's day cells are 28 px in the app, 50 under the theme).
+        crate::load_css();
+        let (_app, result) = offline_window();
+        crate::views::sidebar::show_admin_sidebar_row(&result.widgets.sidebar_list_box);
+        crate::views::sidebar::show_family_sidebar_row(&result.widgets.sidebar_list_box);
+        let mut unreached = Vec::new();
+        let mut found: std::collections::BTreeMap<(String, String, &str), String> =
+            std::collections::BTreeMap::new();
+        for class in CLASSES {
+            for page in pages_at(class) {
+                let ctx = format!("{class:?} page {page:?}");
+                match all_sidebar_items()
+                    .iter()
+                    .position(|i| i.stack_name() == page)
+                {
+                    Some(i) => click_sidebar_row(&result, i),
+                    None => result.stack.set_visible_child_name(&page),
+                }
+                if let Err(e) = size_window_to(&result, class) {
+                    unreached.push(format!("{ctx}: {e}"));
+                    continue;
+                }
+                let surface: gtk::Widget = result.window.clone().upcast();
+                let width = check_fits_the_width(&result, &ctx);
+                // A page over its width is laid out at its minimum and clipped,
+                // so everything spanning it reads past the edge — which then
+                // says nothing new, and moves with whatever transient banner
+                // happens to be showing. The edge is read where the width fits.
+                let edge = if width.is_ok() {
+                    check_within_the_window(&result, &ctx)
+                } else {
+                    Ok(())
+                };
+                for (kind, check) in [
+                    ("width", width),
+                    ("text", check_text_has_area(&surface, &ctx)),
+                    ("edge", edge),
+                ] {
+                    if let Err(e) = check {
+                        found.insert((class.as_str().to_string(), page.clone(), kind), e);
+                    }
+                }
+            }
+        }
+        assert!(
+            unreached.is_empty(),
+            "the window could not be sized into its class:\n  - {}",
+            unreached.join("\n  - ")
+        );
+        assert!(
+            found.is_empty(),
+            "{} page × class surface(s) break a layout invariant:\n  - {}",
+            found.len(),
+            found
+                .values()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n  - "),
+        );
+    });
+}
+
+/// The shape each class paints: compact has the bar and no main sidebar,
+/// the other classes the main nav and no bar — feed-tab showing exactly once
+/// at each, and connection-status at each.
+#[test]
+fn each_class_paints_its_navigation_shape() {
+    run_on_gtk_thread(|| {
+        let (_app, result) = offline_window();
+        click_sidebar_row(&result, feed_tab_index());
+        for class in CLASSES {
+            size_window_to(&result, class).unwrap();
+            let ids = showing_ids(&result.window);
+            let has = |id: &str| ids.iter().any(|n| n == id);
+            let count = |id: &str| ids.iter().filter(|n| *n == id).count();
+            assert_eq!(
+                count("feed-tab"),
+                1,
+                "{class:?}: feed-tab must show exactly once; {ids:?}"
+            );
+            match class {
+                LayoutClass::Compact => {
+                    assert!(has(fauna_ui_ids::MORE_TAB), "compact paints the bar's More");
+                    assert!(!has("settings-tab"), "compact paints no main sidebar");
+                }
+                _ => {
+                    assert!(!has(fauna_ui_ids::MORE_TAB), "{class:?} paints no bar");
+                    assert!(has("settings-tab"), "{class:?} paints the main nav");
+                }
+            }
+            assert!(
+                has(fauna_ui_ids::CONNECTION_STATUS),
+                "{class:?}: connection-status shows"
+            );
+        }
+    });
+}
+
+/// The gated entries on the compact Settings root (ui.yaml
+/// `navigation.gated_tabs`; `docs/goal/ui/README.md` § Navigation model): with
+/// both gates shut neither shows; with both open, compact's Settings root
+/// shows `admin-tab` and `family-tab` once each (the sidebar holding them
+/// hidden) and no wider class shows either twice; in compact the root's
+/// `admin-tab` opens Admin.
+#[test]
+fn compact_settings_root_carries_the_gated_entries() {
+    run_on_gtk_thread(|| {
+        let (_app, result) = offline_window();
+        let settings_index = all_sidebar_items()
+            .iter()
+            .position(|i| i.stack_name() == "settings")
+            .expect("settings is a sidebar page");
+        click_sidebar_row(&result, settings_index);
+        size_window_to(&result, LayoutClass::Compact).unwrap();
+        let ids = showing_ids(&result.window);
+        assert!(
+            !ids.iter().any(|n| n == "admin-tab" || n == "family-tab"),
+            "a shut gate shows no entry; {ids:?}"
+        );
+        crate::views::sidebar::show_admin_sidebar_row(&result.widgets.sidebar_list_box);
+        crate::views::sidebar::show_family_sidebar_row(&result.widgets.sidebar_list_box);
+        settle();
+        for class in CLASSES {
+            click_sidebar_row(&result, settings_index);
+            size_window_to(&result, class).unwrap();
+            let ids = showing_ids(&result.window);
+            for id in ["admin-tab", "family-tab"] {
+                let count = ids.iter().filter(|n| *n == id).count();
+                if class == LayoutClass::Compact {
+                    assert_eq!(count, 1, "compact: {id} shows once on Settings; {ids:?}");
+                } else {
+                    // Wider, the Settings shell's rail takes the sidebar slot
+                    // and the main nav holding the gated rows is swapped out.
+                    assert!(count <= 1, "{class:?}: {id} shows at most once; {ids:?}");
+                }
+            }
+        }
+        size_window_to(&result, LayoutClass::Compact).unwrap();
+        click_sidebar_row(&result, settings_index);
+        settle();
+        let entry = crate::automation::find::find_in(result.window.upcast_ref(), "admin-tab")
+            .expect("admin-tab shows on the compact Settings root");
+        let row = entry
+            .downcast_ref::<gtk::ListBoxRow>()
+            .expect("admin-tab is a row");
+        let list = row
+            .parent()
+            .and_downcast::<gtk::ListBox>()
+            .expect("the entry sits in a list");
+        assert_ne!(
+            list, result.widgets.sidebar_list_box,
+            "in compact admin-tab is the Settings root's, not the hidden sidebar's"
+        );
+        list.emit_by_name::<()>("row-activated", &[row]);
+        settle();
+        assert_eq!(result.stack.visible_child_name().as_deref(), Some("admin"));
+    });
+}
+
+/// The More hub's door and way back, in compact: More opens the hub, a hub
+/// row opens its page with `more-back-button`, and the button returns.
+#[test]
+fn the_more_hub_opens_a_destination_and_comes_back() {
+    run_on_gtk_thread(|| {
+        let (_app, result) = offline_window();
+        size_window_to(&result, LayoutClass::Compact).unwrap();
+        let click = |id: &str| {
+            let w = crate::automation::find::find_in(result.window.upcast_ref(), id)
+                .unwrap_or_else(|| panic!("{id} is not showing"));
+            if let Some(b) = w.downcast_ref::<gtk::Button>() {
+                b.emit_clicked();
+            } else if let Some(row) = w.downcast_ref::<gtk::ListBoxRow>() {
+                row.activate();
+            } else {
+                panic!("{id} is neither a button nor a row");
+            }
+            settle();
+        };
+        click(fauna_ui_ids::MORE_TAB);
+        assert_eq!(result.stack.visible_child_name().as_deref(), Some("more"));
+        assert!(
+            showing_ids(&result.window)
+                .iter()
+                .any(|n| n == fauna_ui_ids::MORE_VIEW)
+        );
+        click("profile-tab");
+        assert_eq!(
+            result.stack.visible_child_name().as_deref(),
+            Some("profile")
+        );
+        click(fauna_ui_ids::MORE_BACK_BUTTON);
+        assert_eq!(result.stack.visible_child_name().as_deref(), Some("more"));
+        click("feed-tab");
+        assert_eq!(result.stack.visible_child_name().as_deref(), Some("feed"));
+        assert!(
+            !showing_ids(&result.window)
+                .iter()
+                .any(|n| n == fauna_ui_ids::MORE_BACK_BUTTON),
+            "a bar page shows no way back to the hub"
+        );
+    });
+}
+
+/// The page's list/detail split, whether the stack page is the split itself
+/// or wraps it.
+fn split_of(result: &crate::app::MainWindowResult, page: &str) -> adw::NavigationSplitView {
+    let child = result
+        .stack
+        .child_by_name(page)
+        .unwrap_or_else(|| panic!("no {page:?} page in the stack"));
+    if let Some(split) = child.downcast_ref::<adw::NavigationSplitView>() {
+        return split.clone();
+    }
+    crate::layout_class::descendants_of_type::<adw::NavigationSplitView>(&child)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("the {page:?} page has no list/detail split"))
+}
+
+/// The selection survives every threshold (`ui/README.md` § Navigation model:
+/// "narrowing a window with a selection gives the detail with back; widening
+/// a compact window that shows a detail gives list + that detail";
+/// `e2e-systematic-ui-walks.md` § Layout classes) — tui's
+/// `the_selection_survives_every_threshold` on linux's five list/detail
+/// pages. Each page opens a detail at `large` through its own door, then the
+/// window crosses every threshold down, up and down again: wider than compact
+/// the split shows list and detail side by side; in compact it shows the
+/// detail (a page holding no selection, its list), the detail's header
+/// carrying the way back. A back to the list in compact keeps the selection:
+/// widening shows it beside the list and narrowing pushes it again.
+#[test]
+fn a_selection_survives_every_threshold_on_each_list_detail_page() {
+    run_on_gtk_thread(|| {
+        use crate::views::sidebar::SidebarItem;
+        let (_app, result) = offline_window();
+        let manager = crate::conversations::manager();
+        let mut failures = Vec::new();
+        let pages = [
+            (SidebarItem::Conversations, true),
+            (SidebarItem::Feed, true),
+            (SidebarItem::Bridges, true),
+            // The open snapshot is reported from the backups machine's own
+            // snapshot on every render, and offline no snapshot can be opened:
+            // the walk's backups page holds none, and shows its list in
+            // compact. Its open snapshot goes through the same tracker as the
+            // three pages above.
+            (SidebarItem::Backups, false),
+            // A contact row opens that person's Profile page (`contacts.md`
+            // § Relationship to Profile): the split never holds a selection.
+            (SidebarItem::Contacts, false),
+        ];
+        for (item, selected) in pages {
+            let page = item.stack_name();
+            click_sidebar_row(&result, tab_index_of(item));
+            size_window_to(&result, LayoutClass::Large).unwrap();
+            let split = split_of(&result, page);
+            // Open a detail through the page's own door.
+            match item {
+                SidebarItem::Conversations => {
+                    manager.select_thread(fauna_conversations::ThreadId(
+                        "row-7107-thread".to_string(),
+                    ));
+                    pump_until(|| crate::layout_class::has_selection(&split));
+                }
+                SidebarItem::Bridges => {
+                    let row = gtk::ListBoxRow::new();
+                    row.set_widget_name("row-7107-bridge");
+                    row.set_child(Some(&gtk::Label::new(Some("row-7107-bridge"))));
+                    result.widgets.bridges_list_box.append(&row);
+                    row.activate();
+                }
+                _ => {}
+            }
+            settle();
+            if crate::layout_class::has_selection(&split) != selected {
+                failures.push(format!("{page}: the detail did not open"));
+                continue;
+            }
+            for class in [
+                LayoutClass::Expanded,
+                LayoutClass::Medium,
+                LayoutClass::Compact,
+                LayoutClass::Medium,
+                LayoutClass::Expanded,
+                LayoutClass::Large,
+                LayoutClass::Expanded,
+                LayoutClass::Medium,
+                LayoutClass::Compact,
+            ] {
+                if let Err(e) = size_window_to(&result, class) {
+                    failures.push(format!("{page}: {e}"));
+                    continue;
+                }
+                let compact = class == LayoutClass::Compact;
+                if split.is_collapsed() != compact {
+                    failures.push(format!(
+                        "{page} at {class:?}: collapsed is {}",
+                        split.is_collapsed()
+                    ));
+                }
+                if compact && split.shows_content() != selected {
+                    failures.push(format!(
+                        "{page} at compact: shows the {} where it holds {} selection",
+                        if split.shows_content() {
+                            "detail"
+                        } else {
+                            "list"
+                        },
+                        if selected { "a" } else { "no" },
+                    ));
+                }
+                if compact
+                    && selected
+                    && !split.content().is_some_and(|c| {
+                        crate::layout_class::descendants_of_type::<adw::HeaderBar>(c.upcast_ref())
+                            .iter()
+                            .any(|h| h.is_visible())
+                    })
+                {
+                    failures.push(format!(
+                        "{page} at compact: the pushed detail paints no header to go back by"
+                    ));
+                }
+            }
+            if selected {
+                // Back to the list (the header's back pops the content), widen,
+                // narrow: the selection is kept and pushed again.
+                split.set_show_content(false);
+                size_window_to(&result, LayoutClass::Medium).unwrap();
+                if !crate::layout_class::has_selection(&split) {
+                    failures.push(format!("{page}: a back in compact dropped the selection"));
+                }
+                size_window_to(&result, LayoutClass::Compact).unwrap();
+                if !split.shows_content() {
+                    failures.push(format!(
+                        "{page}: narrowing after a back did not push the kept selection"
+                    ));
+                }
+            }
+        }
+        // The conversations manager is the process's singleton.
+        manager.clear_selection();
+        assert!(
+            failures.is_empty(),
+            "the selection did not survive a threshold:\n  - {}",
+            failures.join("\n  - ")
+        );
+    });
+}
+
+/// Events, linux's one three-region page, keeps its opened event across every
+/// threshold (`ui/README.md` § Navigation model → *Page shape per class*;
+/// `ui/events.md` § Element IDs, the `event-detail-back` split applied per
+/// class): at `large` the detail sits beside the calendars and the grid with no
+/// way back; below it the opened event's detail is pushed — over the grid at
+/// `medium` and `expanded`, over both in `compact` — with `event-detail-back`
+/// painted and the grid's `new-event-btn` given way. The window crosses every
+/// threshold down, up and down again with the event open, the page fitting its
+/// class at each; then `event-detail-back` in compact closes it, giving the
+/// calendars and the grid back (the new-event door with them), and no class
+/// pushes a detail again.
+#[test]
+fn events_pushes_its_opened_event_by_class_across_every_threshold() {
+    run_on_gtk_thread(|| {
+        use crate::views::sidebar::SidebarItem;
+        use fauna_ui_ids as ids;
+        crate::load_css();
+        let (_app, result) = offline_window();
+        click_sidebar_row(&result, tab_index_of(SidebarItem::Events));
+        size_window_to(&result, LayoutClass::Large).unwrap();
+        let cal = &result.widgets.events_handles.calendar;
+        // Open an event through the state the page's card press writes, and
+        // the refresh `EventSelected` runs (the walk drains no UI channel).
+        let client = Rc::new(crate::client::FaunaClient::new(
+            "http://127.0.0.1:1".to_string(),
+            "11".repeat(32),
+            crate::client::ui_channel().0,
+            fauna_launch_machine::LaunchMachine::new(
+                std::sync::Arc::new(fauna_launch_machine::NullObserver),
+                std::sync::Arc::new(fauna_launch_machine::InMemoryPersistence::new()),
+            ),
+        ));
+        cal.state.borrow_mut().selected_event = Some(crate::rows::EventRow {
+            id: "row-7133-event".to_string(),
+            calendar_id: "row-7133-calendar".to_string(),
+            summary: "row-7133-summary".to_string(),
+            start_time: "2026-11-21T10:00:00".to_string(),
+            end_time: Some("2026-11-21T11:00:00".to_string()),
+            location: None,
+            description: None,
+            attendance_mode: None,
+            capacity: None,
+        });
+        crate::views::events::event_detail::refresh_event_detail_panel(
+            &cal.detail_panel,
+            &cal.state,
+            &client,
+        );
+        settle();
+        let mut failures = Vec::new();
+        let read = |class: LayoutClass, open: bool, failures: &mut Vec<String>| {
+            let shown = showing_ids(&result.window);
+            let has = |id: &str| shown.iter().any(|s| s == id);
+            let pushed = open && class != LayoutClass::Large;
+            if crate::layout_class::third_open(&cal.detail_panel) != open {
+                failures.push(format!(
+                    "{class:?}: the page's record of the opened event is wrong"
+                ));
+            }
+            for (id, want) in [
+                (ids::EVENT_DETAIL_SUMMARY, open),
+                (ids::EVENT_DETAIL_BACK, pushed),
+                (ids::NEW_EVENT_BTN, !pushed),
+            ] {
+                if has(id) != want {
+                    failures.push(format!(
+                        "{class:?} with the event {}: {id} {}",
+                        if open { "open" } else { "closed" },
+                        if want { "is not shown" } else { "is shown" },
+                    ));
+                }
+            }
+            if let Err(e) = check_fits_the_width(&result, &format!("{class:?} events")) {
+                failures.push(e);
+            }
+        };
+        for class in [
+            LayoutClass::Large,
+            LayoutClass::Expanded,
+            LayoutClass::Medium,
+            LayoutClass::Compact,
+            LayoutClass::Medium,
+            LayoutClass::Expanded,
+            LayoutClass::Large,
+            LayoutClass::Expanded,
+            LayoutClass::Medium,
+            LayoutClass::Compact,
+        ] {
+            if let Err(e) = size_window_to(&result, class) {
+                failures.push(format!("events: {e}"));
+                continue;
+            }
+            read(class, true, &mut failures);
+        }
+        // Back in compact closes the opened event.
+        match crate::testid::find_by_test_id(&result.window, ids::EVENT_DETAIL_BACK)
+            .and_downcast::<gtk::Button>()
+        {
+            Some(back) => back.emit_clicked(),
+            None => failures.push("compact: no event-detail-back to press".to_string()),
+        }
+        settle();
+        if cal.state.borrow().selected_event.is_some() {
+            failures.push("event-detail-back left the event opened".to_string());
+        }
+        for class in [
+            LayoutClass::Compact,
+            LayoutClass::Medium,
+            LayoutClass::Expanded,
+            LayoutClass::Large,
+        ] {
+            if let Err(e) = size_window_to(&result, class) {
+                failures.push(format!("events: {e}"));
+                continue;
+            }
+            read(class, false, &mut failures);
+        }
+        assert!(
+            failures.is_empty(),
+            "events did not push its opened event by class:\n  - {}",
+            failures.join("\n  - ")
+        );
+    });
+}
+
+/// The backups page's always-shown surfaces are the page's, not the open
+/// snapshot's (`ui/README.md` § Navigation model → *Page shape per class*;
+/// `ui/backups.md` § Audit-alert surface, § Restore history, § Manage backup
+/// destinations): at the compact floor with no snapshot open — the collapsed
+/// split showing its list — the `backup-audit-alert` banners, the restore
+/// history and the destination list (with its add button and the page's one
+/// `error-message` slot) all show without a selection, and they stay shown at
+/// every wider class. The banner is planted in the page's alerts box (the
+/// offline walk reaches no failing verdict) so its placement is what is read.
+#[test]
+fn backups_compact_reaches_its_page_surfaces_with_no_snapshot_open() {
+    run_on_gtk_thread(|| {
+        use crate::views::sidebar::SidebarItem;
+        let (_app, result) = offline_window();
+        click_sidebar_row(&result, tab_index_of(SidebarItem::Backups));
+        let page = result
+            .stack
+            .child_by_name("backups")
+            .expect("a backups page in the stack");
+        // The page scroller → its viewport → the page column, whose first
+        // child is the alerts box.
+        let alerts = page
+            .downcast_ref::<gtk::ScrolledWindow>()
+            .and_then(|sw| sw.child())
+            .and_downcast::<gtk::Viewport>()
+            .and_then(|vp| vp.child())
+            .and_then(|column| column.first_child())
+            .and_downcast::<gtk::Box>()
+            .expect("the page opens on its alerts box");
+        let banner = gtk::Label::new(Some("a planted audit banner"));
+        banner.set_widget_name(fauna_ui_ids::BACKUP_AUDIT_ALERT);
+        alerts.append(&banner);
+        alerts.set_visible(true);
+        let split = split_of(&result, "backups");
+        let mut failures = Vec::new();
+        for class in [
+            LayoutClass::Compact,
+            LayoutClass::Medium,
+            LayoutClass::Expanded,
+            LayoutClass::Large,
+            LayoutClass::Compact,
+        ] {
+            size_window_to(&result, class).unwrap();
+            if class == LayoutClass::Compact && split.shows_content() {
+                failures.push("compact with no snapshot open shows the detail".to_string());
+            }
+            let ids = showing_ids(&page);
+            for id in [
+                fauna_ui_ids::BACKUP_AUDIT_ALERT,
+                fauna_ui_ids::RESTORE_HISTORY_SECTION,
+                fauna_ui_ids::BACKUP_DESTINATION_ADD_BUTTON,
+            ] {
+                if !ids.iter().any(|n| n == id) {
+                    failures.push(format!("{class:?}: {id} is not showing"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "the backups page's own surfaces are out of reach:\n  - {}",
+            failures.join("\n  - ")
+        );
+    });
 }

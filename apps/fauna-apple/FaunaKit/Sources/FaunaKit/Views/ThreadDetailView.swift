@@ -77,6 +77,10 @@ private struct ThreadDetailContent: View {
     /// surface, so the two can never drift on how a floor is enforced. Optional
     /// so previews and view tests render without it (⇒ enforce nothing).
     @Environment(ContentPolicyStore.self) private var contentPolicy: ContentPolicyStore?
+    /// The page's header has scrolled away with the messages in a short window
+    /// (`faunaShortWindowHeader()`, ui/README.md § Navigation model → *Floors —
+    /// width and height*): the thread header goes with the navigation bar.
+    @Environment(\.faunaHeaderScrolledAway) private var headerScrolledAway
     @State private var renameRequest: RenameRequest?
     /// The open room policy editor, seeded at the moment its door was pressed
     /// (`roomSettingsSeed` — `nil` on a non-room, or on a policy-less room
@@ -147,40 +151,50 @@ private struct ThreadDetailContent: View {
     /// dispatches straight to `client.api`, the same shape `onMarkAsSpam`
     /// above uses for its own orthogonal write. Re-reads the shared roster
     /// after, so every other painted mark (this thread's other chips, the
-    /// contacts badge) clears in step.
+    /// contacts badge) clears in step. A failed write or re-read says so on
+    /// `error-message` (`settings.recovery_kit.review_keep_failed`), the mark
+    /// staying — never log-only (`conversations.md` § Errors & edge cases →
+    /// *The new-thread composer offers only what it can send*; tui's
+    /// `Outcome::MemberReviews`).
     private func keepMemberReview(person: Data) {
         guard let client else { return }
         Task {
-            _ = try? await client.api.memberReviewKeep(person: person)
-            await client.reloadMemberReviewRoster()
+            do {
+                _ = try await client.api.memberReviewKeep(person: person)
+                try await client.refreshMemberReviewRoster()
+            } catch {
+                vm.clientErrorMessage = memberKeepFailureText(detail: error.localizedDescription)
+            }
         }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            ThreadHeader(
-                detail: detail,
-                marks: memberReviewMarks,
-                onAddParticipant: { vm.openAddParticipant(detail.threadId) },
-                onRename: { renameRequest = RenameRequest(id: detail.threadId, current: detail.label) },
-                onRoomSettings: { openRoomSettings() },
-                // `room-search-button` — opens/closes the strip on the manager
-                // (view state on the detail, never a draft here).
-                onRoomSearch: {
-                    if detail.room?.search != nil { vm.closeRoomSearch(detail.threadId) }
-                    else { vm.openRoomSearch(detail.threadId) }
-                },
-                onKeepMember: { keepMemberReview(person: $0) },
-                // `thread-member-chip[i]` → `manager.remove_participant` on a
-                // membership-change-capable thread. Async (a FaunaMls group
-                // posts an MLS Commit), driven off the same `vm` seam every
-                // other header mutation uses; a failure surfaces on
-                // `error-message` through the manager snapshot, which is where
-                // `conversations.md` § the element table puts it.
-                onRemoveMember: { addr in
-                    Task { await vm.removeParticipant(detail.threadId, addr) }
-                }
-            )
+            if !headerScrolledAway {
+                ThreadHeader(
+                    detail: detail,
+                    marks: memberReviewMarks,
+                    onAddParticipant: { vm.openAddParticipant(detail.threadId) },
+                    onRename: { renameRequest = RenameRequest(id: detail.threadId, current: detail.label) },
+                    onRoomSettings: { openRoomSettings() },
+                    // `room-search-button` — opens/closes the strip on the manager
+                    // (view state on the detail, never a draft here).
+                    onRoomSearch: {
+                        if detail.room?.search != nil { vm.closeRoomSearch(detail.threadId) }
+                        else { vm.openRoomSearch(detail.threadId) }
+                    },
+                    onKeepMember: { keepMemberReview(person: $0) },
+                    // `thread-member-chip[i]` → `manager.remove_participant` on a
+                    // membership-change-capable thread. Async (a FaunaMls group
+                    // posts an MLS Commit), driven off the same `vm` seam every
+                    // other header mutation uses; a failure surfaces on
+                    // `error-message` through the manager snapshot, which is where
+                    // `conversations.md` § the element table puts it.
+                    onRemoveMember: { addr in
+                        Task { await vm.removeParticipant(detail.threadId, addr) }
+                    }
+                )
+            }
 
             // The room's search strip, then — once a query is submitted — its rows in
             // the message stream's place (`room-search.md` § The surface).

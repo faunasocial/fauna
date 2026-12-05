@@ -206,6 +206,38 @@ fn key_blob_entry_roundtrip() {
     assert_eq!(decrypted, period_key);
 }
 
+/// A wrap written by `create_key_blob_entry` before its construction was
+/// lifted into `fauna_core::keywrap` (collective.md § The build design →
+/// *The wire*) still opens after the lift, and the lifted wrap with the same
+/// ephemeral secret and nonce would be byte-identical: the subscription's
+/// stored key blobs keep their form.
+#[test]
+fn key_blob_entry_made_before_the_keywrap_lift_still_opens() {
+    let subscriber = ActorKeypair::from_secret([7u8; 32]);
+    let pre_lift = hex::decode(
+        "69d553f45741133cb52a0b87c1f5b15c2bea074ce289132b81ec868b9561e41e\
+         c6c759c60226238ac09c33ee84706c89f668e21b2a6082b65a5d18ddb21aad80\
+         5fb31ad59eae99acd77930ef5f3b20253d7921a47969a22ba8660edb",
+    )
+    .unwrap();
+    assert_eq!(pre_lift.len(), fauna_core::keywrap::WRAP_LEN);
+    assert_eq!(
+        decrypt_key_blob_entry(&subscriber, &pre_lift).unwrap(),
+        [0x5au8; 32]
+    );
+    // The fresh wrap is the shared one: it opens through `keywrap::open_key`
+    // under the subscription's context.
+    let fresh = create_key_blob_entry(&subscriber.actor_id(), &[0x5au8; 32]);
+    assert_eq!(
+        fauna_core::keywrap::open_key(
+            fauna_core::subscription::crypto::KEY_BLOB_WRAP_CONTEXT,
+            &subscriber.to_x25519_secret(),
+            &fresh.encrypted_key,
+        ),
+        Ok([0x5au8; 32])
+    );
+}
+
 #[test]
 fn key_blob_entry_wrong_subscriber_fails() {
     let subscriber = ActorKeypair::generate();

@@ -46,6 +46,7 @@
 //! (`super::devices::wire_mls_query`) — un-wired, `DevicesMachine` drops every
 //! member row and nothing painted here can appear.
 
+use fauna_core::possibility::{Possibility, ReadState};
 use fauna_devices_machine::{ConflictSummary, FolderSummary};
 use fauna_folders_machine::{
     FolderWizardSnapshot, FolderWizardStep, SubmitPhase, conflict_badge_label,
@@ -205,8 +206,8 @@ pub struct FoldersUiState {
     ///
     /// ⚠ Read **per page-visit off the key-bearing config**, never carried on the
     /// `DevicesMachine` snapshot, which is keyless and cannot answer it
-    /// (`ui/folders.md:59`). `false` gates `folder-webdav-toggle` DISABLED with
-    /// a "set up mail first" hint: serving seals the `WebdavKeysBlob` under the
+    /// (`ui/folders.md:59`). `false` gates `folder-webdav-toggle` DISABLED
+    /// "still loading" — the connect-time mail-key mint in flight: serving seals the `WebdavKeysBlob` under the
     /// MSEK, and `serve_set` commits the nest flag *before* it re-provisions, so
     /// an MSEK-less click would leave the set served-but-blobless. Disabling makes
     /// that state unreachable rather than merely reported.
@@ -218,6 +219,18 @@ pub struct FoldersUiState {
     /// tier first" hint, since there is nothing to paywall to
     /// (`ui/folders.md:60`).
     pub own_tiers: Vec<String>,
+    /// Where the custody read behind [`Self::can_serve_webdav`] stands — the
+    /// toggle's answer is `webdav_serve_possibility(webdav_read, can_serve_webdav)`.
+    pub webdav_read: ReadState,
+    /// A folders hydrate committed the rows and the custody read is owed: the
+    /// read runs as its own op after the rows are painted
+    /// ([`crate::settings::take_folders_custody_op`]), so the toggle shows
+    /// "still loading" while it is out (`folders.md` § Errors & edge cases,
+    /// *Own-tier and mail gates*) rather than the page waiting on it.
+    pub custody_read_owed: bool,
+    /// Where the tier read behind [`Self::own_tiers`] stands — the paywall
+    /// select's answer is `own_tiers_possibility(own_tiers_read, …)`.
+    pub own_tiers_read: ReadState,
     /// The owner-side "Shared with" roster for the ONE expanded row —
     /// `fauna.folders.members.list_actors` as returned, **unfiltered**. The
     /// `role == "member"` filter is applied at render through the single shared
@@ -416,31 +429,167 @@ fn channel_id_of(mls_group_id: Option<String>) -> Result<Option<[u8; 32]>, Strin
 
 /// Whether this actor may serve a set over WebDAV — the shared
 /// `owner_can_serve_webdav` ("the account's mail custody holds an MSEK"), read
-/// through the session's account-store handle. No handle yet, or a failed
-/// read, answers `false`, the fail-safe direction: withholding the control is
-/// recoverable, offering one whose flip commits a nest flag and then fails is
-/// not (the page re-reads on its next hydrate).
+/// through the session's account-store handle, with where that read stands:
+/// no handle yet is `Pending` (nothing has been read), a failed read `Failed`
+/// — and an answered read with no MSEK is the connect-time mint in flight,
+/// the same wait (`fauna_client_folders::webdav_provision::webdav_serve_possibility`). The
+/// bool is `false` whenever the read did not answer, so nothing reads it as a
+/// yes; the toggle is painted from the possibility, never the bool alone.
 pub(super) async fn load_can_serve_webdav(
     store: Option<fauna_sync_engine::account_runtime::AccountStoreHandle>,
-) -> bool {
+) -> (ReadState, bool) {
     let Some(handle) = store else {
-        return false;
+        return (ReadState::Pending, false);
     };
-    fauna_client_folders::webdav_provision::owner_can_serve_webdav(&handle)
-        .await
-        .unwrap_or(false)
+    match fauna_client_folders::webdav_provision::owner_can_serve_webdav(&handle).await {
+        Ok(holds) => (ReadState::Resolved, holds),
+        Err(e) => {
+            tracing::warn!(target: "fauna_tui", "folders: mail custody read failed: {e}");
+            (ReadState::Failed, false)
+        }
+    }
 }
 
 /// The creator's own subscription tier names, ascending by rank — the
-/// `folder-paywall-tier-select` option set. Fail-safe empty (a failed read
-/// renders the select disabled with the "create a tier first" hint rather than
-/// offering tiers that may not exist).
-pub(super) async fn load_own_tiers(nest: std::sync::Arc<fauna_client::NestClient>) -> Vec<String> {
-    fauna_client_subscriptions::SubscriptionsClient::new(nest)
+/// `folder-paywall-tier-select` option set — with where the read stands. A
+/// failed read is `Failed` with no names: the select is painted from
+/// `fauna_client_subscriptions::own_tiers::own_tiers_possibility`, which says
+/// the read failed rather than "create a tier first".
+pub(super) async fn load_own_tiers(
+    nest: std::sync::Arc<fauna_client::NestClient>,
+) -> (ReadState, Vec<String>) {
+    match fauna_client_subscriptions::SubscriptionsClient::new(nest)
         .tiers_list()
         .await
-        .map(|tiers| tiers.into_iter().map(|t| t.name).collect())
-        .unwrap_or_default()
+    {
+        Ok(tiers) => (
+            ReadState::Resolved,
+            tiers.into_iter().map(|t| t.name).collect(),
+        ),
+        Err(e) => {
+            tracing::warn!(target: "fauna_tui", "folders: own tiers read failed: {e}");
+            (ReadState::Failed, Vec::new())
+        }
+    }
+}
+
+/// `folder-webdav-toggle`'s answer — the shared
+/// `webdav_serve_possibility` over the page's custody read.
+pub(crate) fn webdav_possibility(ui: &FoldersUiState) -> Possibility {
+    fauna_client_folders::webdav_provision::webdav_serve_possibility(
+        ui.webdav_read,
+        ui.can_serve_webdav,
+    )
+}
+
+/// `folder-add-button`'s answer — the shared
+/// `fauna_folders_machine::possibility::folder_add_possibility` over whether
+/// the devices machine exists. tui builds the machine synchronously in
+/// `DevicesState::new`, so it records no failed build and none is claimed
+/// here; the paint and the press both ask this one answer.
+pub(crate) fn folder_add_possibility(devices: &super::devices::DevicesState) -> Possibility {
+    fauna_folders_machine::possibility::folder_add_possibility(devices.machine.is_some())
+}
+
+/// `folder-destination-attach-button`'s answer for row `name` — the shared
+/// `folder_destination_attach_button_possibility` over the row's destination
+/// read and the staged pick. The paint and the press both ask it.
+pub(crate) fn destination_attach_button_possibility(
+    ui: &FoldersUiState,
+    name: &str,
+) -> Possibility {
+    fauna_client_config::folder_destination_attach_button_possibility(
+        destination_read(ui, name),
+        &ui.destination_places,
+        &ui.destination_attach_selection,
+    )
+}
+
+/// `folder-member-remove-button`'s answer — the shared answer over the
+/// roster's channel id. The paint and the press both ask it.
+pub(crate) fn member_remove_possibility(ui: &FoldersUiState) -> Possibility {
+    fauna_folders_machine::possibility::folder_member_remove_possibility(
+        ui.roster_channel_id.as_deref(),
+    )
+}
+
+/// `folder-leave-button`'s answer for a member row — the shared answer over
+/// the row's MLS group id. The paint and the press both ask it.
+pub(crate) fn leave_possibility(fs: &FolderSummary) -> Possibility {
+    fauna_folders_machine::possibility::folder_leave_possibility(fs.mls_group_id.as_deref())
+}
+
+/// `folder-paywall-tier-select`'s answer — the shared own-tier answer over
+/// the page's tier read.
+pub(crate) fn paywall_possibility(ui: &FoldersUiState) -> Possibility {
+    fauna_client_subscriptions::own_tiers::own_tiers_possibility(
+        ui.own_tiers_read,
+        ui.own_tiers.len(),
+        fauna_client_subscriptions::own_tiers::OwnTierUse::Paywall,
+    )
+}
+
+/// The unblocking step a folder row's gate names — the step functions the
+/// shared crates answer beside each gate's possibility
+/// (`docs/goal/ui/README.md` § Offer only what is possible, rule 3; the ruling
+/// is `docs/goal/ui/folders.md` § Errors & edge cases, *Own-tier and mail
+/// gates*). Carried by [`crate::element::Gesture::FoldersStep`], which crosses
+/// pages like `Gesture::OpenSearchResult`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderStep {
+    /// `folder-paywall-step` → the own profile's Tiers tab.
+    Paywall(fauna_client_subscriptions::own_tiers::OwnTierStep),
+    /// `folder-destination-step` → the Backups page.
+    Destination(fauna_client_config::FolderDestinationStep),
+}
+
+/// `folder-paywall-tier-select`'s step, from the same read as
+/// [`paywall_possibility`].
+pub(crate) fn paywall_step(ui: &FoldersUiState) -> Option<FolderStep> {
+    fauna_client_subscriptions::own_tiers::own_tiers_step(ui.own_tiers_read, ui.own_tiers.len())
+        .map(FolderStep::Paywall)
+}
+
+/// The expanded row `name`'s destination read: answered exactly when the
+/// fresh guard names this row (a failed or not-yet-run read leaves it unset,
+/// so it never reads as "no destination").
+fn destination_read(ui: &FoldersUiState, name: &str) -> ReadState {
+    if ui.destination_places_for.as_deref() == Some(name) {
+        ReadState::Resolved
+    } else {
+        ReadState::Pending
+    }
+}
+
+/// The attach pair's answer for row `name` — the shared
+/// `folder_destination_attach_possibility` over the row's destination read.
+pub(crate) fn destination_attach_possibility(ui: &FoldersUiState, name: &str) -> Possibility {
+    fauna_client_config::folder_destination_attach_possibility(
+        destination_read(ui, name),
+        &ui.destination_places,
+    )
+}
+
+/// The attach pair's step for row `name`, from the same inputs.
+pub(crate) fn destination_step(ui: &FoldersUiState, name: &str) -> Option<FolderStep> {
+    fauna_client_config::folder_destination_step(destination_read(ui, name), &ui.destination_places)
+        .map(FolderStep::Destination)
+}
+
+/// Press a folder row's step button: go to the place the reason's step is
+/// taken — the own profile on its Tiers tab, or the Backups page (whose nav
+/// edge re-reads its destination list).
+pub fn go_to_step(app: &mut crate::app::App, step: FolderStep) -> Option<crate::app::PageOp> {
+    use crate::{app::PageOp, pages::Page};
+    match step {
+        FolderStep::Paywall(fauna_client_subscriptions::own_tiers::OwnTierStep::CreateTier) => {
+            let _ = app.apply(Page::Profile);
+            crate::profile::apply_local(app, crate::profile::Action::ShowTiers).map(PageOp::Profile)
+        }
+        FolderStep::Destination(fauna_client_config::FolderDestinationStep::EnrolDestination) => {
+            app.apply(Page::Backups)
+        }
+    }
 }
 
 /// Set a folder's audience — the phase-4 keyless `folders.update` setter.
@@ -1139,12 +1288,15 @@ pub(super) fn folders_elements(
         .labelled(t::DEFAULT_CONFLICT_POLICY),
     );
 
-    els.push(Element::gesture_button(
-        ids::FOLDER_ADD_BUTTON,
-        t::ADD_FOLDER,
-        true,
-        Gesture::Settings(Action::OpenFolderWizard),
-    ));
+    els.push(
+        Element::gesture_button(
+            ids::FOLDER_ADD_BUTTON,
+            t::ADD_FOLDER,
+            true,
+            Gesture::Settings(Action::OpenFolderWizard),
+        )
+        .possible(folder_add_possibility(&state.devices)),
+    );
 
     // The recipient-side "Shared with you" knock list — a page-level section
     // above the set list, not a per-row surface (`ui/folders.md:168`). Only a
@@ -1356,21 +1508,21 @@ fn folder_row_elements(
             t::shared_by(&fs.owner_display)
         };
         els.push(Element::label(ids::FOLDER_SHARED_BADGE, badge).within(ids::FOLDER_ROW, i));
-        // No group id ⇒ nothing to address the leave by; withhold the affordance
-        // rather than offer one that cannot work (a member row always carries
-        // one, so this is belt-and-braces). The gesture carries only the row
-        // index and re-resolves the id off the snapshot, keeping `Action` cheap.
-        if fs.mls_group_id.is_some() {
-            els.push(
-                Element::gesture_button(
-                    ids::FOLDER_LEAVE_BUTTON,
-                    common::LEAVE,
-                    true,
-                    Gesture::Settings(Action::LeaveFolderShare(i)),
-                )
-                .within(ids::FOLDER_ROW, i),
-            );
-        }
+        // No group id ⇒ nothing to address the leave by; the shared answer is
+        // absent then and the seam drops the affordance rather than offer one
+        // that cannot work (a member row always carries one, so this is
+        // belt-and-braces). The gesture carries only the row index and
+        // re-resolves the id off the snapshot, keeping `Action` cheap.
+        els.push(
+            Element::gesture_button(
+                ids::FOLDER_LEAVE_BUTTON,
+                common::LEAVE,
+                true,
+                Gesture::Settings(Action::LeaveFolderShare(i)),
+            )
+            .possible(leave_possibility(fs))
+            .within(ids::FOLDER_ROW, i),
+        );
     }
 
     // ── Exclusive editing's status line, on the row HEADER ──
@@ -1634,9 +1786,25 @@ fn folder_row_elements(
             // only — coverage is owner-plane state, and the resolver behind
             // the load already refuses a member row. The reserved rails never
             // appear here: the folder list itself excludes `__` sets. The
-            // fresh guard mirrors `device_places_for`, and the section is
-            // absent entirely while the owner has no enrolled destination —
-            // an affordance that cannot work must not paint.
+            // fresh guard mirrors `device_places_for`. While the read has
+            // answered with no enrolled destination the attach pair is absent
+            // and the shared answer's reason paints in its place, beside rule
+            // 3's one-press jump to Backups (`ui/folders.md` § Errors & edge
+            // cases, *Own-tier and mail gates*); an unanswered read paints
+            // nothing here (its failure is the row read's own error).
+            if let Some(step) = destination_step(ui, &fs.name) {
+                let reason = destination_attach_possibility(ui, &fs.name)
+                    .reason()
+                    .map(crate::wizard::localized)
+                    .unwrap_or_default();
+                body.push(Element::label(ids::FOLDER_DESTINATION_HINT, reason));
+                body.push(Element::gesture_button(
+                    ids::FOLDER_DESTINATION_STEP,
+                    t::FOLDER_STEP_OPEN_BACKUPS,
+                    true,
+                    Gesture::FoldersStep(step),
+                ));
+            }
             if ui.destination_places_for.as_deref() == Some(fs.name.as_str())
                 && !ui.destination_places.is_empty()
             {
@@ -1689,12 +1857,15 @@ fn folder_row_elements(
                         .display_value(display)
                         .labelled(t::FOLDER_DESTINATION_ATTACH_LABEL),
                     );
-                    body.push(Element::gesture_button(
-                        ids::FOLDER_DESTINATION_ATTACH_BUTTON,
-                        t::FOLDER_DESTINATION_ATTACH,
-                        !selection.is_empty(),
-                        Gesture::Settings(Action::AttachFolderDestination { row: i }),
-                    ));
+                    body.push(
+                        Element::gesture_button(
+                            ids::FOLDER_DESTINATION_ATTACH_BUTTON,
+                            t::FOLDER_DESTINATION_ATTACH,
+                            true,
+                            Gesture::Settings(Action::AttachFolderDestination { row: i }),
+                        )
+                        .possible(destination_attach_button_possibility(ui, &fs.name)),
+                    );
                 }
             }
             body.push(Element::gesture_button(
@@ -1821,16 +1992,21 @@ fn folder_row_elements(
             // rail is never listed here, and the nest refuses serving one —
             // `webdav-server.md` § What the namespace is), in the expanded
             // body (linux's `BuildWebdavToggleRow` placement; the shared e2e
-            // helper reads it on the expanded row). DISABLED, with a "set up
-            // mail first" hint in place of the usual one, while the actor holds
-            // no MSEK — see `FoldersUiState::can_serve_webdav` for why that is
-            // a gate and not a message. `ui/folders.md:59`.
+            // helper reads it on the expanded row). DISABLED, with the
+            // reason in place of the usual hint, while the actor holds no MSEK
+            // — see `FoldersUiState::can_serve_webdav` for why that is a gate
+            // and not a message. `ui/folders.md:59`.
             if !is_member {
-                let hint = if ui.can_serve_webdav {
-                    t::SERVE_WEBDAV_HINT
-                } else {
-                    t::SERVE_WEBDAV_NEEDS_MAIL
-                };
+                // Painted from the shared answer: a custody read that has not
+                // answered — or answered no MSEK, the connect-time mint in
+                // flight — says still loading, a failed one says so
+                // (`ui/folders.md` § Errors & edge cases, *Own-tier and mail
+                // gates*).
+                let answer = webdav_possibility(ui);
+                let hint = answer
+                    .reason()
+                    .map(crate::wizard::localized)
+                    .unwrap_or_else(|| t::SERVE_WEBDAV_HINT.to_string());
                 body.push(
                     Element::checkbox_gesture(
                         ids::FOLDER_WEBDAV_TOGGLE,
@@ -1838,8 +2014,8 @@ fn folder_row_elements(
                         fs.webdav_enabled,
                         Gesture::Settings(Action::ToggleFolderWebdav(i)),
                     )
-                    .enabled(ui.can_serve_webdav)
-                    .labelled(hint)
+                    .possible(answer)
+                    .labelled(hint.clone())
                     .attr("state", if fs.webdav_enabled { "on" } else { "off" }),
                 );
                 // A checkbox's `label` is driver-visible only (the paint is
@@ -1864,6 +2040,11 @@ fn folder_row_elements(
                     options.push(String::new());
                 }
                 options.extend(ui.own_tiers.iter().cloned());
+                // The shared own-tier answer: loading and a failed read are
+                // told apart from "no tier" (`ui/folders.md` § Errors & edge
+                // cases, *Own-tier and mail gates*).
+                let answer = paywall_possibility(ui);
+                let reason = answer.reason().map(crate::wizard::localized);
                 body.push(
                     Element::select(
                         ids::FOLDER_PAYWALL_TIER_SELECT,
@@ -1871,21 +2052,27 @@ fn folder_row_elements(
                         SelectTarget::FolderPaywallTier { row: i },
                         options,
                     )
-                    .enabled(!ui.own_tiers.is_empty())
-                    .labelled(if ui.own_tiers.is_empty() {
-                        t::PAYWALL_TIER_NEEDS_TIER
-                    } else {
-                        t::PAYWALL_TIER
-                    }),
+                    .possible(answer)
+                    .labelled(
+                        reason
+                            .clone()
+                            .unwrap_or_else(|| t::PAYWALL_TIER.to_string()),
+                    ),
                 );
                 // As the website hint above: a select's `label` is
-                // driver-visible only, so the create-a-tier-first hint ALSO
-                // paints as the adjacent line `folder-paywall-hint` names —
-                // present exactly while the select is disabled for want of a tier.
-                if ui.own_tiers.is_empty() {
-                    body.push(Element::label(
-                        ids::FOLDER_PAYWALL_HINT,
-                        t::PAYWALL_TIER_NEEDS_TIER,
+                // driver-visible only, so the blocked reason ALSO paints as
+                // the adjacent line `folder-paywall-hint` names — present
+                // exactly while the select is blocked.
+                if let Some(reason) = reason {
+                    body.push(Element::label(ids::FOLDER_PAYWALL_HINT, reason));
+                }
+                // Rule 3's jump to where a tier is created.
+                if let Some(step) = paywall_step(ui) {
+                    body.push(Element::gesture_button(
+                        ids::FOLDER_PAYWALL_STEP,
+                        t::FOLDER_STEP_OPEN_TIERS,
+                        true,
+                        Gesture::FoldersStep(step),
                     ));
                 }
             }
@@ -2014,18 +2201,24 @@ fn offline_share_elements(state: &crate::offline_share::OfflineShareState) -> Ve
     }
 
     match view.panel {
-        OfflineSharePanel::Initiate => els.push(Element::gesture_button(
-            ids::OFFLINE_SHARE_BEGIN_BUTTON,
-            fs_strings::OFFLINE_SHARE_BEGIN,
-            view.can_begin(),
-            Gesture::Settings(Action::BeginOfflineShare),
-        )),
-        OfflineSharePanel::Receive => els.push(Element::gesture_button(
-            ids::OFFLINE_RECEIVE_EXPECT_BUTTON,
-            fs_strings::OFFLINE_SHARE_EXPECT,
-            view.can_expect(),
-            Gesture::Settings(Action::ExpectOfflineShare),
-        )),
+        OfflineSharePanel::Initiate => els.push(
+            Element::gesture_button(
+                ids::OFFLINE_SHARE_BEGIN_BUTTON,
+                fs_strings::OFFLINE_SHARE_BEGIN,
+                view.begin_possibility().is_possible(),
+                Gesture::Settings(Action::BeginOfflineShare),
+            )
+            .possible(view.begin_possibility()),
+        ),
+        OfflineSharePanel::Receive => els.push(
+            Element::gesture_button(
+                ids::OFFLINE_RECEIVE_EXPECT_BUTTON,
+                fs_strings::OFFLINE_SHARE_EXPECT,
+                view.expect_possibility().is_possible(),
+                Gesture::Settings(Action::ExpectOfflineShare),
+            )
+            .possible(view.expect_possibility()),
+        ),
         // `shows_entry_buttons()` already returned for the closed panel.
         OfflineSharePanel::Closed => {}
     }
@@ -2606,15 +2799,18 @@ fn shared_with_elements(fs: &FolderSummary, i: usize, ui: &FoldersUiState) -> Ve
         // the writer can change for the people outside the set — and stacked
         // with the warning above rather than replacing it.
         item.extend(published_warning(&access));
-        item.push(Element::gesture_button(
-            ids::FOLDER_MEMBER_REMOVE_BUTTON,
-            t::REMOVE_MEMBER,
-            // No channel id ⇒ the set cannot be addressed for an evict; render
-            // the button inert rather than let a click fail (linux's own
-            // `set_sensitive(false)` arm).
-            ui.roster_channel_id.is_some(),
-            Gesture::Settings(Action::RemoveFolderMember { row: i, member: j }),
-        ));
+        // No channel id ⇒ the set cannot be addressed for an evict; the shared
+        // answer disables the button with its reason rather than let a click
+        // fail (linux's own `set_sensitive(false)` arm).
+        item.push(
+            Element::gesture_button(
+                ids::FOLDER_MEMBER_REMOVE_BUTTON,
+                t::REMOVE_MEMBER,
+                true,
+                Gesture::Settings(Action::RemoveFolderMember { row: i, member: j }),
+            )
+            .possible(member_remove_possibility(ui)),
+        );
         els.push(Element::label(
             ids::FOLDER_MEMBER_ITEM,
             fauna_core::format::account_display_label(Some(&m.handle), &m.actor_id),
@@ -2964,26 +3160,41 @@ fn wizard_elements(wizard: &FolderWizardSnapshot) -> Vec<Element> {
                 Action::WizardConfirmPublic,
             )));
         }
-        els.push(Element::gesture_button(
-            ids::WIZARD_CREATE_BUTTON,
-            t::wizard::CREATE,
-            wizard.review.create_enabled && !armed,
-            Gesture::Settings(Action::WizardCreate),
-        ));
+        // Painted from the machine's answer, reason and all (`ui/folders.md`
+        // § Errors & edge cases, *Own-tier and mail gates*); the armed confirm
+        // is one of its reasons, so the page keeps no flag of its own.
+        els.push(
+            Element::gesture_button(
+                ids::WIZARD_CREATE_BUTTON,
+                t::wizard::CREATE,
+                true,
+                Gesture::Settings(Action::WizardCreate),
+            )
+            .possible(wizard_create_possibility(wizard)),
+        );
     } else {
-        let continue_enabled = match wizard.step {
-            FolderWizardStep::Name => wizard.name.continue_enabled,
-            FolderWizardStep::Devices => wizard.device_places.continue_enabled,
-            FolderWizardStep::Review | FolderWizardStep::Done => false,
-        };
-        els.push(Element::gesture_button(
-            ids::WIZARD_NEXT_BUTTON,
-            t::wizard::NEXT,
-            continue_enabled,
-            Gesture::Settings(Action::WizardNext),
-        ));
+        els.push(
+            Element::gesture_button(
+                ids::WIZARD_NEXT_BUTTON,
+                t::wizard::NEXT,
+                true,
+                Gesture::Settings(Action::WizardNext),
+            )
+            .possible(wizard_next_possibility(wizard)),
+        );
     }
     els
+}
+
+/// `wizard-next-button`'s answer on the current step — the folders machine's
+/// shared step dispatch (absent past the last step that has one).
+pub(crate) fn wizard_next_possibility(wizard: &FolderWizardSnapshot) -> Possibility {
+    fauna_folders_machine::possibility::wizard_next_possibility(wizard)
+}
+
+/// `wizard-create-button`'s answer — the folders machine's shared predicate.
+pub(crate) fn wizard_create_possibility(wizard: &FolderWizardSnapshot) -> Possibility {
+    fauna_folders_machine::possibility::wizard_create_possibility(wizard)
 }
 
 /// Step 1 — the folder's name, and nothing else. The mode radios
@@ -3004,8 +3215,9 @@ fn name_elements(wizard: &FolderWizardSnapshot) -> Vec<Element> {
     // name (folders.md § Create wizard step 1), and a greyed-out Next with
     // zero on-screen signal why was a live-user "unknowable" report. One
     // line, only while the gate is actually closed.
-    if !nm.continue_enabled {
-        els.push(Element::chrome(t::wizard::NAME_REQUIRED));
+    if let Some(reason) = fauna_folders_machine::possibility::name_continue_possibility(nm).reason()
+    {
+        els.push(Element::chrome(crate::wizard::localized(reason)));
     }
     // Who can see the new folder — a field of this step, never a step of its
     // own (`ui/folders.md` § Audience and website serving → *Born public*,
@@ -3190,6 +3402,32 @@ fn nest_place_on_screen(ui: &FoldersUiState) -> fauna_folders_machine::NestPlace
     }
 }
 
+/// The expanded row's index in a refreshed snapshot: the same folder's place in
+/// `new`, never the place it held in `old`.
+///
+/// `FoldersUiState::expanded` indexes `snapshot.folders`, and a refresh can
+/// reorder that list under it: the nest lists an owner's folders by their
+/// stored name, and a sealed set's stored name is empty while a public one's is
+/// its plaintext, so making a folder public moves it. A bare index then names
+/// another folder, and every gesture of the open body (the website toggle, the
+/// audience select, delete) acts on THAT folder (0.1.7 red 45). So the row
+/// follows its folder, matched on the nest row id, name and role; a folder gone
+/// from `new` closes the row, and with no earlier reading the index stands.
+/// The Devices page keys its armed member card by id across a reshaping
+/// snapshot for the same reason.
+pub(super) fn follow_expanded_row(
+    old: Option<&[FolderSummary]>,
+    new: &[FolderSummary],
+    expanded: Option<usize>,
+) -> Option<usize> {
+    let i = expanded?;
+    let Some(was) = old.and_then(|rows| rows.get(i)) else {
+        return Some(i);
+    };
+    new.iter()
+        .position(|fs| fs.id == was.id && fs.name == was.name && fs.role == was.role)
+}
+
 /// A refreshed snapshot's re-seed of the nest-place editor — skipped while the
 /// user has staged edits there that `folder-nest-save-button` has not sent.
 ///
@@ -3272,6 +3510,41 @@ mod tests {
         }
     }
 
+    fn folder_id(id: i64, name: &str) -> FolderSummary {
+        FolderSummary {
+            id,
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// **The open row stays on its folder across a snapshot that reorders the
+    /// list.** The nest lists an owner's folders by their stored name, and a
+    /// sealed set's stored name is empty while a public one's is its plaintext,
+    /// so making a folder public moves it. The expanded row was a bare index:
+    /// after the move it named the next folder, and the website toggle beneath
+    /// it flipped THAT folder (the 0.1.7 candidate reading's red 45 — the
+    /// journey before had left a website folder right after the new one).
+    #[test]
+    fn the_expanded_row_follows_its_folder_across_a_reordering_snapshot() {
+        let before = [folder_id(7, "website-a"), folder_id(9, "site-browse-b")];
+        let after = [folder_id(9, "site-browse-b"), folder_id(7, "website-a")];
+        assert_eq!(follow_expanded_row(Some(&before), &after, Some(1)), Some(0));
+        assert_eq!(follow_expanded_row(Some(&before), &after, Some(0)), Some(1));
+    }
+
+    /// A folder gone from the new snapshot closes the row rather than opening
+    /// whichever folder took its place; with no earlier snapshot there is
+    /// nothing to follow, so the index stands.
+    #[test]
+    fn the_expanded_row_closes_when_its_folder_leaves_and_stands_without_a_reading() {
+        let before = [folder_id(7, "a"), folder_id(9, "b")];
+        let after = [folder_id(7, "a")];
+        assert_eq!(follow_expanded_row(Some(&before), &after, Some(1)), None);
+        assert_eq!(follow_expanded_row(None, &after, Some(0)), Some(0));
+        assert_eq!(follow_expanded_row(Some(&before), &after, None), None);
+    }
+
     /// A folder with its website toggle ON — what the paywall row keys on
     /// (never the retired `mode = "web"` spelling).
     fn website_folder(name: &str) -> FolderSummary {
@@ -3282,6 +3555,13 @@ mod tests {
 
     fn el<'a>(els: &'a [Element], id: &str) -> Option<&'a Element> {
         els.iter().find(|e| e.id == id)
+    }
+
+    /// Whether the page offers `e` enabled once the possibility seam has
+    /// applied its declared answer (`App::apply_possibility_seam`): the page's
+    /// own `enabled` and its `Element::possible` answer both.
+    fn live(e: &Element) -> bool {
+        e.enabled && e.possibility.as_ref().is_none_or(|p| p.is_possible())
     }
 
     /// A `Role::Select`'s offered option values (there is no accessor — every
@@ -3931,6 +4211,7 @@ mod tests {
     #[test]
     fn webdav_toggle_paints_on_every_expanded_owner_row() {
         let mut state = empty_state();
+        state.folders.webdav_read = ReadState::Resolved;
         state.folders.can_serve_webdav = true;
         state.devices.snapshot = Some(snapshot_with_folders(vec![
             folder("photos"),
@@ -3942,7 +4223,7 @@ mod tests {
         state.folders.expanded = Some(0);
         let els = folders_elements(&state, &[]);
         let toggle = el(&els, "folder-webdav-toggle").expect("an owner row paints the toggle");
-        assert!(toggle.enabled, "an MSEK-holding actor may flip it");
+        assert!(live(toggle), "an MSEK-holding actor may flip it");
         assert_eq!(
             toggle.path,
             vec![("folder-row".to_string(), 0)],
@@ -3957,20 +4238,50 @@ mod tests {
     /// ⚠ The capability gate, not a hint: an actor with no MSEK still SEES the
     /// toggle but cannot fire it. `serve_set` commits the nest's `webdav_enabled`
     /// flag before it provisions the keys blob, so an enabled-but-doomed toggle
-    /// would leave the set served-but-blobless (`ui/folders.md:59`).
+    /// would leave the set served-but-blobless (`ui/folders.md:59`). Every
+    /// account mints its key at first connect, so an answered read with no key
+    /// is that mint in flight — the toggle says still loading, the same as an
+    /// unanswered read, a failed read says so, and no step is named
+    /// (`ui/folders.md` § Errors & edge cases, *Own-tier and mail gates*).
     #[test]
-    fn webdav_toggle_is_disabled_with_a_mail_hint_without_an_msek() {
+    fn webdav_toggle_without_a_key_waits_and_names_no_step() {
+        for (read, want) in [
+            (ReadState::Resolved, common::STILL_LOADING),
+            (ReadState::Pending, common::STILL_LOADING),
+            (ReadState::Failed, common::LOAD_FAILED),
+        ] {
+            let mut state = empty_state();
+            state.folders.webdav_read = read;
+            state.folders.can_serve_webdav = false;
+            state.folders.expanded = Some(0);
+            state.devices.snapshot = Some(snapshot_with_folders(vec![folder("photos")]));
+            let els = folders_elements(&state, &[]);
+            let toggle = el(&els, "folder-webdav-toggle").expect("still painted");
+            assert!(!live(toggle), "{read:?}: no MSEK ⇒ not actionable");
+            assert_eq!(toggle.label.as_deref(), Some(want), "{read:?}");
+            assert!(
+                els.iter()
+                    .all(|e| !matches!(e.gesture(), Some(Gesture::FoldersStep(_)))),
+                "{read:?}: the WebDAV toggle names no step"
+            );
+        }
+    }
+
+    /// The press asks the toggle's own answer (rule 6): a blocked toggle is
+    /// refused with its reason and sends nothing.
+    #[test]
+    fn a_blocked_webdav_press_is_refused_with_its_reason() {
         let mut state = empty_state();
-        state.folders.can_serve_webdav = false;
-        state.folders.expanded = Some(0);
-        state.devices.snapshot = Some(snapshot_with_folders(vec![folder("photos")]));
-        let els = folders_elements(&state, &[]);
-        let toggle = el(&els, "folder-webdav-toggle").expect("still painted");
-        assert!(
-            !toggle.enabled,
-            "no MSEK ⇒ the toggle must not be actionable"
+        state.folders.webdav_read = ReadState::Pending;
+        assert_eq!(
+            webdav_possibility(&state.folders)
+                .reason()
+                .map(|r| r.key.as_str()),
+            Some("common.still_loading")
         );
-        assert_eq!(toggle.label.as_deref(), Some(t::SERVE_WEBDAV_NEEDS_MAIL));
+        state.folders.webdav_read = ReadState::Resolved;
+        state.folders.can_serve_webdav = true;
+        assert!(webdav_possibility(&state.folders).is_possible());
     }
 
     /// `folder-paywall-tier-select` is website-enabled-only — the structural sibling of
@@ -3978,16 +4289,21 @@ mod tests {
     #[test]
     fn paywall_select_paints_only_on_an_expanded_website_row_with_the_owners_tiers() {
         let mut state = empty_state();
+        state.folders.own_tiers_read = ReadState::Resolved;
         state.folders.own_tiers = vec!["gold".into(), "silver".into()];
         state.folders.expanded = Some(0);
         state.devices.snapshot = Some(snapshot_with_folders(vec![website_folder("site")]));
         let els = folders_elements(&state, &[]);
         let sel = el(&els, "folder-paywall-tier-select").expect("website row paints the select");
-        assert!(sel.enabled);
+        assert!(live(sel));
         assert_eq!(sel.path, vec![("folder-row".to_string(), 0)]);
         assert!(
             el(&els, "folder-paywall-hint").is_none(),
             "the create-a-tier-first line is present only while the select is disabled"
+        );
+        assert!(
+            el(&els, "folder-paywall-step").is_none(),
+            "no step when possible"
         );
         // Still public ⇒ the "Not paywalled" placeholder is offered first.
         assert_eq!(
@@ -4006,17 +4322,53 @@ mod tests {
     fn paywall_select_is_disabled_without_any_own_tier() {
         let mut state = empty_state();
         assert!(state.folders.own_tiers.is_empty());
+        state.folders.own_tiers_read = ReadState::Resolved;
         state.folders.expanded = Some(0);
         state.devices.snapshot = Some(snapshot_with_folders(vec![website_folder("site")]));
         let els = folders_elements(&state, &[]);
         let sel = el(&els, "folder-paywall-tier-select").expect("still painted");
-        assert!(!sel.enabled);
+        assert!(!live(sel));
         assert_eq!(sel.label.as_deref(), Some(t::PAYWALL_TIER_NEEDS_TIER));
         // A select's `label` is driver-visible only, so the hint ALSO paints as
         // the adjacent line `folder-paywall-hint` names.
         let hint = el(&els, "folder-paywall-hint").expect("the hint paints by id");
         assert_eq!(hint.text, t::PAYWALL_TIER_NEEDS_TIER);
         assert_eq!(hint.path, vec![("folder-row".to_string(), 0)]);
+        // Rule 3: the tier is created one press away.
+        let step = el(&els, "folder-paywall-step").expect("the tiers jump paints");
+        assert!(step.enabled);
+        assert_eq!(step.text, t::FOLDER_STEP_OPEN_TIERS);
+        assert_eq!(step.path, vec![("folder-row".to_string(), 0)]);
+        assert!(matches!(
+            step.gesture(),
+            Some(Gesture::FoldersStep(FolderStep::Paywall(_)))
+        ));
+    }
+
+    /// A tier read that has not answered, or failed, is not "no tier": the
+    /// select and its hint line say what is true (`ui/folders.md` § Errors &
+    /// edge cases, *Own-tier and mail gates*).
+    #[test]
+    fn an_unanswered_or_failed_tier_read_never_says_create_a_tier() {
+        for (read, want) in [
+            (ReadState::Pending, common::STILL_LOADING),
+            (ReadState::Failed, common::LOAD_FAILED),
+        ] {
+            let mut state = empty_state();
+            state.folders.own_tiers_read = read;
+            state.folders.expanded = Some(0);
+            state.devices.snapshot = Some(snapshot_with_folders(vec![website_folder("site")]));
+            let els = folders_elements(&state, &[]);
+            let sel = el(&els, "folder-paywall-tier-select").expect("still painted");
+            assert!(!live(sel), "{read:?}");
+            assert_eq!(sel.label.as_deref(), Some(want), "{read:?}");
+            assert_eq!(
+                el(&els, "folder-paywall-hint").unwrap().text,
+                want,
+                "{read:?}"
+            );
+            assert!(el(&els, "folder-paywall-step").is_none(), "{read:?}");
+        }
     }
 
     /// v1 is SET-ONLY: once paywalled, the "Not paywalled" placeholder is gone, so
@@ -4025,6 +4377,7 @@ mod tests {
     #[test]
     fn an_already_paywalled_set_offers_no_public_placeholder() {
         let mut state = empty_state();
+        state.folders.own_tiers_read = ReadState::Resolved;
         state.folders.own_tiers = vec!["gold".into()];
         state.folders.expanded = Some(0);
         let mut fs = website_folder("site");
@@ -5010,7 +5363,15 @@ mod tests {
         // Back is hidden on the first step; Next is present, disabled (empty name).
         assert!(el(&els, "wizard-back-button").is_none());
         let next = el(&els, "wizard-next-button").unwrap();
-        assert!(!next.enabled);
+        assert!(!live(next));
+        // …with its reason, the machine's shared answer (rule 6).
+        assert_eq!(
+            next.possibility
+                .as_ref()
+                .and_then(|p| p.reason())
+                .map(|r| r.key.as_str()),
+            Some(fauna_folders_machine::possibility::NAME_REQUIRED)
+        );
     }
 
     /// Born public, ruling 1: the Name step carries who can see the folder —
@@ -5103,7 +5464,16 @@ mod tests {
             confirm.gesture(),
             Some(Gesture::Settings(Action::WizardConfirmPublic))
         ));
-        assert!(!el(&els, "wizard-create-button").unwrap().enabled);
+        let create = el(&els, "wizard-create-button").unwrap();
+        assert!(!live(create));
+        assert_eq!(
+            create
+                .possibility
+                .as_ref()
+                .and_then(|p| p.reason())
+                .map(|r| r.key.as_str()),
+            Some(fauna_folders_machine::possibility::CONFIRM_PUBLIC_PENDING)
+        );
         // Back is the inline dialog's dismissal (the machine's `back()`).
         assert!(el(&els, "wizard-back-button").unwrap().enabled);
     }
@@ -5639,7 +6009,16 @@ mod tests {
         let mut state = owner_state_with_roster(vec![member("bb", "bob", "member")]);
         state.folders.roster_channel_id = None;
         let els = folders_elements(&state, &[]);
-        assert!(!el(&els, "folder-member-remove-button").unwrap().enabled);
+        let button = el(&els, "folder-member-remove-button").unwrap();
+        assert!(!button.offered());
+        assert_eq!(
+            button
+                .possibility
+                .as_ref()
+                .and_then(|p| p.reason())
+                .map(|r| r.key.as_str()),
+            Some(fauna_folders_machine::possibility::MEMBER_REMOVE_NO_CHANNEL)
+        );
     }
 
     /// Sharing is OWNER-ONLY (`ui/folders.md:152`) — a member row gets the
@@ -5694,7 +6073,11 @@ mod tests {
         let mut state = empty_state();
         state.devices.snapshot = Some(snapshot_with_folders(vec![fs]));
         let els = folders_elements(&state, &[]);
-        assert!(el(&els, "folder-leave-button").is_none());
+        // The shared answer is absent, so the seam drops the button.
+        assert_eq!(
+            el(&els, "folder-leave-button").and_then(|b| b.possibility.clone()),
+            Some(Possibility::Absent)
+        );
     }
 
     #[test]
@@ -6498,13 +6881,13 @@ mod tests {
         assert_eq!(select.text, "");
         let button = el(&els, "folder-destination-attach-button")
             .expect("the attach button paints beside the select");
-        assert!(!button.enabled, "no pick staged ⇒ disabled");
+        assert!(!button.offered(), "no pick staged ⇒ disabled");
         state.folders.destination_attach_selection = "dest-2".to_string();
         let els = folders_elements(&state, &[]);
         assert!(
             el(&els, "folder-destination-attach-button")
                 .expect("still painted")
-                .enabled,
+                .offered(),
             "a staged pick enables the attach"
         );
 
@@ -6521,11 +6904,12 @@ mod tests {
         assert!(el(&els, "folder-destination-row").is_none());
     }
 
-    /// An owner with NO enrolled destination sees no section at all — an
-    /// affordance that cannot work must not paint (there is nothing to attach
-    /// to; enrolling happens on the Backups page).
+    /// An owner with NO enrolled destination sees no attach pair — an
+    /// affordance that cannot work must not paint — but the reason and rule
+    /// 3's one-press jump to Backups, where one is enrolled (`ui/folders.md`
+    /// § Errors & edge cases, *Own-tier and mail gates*).
     #[test]
-    fn no_enrolled_destination_paints_no_section() {
+    fn no_enrolled_destination_paints_the_reason_and_the_backups_step() {
         let mut state = empty_state();
         state.folders.expanded = Some(0);
         state.devices.snapshot = Some(snapshot_with_folders(vec![folder("docs")]));
@@ -6536,5 +6920,149 @@ mod tests {
         assert!(el(&els, "folder-destination-row").is_none());
         assert!(el(&els, "folder-destination-attach-select").is_none());
         assert!(el(&els, "folder-destination-attach-button").is_none());
+        let hint = el(&els, "folder-destination-hint").expect("the reason paints by id");
+        assert_eq!(hint.text, t::FOLDER_DESTINATION_NEEDS_DESTINATION);
+        assert_eq!(hint.path, vec![("folder-row".to_string(), 0)]);
+        let step = el(&els, "folder-destination-step").expect("the jump paints beside it");
+        assert!(step.enabled);
+        assert_eq!(step.text, t::FOLDER_STEP_OPEN_BACKUPS);
+        assert_eq!(step.path, vec![("folder-row".to_string(), 0)]);
+    }
+
+    /// The destination step is named only by an ANSWERED read: unanswered
+    /// (no read for this row yet, or a failed one — the fresh guard unset or
+    /// naming another row) paints neither the reason nor the jump, and a row
+    /// with a destination left to attach paints the pair, not the step.
+    #[test]
+    fn the_destination_step_waits_for_an_answer_and_leaves_with_a_destination() {
+        let mut state = empty_state();
+        state.folders.expanded = Some(0);
+        state.devices.snapshot = Some(snapshot_with_folders(vec![folder("docs")]));
+        for guard in [None, Some("other".to_string())] {
+            state.folders.destination_places_for = guard.clone();
+            let els = folders_elements(&state, &[]);
+            assert!(el(&els, "folder-destination-hint").is_none(), "{guard:?}");
+            assert!(el(&els, "folder-destination-step").is_none(), "{guard:?}");
+        }
+        state.folders.destination_places_for = Some("docs".to_string());
+        state.folders.destination_places = vec![destination_place("dest-1", "Offsite", false)];
+        let els = folders_elements(&state, &[]);
+        assert!(el(&els, "folder-destination-step").is_none());
+        assert!(el(&els, "folder-destination-hint").is_none());
+        assert!(el(&els, "folder-destination-attach-select").is_some());
+    }
+
+    /// A failed coverage re-read after an attach/detach folds as UNANSWERED,
+    /// never as an empty list — so it can never paint "add a destination
+    /// first" over destinations the owner has.
+    #[test]
+    fn a_failed_destination_re_read_is_unanswered_not_empty() {
+        let mut app = crate::app::tests::authed_app();
+        app.settings.folders.destination_places = vec![destination_place("d", "D", true)];
+        app.settings.folders.destination_places_for = Some("docs".to_string());
+        crate::settings::apply_outcome(
+            &mut app,
+            crate::settings::Outcome::FolderDestinationsLoaded {
+                name: "docs".to_string(),
+                places: None,
+            },
+        );
+        assert_eq!(app.settings.folders.destination_places_for, None);
+        assert_eq!(
+            destination_step(&app.settings.folders, "docs"),
+            None,
+            "an unanswered read names no step"
+        );
+    }
+
+    /// Each blocked gate's jump lands on the page its reason names (rule 3):
+    /// the paywall's on the own profile's Tiers tab, the destination pair's on
+    /// Backups.
+    #[test]
+    fn each_folder_step_lands_on_the_page_its_reason_names() {
+        use crate::pages::Page;
+        let mut app = crate::app::tests::authed_app();
+        app.page = Page::Settings;
+        crate::app::gesture_work(
+            &mut app,
+            Gesture::FoldersStep(FolderStep::Paywall(
+                fauna_client_subscriptions::own_tiers::OwnTierStep::CreateTier,
+            )),
+        );
+        assert_eq!(app.page, Page::Profile);
+        assert!(app.profile.viewing.is_none(), "the person's OWN profile");
+        assert!(matches!(app.profile.tab, crate::profile::Tab::Tiers));
+
+        let mut app = crate::app::tests::authed_app();
+        app.page = Page::Settings;
+        crate::app::gesture_work(
+            &mut app,
+            Gesture::FoldersStep(FolderStep::Destination(
+                fauna_client_config::FolderDestinationStep::EnrolDestination,
+            )),
+        );
+        assert_eq!(app.page, Page::Backups);
+    }
+    /// The follow and share forms' submits answer the shared form predicate
+    /// (`fauna_client_folders::forms`): blocked with a reason while a box is
+    /// empty or the app cannot run the op, never a silent return, and the
+    /// share form stays open with what was typed when it cannot run (apps 6040).
+    #[test]
+    fn follow_and_share_forms_refuse_with_a_reason_and_keep_their_input() {
+        use crate::settings::{Action as SettingsAction, apply_local};
+        let text = |key: &str| fauna_i18n::strings::lookup(key).unwrap().to_string();
+
+        let mut app = crate::app::tests::authed_app();
+        app.settings.folders.follow_open = true;
+        assert!(apply_local(&mut app, SettingsAction::ConfirmFolderFollow).is_none());
+        assert_eq!(
+            app.errors.get(&crate::pages::Page::Settings),
+            Some(&text("folders.follow_handle_required")),
+            "an empty handle box is refused with its reason"
+        );
+
+        app.errors.remove(&crate::pages::Page::Settings);
+        app.settings.folders.follow_handle_input = "alice".into();
+        app.settings.folders.follow_name_input = "Pictures".into();
+        assert!(apply_local(&mut app, SettingsAction::ConfirmFolderFollow).is_none());
+        assert_eq!(
+            app.errors.get(&crate::pages::Page::Settings),
+            Some(&text("folders.follow_not_ready")),
+            "boxes filled but no signed-in machine: blocked, not silent"
+        );
+
+        // Share: a folder is expanded and its form open, a recipient is typed,
+        // but there is no live session.
+        app.errors.remove(&crate::pages::Page::Settings);
+        app.settings.devices.snapshot = Some(snapshot_with_folders(vec![folder("docs")]));
+        app.settings.folders.expanded = Some(0);
+        app.settings.folders.share_open = true;
+        app.settings.folders.share_recipient_input = "bob".into();
+        assert!(apply_local(&mut app, SettingsAction::ConfirmFolderShare).is_none());
+        assert_eq!(
+            app.errors.get(&crate::pages::Page::Settings),
+            Some(&text("folders.share_not_ready"))
+        );
+        assert!(app.settings.folders.share_open, "the form stays open");
+        assert_eq!(
+            app.settings.folders.share_recipient_input, "bob",
+            "what was typed is kept"
+        );
+
+        // The answers the buttons are painted from say the same.
+        assert_eq!(
+            app.settings
+                .folder_share_answer(false)
+                .reason()
+                .map(|r| r.key.as_str()),
+            Some("folders.share_not_ready")
+        );
+        assert_eq!(
+            app.settings
+                .folder_follow_answer()
+                .reason()
+                .map(|r| r.key.as_str()),
+            Some("folders.follow_not_ready")
+        );
     }
 }

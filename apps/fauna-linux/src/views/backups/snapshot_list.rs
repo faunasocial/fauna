@@ -21,9 +21,8 @@ use fauna_ui_ids as ids;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use fauna_backups_machine::{
-    BackupOp, BackupsMachine, BackupsSnapshot, PolicyState, SnapshotRow, SnapshotState,
-};
+use fauna_backups_machine::{BackupOp, BackupsMachine, BackupsSnapshot, PolicyState, SnapshotRow};
+use fauna_core::possibility::Possibility;
 
 use crate::client::FaunaClient;
 use crate::i18n::strings::backups as backups_strings;
@@ -63,6 +62,9 @@ pub struct SnapshotPaneHandles {
     /// (`hard_floor_breach`) leaves the row, the modal, and the typed inputs
     /// exactly where the user left them, with the reason on `error-message`.
     immediate_delete_target: Rc<Cell<Option<i64>>>,
+    /// The page's one `error-message`, where a press refused past the paint
+    /// says why (`ui/README.md` § Offer only what is possible, rule 7).
+    error_label: gtk::Label,
 }
 
 /// Build the snapshot list pane: header (selector + the three set-scoped
@@ -75,6 +77,7 @@ pub struct SnapshotPaneHandles {
 pub fn build_snapshot_list(
     client: &Rc<FaunaClient>,
     machine: &std::sync::Arc<BackupsMachine>,
+    error_label: &gtk::Label,
 ) -> (gtk::Box, SnapshotPaneHandles) {
     let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let suppress = Rc::new(Cell::new(false));
@@ -105,7 +108,12 @@ pub fn build_snapshot_list(
     create_btn.add_css_class("suggested-action");
     crate::testid::set_test_id(&create_btn, ids::SNAPSHOT_CREATE_BUTTON);
     crate::offline_gate::declare_wire_kind(&create_btn, "fauna.filesync.snapshot.create_folder");
-    header.pack_end(&create_btn);
+    // The folder and the page's actions sit in a row under the header that
+    // wraps, never in the header beside the window controls (the 320-unit
+    // floor, `docs/goal/ui/README.md` § Navigation model).
+    let actions_row = crate::views::layout::action_row();
+    crate::views::layout::append_action(&actions_row, &folder_dropdown);
+    crate::views::layout::append_action(&actions_row, &create_btn);
 
     let check_btn = gtk::Button::new();
     check_btn.set_icon_name("emblem-ok-symbolic");
@@ -113,7 +121,7 @@ pub fn build_snapshot_list(
     check_btn.add_css_class("flat");
     crate::testid::set_test_id(&check_btn, ids::SNAPSHOT_CHECK_BUTTON);
     crate::offline_gate::declare_wire_kind(&check_btn, "fauna.filesync.snapshot.check");
-    header.pack_end(&check_btn);
+    crate::views::layout::append_action(&actions_row, &check_btn);
 
     let prune_btn = gtk::Button::new();
     prune_btn.set_icon_name("edit-clear-all-symbolic");
@@ -121,19 +129,24 @@ pub fn build_snapshot_list(
     prune_btn.add_css_class("flat");
     crate::testid::set_test_id(&prune_btn, ids::SNAPSHOT_PRUNE_BUTTON);
     crate::offline_gate::declare_wire_kind(&prune_btn, "fauna.filesync.snapshot.prune_set_policy");
-    header.pack_end(&prune_btn);
+    crate::views::layout::append_action(&actions_row, &prune_btn);
 
-    header.pack_start(&folder_dropdown);
     outer.append(&header);
+    outer.append(&actions_row);
 
     // ── Gesture wiring ──────────────────────────────────────────────────
     // Each is a machine gesture spawned on the client's runtime; the observer
     // tick that follows repaints. No client-side re-fetch, no local busy flag —
-    // `in_progress_op` is the single-flight gate for all of them.
+    // `in_progress_op` is the single-flight gate for all of them. Each press
+    // first asks the machine's set answer its button was painted from.
     {
         let m = std::sync::Arc::clone(machine);
         let spawn = MutatingGesture::new(client);
+        let error_label = error_label.clone();
         create_btn.connect_clicked(move |_| {
+            if !super::allowed(&error_label, &m.snapshot().set_action_possibility()) {
+                return;
+            }
             let m = std::sync::Arc::clone(&m);
             spawn.run(async move { m.create_snapshot().await });
         });
@@ -145,7 +158,11 @@ pub fn build_snapshot_list(
         // along with the `keep_last` policy it confirmed.
         let m = std::sync::Arc::clone(machine);
         let rt = client.runtime_handle();
+        let error_label = error_label.clone();
         prune_btn.connect_clicked(move |_| {
+            if !super::allowed(&error_label, &m.snapshot().set_action_possibility()) {
+                return;
+            }
             let m = std::sync::Arc::clone(&m);
             rt.spawn(async move { m.prune_preview().await });
         });
@@ -156,7 +173,11 @@ pub fn build_snapshot_list(
         // actuation-contract violation being reconciled).
         let m = std::sync::Arc::clone(machine);
         let rt = client.runtime_handle();
+        let error_label = error_label.clone();
         check_btn.connect_clicked(move |_| {
+            if !super::allowed(&error_label, &m.snapshot().set_action_possibility()) {
+                return;
+            }
             let m = std::sync::Arc::clone(&m);
             rt.spawn(async move { m.check().await });
         });
@@ -165,8 +186,12 @@ pub fn build_snapshot_list(
         let m = std::sync::Arc::clone(machine);
         let rt = client.runtime_handle();
         let suppress = Rc::clone(&suppress);
+        let error_label = error_label.clone();
         folder_dropdown.connect_selected_notify(move |dd| {
             if suppress.get() {
+                return;
+            }
+            if !super::allowed(&error_label, &m.snapshot().folder_selector_possibility()) {
                 return;
             }
             let Some(name) = selected_dropdown_name(dd) else {
@@ -235,6 +260,10 @@ pub fn build_snapshot_list(
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
         .vexpand(true)
+        // A floor of rows: where the page scrolls as one column (a compact
+        // window, `mod.rs`), the list is laid out at its minimum, and a
+        // scroller with none would be laid out zero rows tall.
+        .min_content_height(super::SNAPSHOT_LIST_MIN_HEIGHT)
         .child(&list_box)
         .build();
     outer.append(&scrolled);
@@ -251,6 +280,7 @@ pub fn build_snapshot_list(
         snapshot_list_box: list_box,
         suppress_selection_notify: suppress,
         immediate_delete_target,
+        error_label: error_label.clone(),
     };
     (outer, handles)
 }
@@ -332,12 +362,9 @@ pub fn render_snapshot_pane(
     page: &BackupsSnapshot,
     client: &Rc<FaunaClient>,
 ) {
-    // Single-flight: while an op runs, EVERY mutating control is disabled
-    // (§ *Create* ruling). One predicate so no control can drift off it.
-    let busy = page.in_progress_op.is_some();
-    let armed = !busy && page.selected_folder.is_some();
-
-    render_selector(handles, page, busy);
+    // Single-flight (§ *Create* ruling): every mutating control is painted
+    // from a shared answer that folds in the idle gate, so none drifts off it.
+    render_selector(handles, page);
 
     handles.last_backed_up.set_text(&match page.last_backed_up {
         Some(at) => backups_strings::last_backed_up_at(&crate::client::format_epoch_us(
@@ -346,9 +373,7 @@ pub fn render_snapshot_pane(
         None => backups_strings::LAST_BACKED_UP_NEVER.to_string(),
     });
 
-    handles.create_button.set_sensitive(armed);
-    handles.prune_button.set_sensitive(armed);
-    handles.check_button.set_sensitive(armed);
+    paint_set_actions(handles, page);
 
     match page.in_progress_op {
         Some(op) => {
@@ -359,9 +384,27 @@ pub fn render_snapshot_pane(
     }
 
     render_check_result(handles, page);
-    render_prune_preview(handles, machine, page, busy, client);
-    render_rows(handles, machine, page, busy, client);
+    render_prune_preview(handles, machine, page, client);
+    render_rows(handles, machine, page, client);
     close_immediate_delete_modal_if_landed(handles, page);
+}
+
+/// The three set-scoped actions paint from the machine's set answer: a
+/// selected folder (with none at all, the reason names where one is made) and
+/// an idle machine (the busy line's own text).
+fn paint_set_actions(handles: &SnapshotPaneHandles, page: &BackupsSnapshot) {
+    let answer = page.set_action_possibility();
+    crate::possible::paint(&handles.create_button, None, answer.clone());
+    super::paint_icon(
+        &handles.prune_button,
+        backups_strings::PRUNE_SNAPSHOTS,
+        answer.clone(),
+    );
+    super::paint_icon(
+        &handles.check_button,
+        backups_strings::CHECK_INTEGRITY,
+        answer,
+    );
 }
 
 /// Close the friction-bar modal once the row it targets has actually left the
@@ -387,7 +430,7 @@ fn close_immediate_delete_modal_if_landed(handles: &SnapshotPaneHandles, page: &
 
 /// Rebuild the selector's model from the machine's `folders` and re-point it
 /// at the machine's selection.
-fn render_selector(handles: &SnapshotPaneHandles, page: &BackupsSnapshot, busy: bool) {
+fn render_selector(handles: &SnapshotPaneHandles, page: &BackupsSnapshot) {
     let names: Vec<&str> = page.folders.iter().map(|fs| fs.name.as_str()).collect();
     let selected_index = page
         .selected_folder
@@ -422,18 +465,14 @@ fn render_selector(handles: &SnapshotPaneHandles, page: &BackupsSnapshot, busy: 
     }
     handles.suppress_selection_notify.set(false);
 
-    // A disabled control the user can see states why (Copy comprehensibility
-    // rule 5) — the same shape the restore pickers use.
-    handles
-        .folder_dropdown
-        .set_sensitive(!names.is_empty() && !busy);
-    handles
-        .folder_dropdown
-        .set_tooltip_text(if names.is_empty() {
-            Some(backups_strings::NO_FOLDERS)
-        } else {
-            None
-        });
+    // A disabled control the user can see states why — the shared
+    // `folder_selector_possibility` (a folder to pick, an idle machine), its
+    // reason on the tooltip.
+    crate::possible::paint(
+        &handles.folder_dropdown,
+        None,
+        page.folder_selector_possibility(),
+    );
 }
 
 /// The `in_progress_op` line's text — the shared
@@ -475,7 +514,6 @@ fn render_prune_preview(
     handles: &SnapshotPaneHandles,
     machine: &std::sync::Arc<BackupsMachine>,
     page: &BackupsSnapshot,
-    busy: bool,
     client: &Rc<FaunaClient>,
 ) {
     while let Some(child) = handles.prune_preview_box.first_child() {
@@ -520,31 +558,23 @@ fn render_prune_preview(
     }
     handles.prune_preview_box.append(&verdict_line);
 
-    let mut executable = false;
-    match preview.policy_state {
-        PolicyState::NotSet | PolicyState::Unparseable => {}
-        PolicyState::Applied => {
-            if !preview.candidates.is_empty() {
-                for candidate in &preview.candidates {
-                    handles.prune_preview_box.append(&caption(
-                        &backups_strings::prune_preview_candidate(
-                            &candidate.id.to_string(),
-                            &crate::client::format_epoch_us(
-                                candidate.created_at.saturating_mul(1_000_000),
-                            ),
-                        ),
-                    ));
-                }
-                // An armed execute over zero candidates would promise an effect
-                // it cannot have.
-                executable = !busy;
-            }
+    if preview.policy_state == PolicyState::Applied {
+        for candidate in &preview.candidates {
+            handles
+                .prune_preview_box
+                .append(&caption(&backups_strings::prune_preview_candidate(
+                    &candidate.id.to_string(),
+                    &crate::client::format_epoch_us(candidate.created_at.saturating_mul(1_000_000)),
+                )));
         }
     }
 
     let button_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     button_row.set_halign(gtk::Align::Start);
-    if executable {
+    // Present only over a preview whose applied policy names a candidate, and
+    // held by a running op there — the shared `prune_execute_possibility`.
+    let execute_answer = page.prune_execute_possibility();
+    if execute_answer.is_shown() {
         let execute = gtk::Button::with_label(backups_strings::PRUNE_EXECUTE_BUTTON);
         execute.add_css_class("destructive-action");
         crate::testid::set_test_id(&execute, ids::SNAPSHOT_PRUNE_EXECUTE_BUTTON);
@@ -554,9 +584,14 @@ fn render_prune_preview(
             &execute,
             "fauna.filesync.snapshot.prune_set_policy",
         );
+        crate::possible::paint(&execute, None, execute_answer);
         let m = std::sync::Arc::clone(machine);
         let spawn = MutatingGesture::new(client);
+        let error_label = handles.error_label.clone();
         execute.connect_clicked(move |_| {
+            if !super::allowed(&error_label, &m.snapshot().prune_execute_possibility()) {
+                return;
+            }
             let m = std::sync::Arc::clone(&m);
             spawn.run(async move { m.prune_execute().await });
         });
@@ -587,17 +622,17 @@ fn render_rows(
     handles: &SnapshotPaneHandles,
     machine: &std::sync::Arc<BackupsMachine>,
     page: &BackupsSnapshot,
-    busy: bool,
     client: &Rc<FaunaClient>,
 ) {
     crate::views::layout::clear_list_box_rows(&handles.snapshot_list_box);
-    for snap in &page.snapshots {
+    for (index, snap) in page.snapshots.iter().enumerate() {
         let row = build_snapshot_row(
-            snap,
-            busy,
+            page,
+            index,
             machine,
             client,
             &handles.immediate_delete_target,
+            &handles.error_label,
         );
         row.set_widget_name(&snap.id.to_string());
         handles.snapshot_list_box.append(&row);
@@ -641,15 +676,53 @@ fn snapshot_row_text(snap: &SnapshotRow) -> String {
     text
 }
 
+/// The machine's answer for a row's gesture, asked at the press against the
+/// machine's state *now*: the row is found by its id, so a list that moved
+/// since the paint answers for the right row, and a row gone since answers
+/// absent (a stale press, nothing to do).
+fn row_answer(
+    page: &BackupsSnapshot,
+    snapshot_id: i64,
+    ask: impl Fn(&BackupsSnapshot, usize) -> Possibility,
+) -> Possibility {
+    match page.snapshots.iter().position(|row| row.id == snapshot_id) {
+        Some(index) => ask(page, index),
+        None => Possibility::Absent,
+    }
+}
+
+/// Paint a row's two delete affordances from the machine's answers: the soft
+/// delete only on an active row (a pending or soft-deleted one says why), the
+/// immediate delete in every state but a running op.
+fn paint_row_deletes(
+    delete: &gtk::Button,
+    immediate_delete: &gtk::Button,
+    page: &BackupsSnapshot,
+    index: usize,
+) {
+    super::paint_icon(
+        delete,
+        backups_strings::DELETE_SNAPSHOT,
+        page.delete_possibility(index),
+    );
+    super::paint_icon(
+        immediate_delete,
+        backups_strings::IMMEDIATE_DELETE_BUTTON,
+        page.immediate_delete_possibility(index),
+    );
+}
+
 /// Build one `snapshot-item[i]` row: the clickable summary plus its two per-row
 /// delete affordances.
 fn build_snapshot_row(
-    snap: &SnapshotRow,
-    busy: bool,
+    page: &BackupsSnapshot,
+    index: usize,
     machine: &std::sync::Arc<BackupsMachine>,
     client: &Rc<FaunaClient>,
     immediate_delete_target: &Rc<Cell<Option<i64>>>,
+    error_label: &gtk::Label,
 ) -> gtk::ListBoxRow {
+    let snap = &page.snapshots[index];
     let snapshot_id = snap.id;
 
     let row_text = snapshot_row_text(snap);
@@ -660,10 +733,8 @@ fn build_snapshot_row(
 
     let delete_btn = gtk::Button::new();
     delete_btn.set_icon_name("user-trash-symbolic");
-    delete_btn.set_tooltip_text(Some(backups_strings::DELETE_SNAPSHOT));
     delete_btn.add_css_class("flat");
     delete_btn.add_css_class("destructive-action");
-    delete_btn.set_sensitive(!busy);
     crate::testid::set_test_id(&delete_btn, ids::SNAPSHOT_DELETE_BUTTON);
     crate::offline_gate::declare_wire_kind(&delete_btn, "fauna.filesync.snapshot.delete");
 
@@ -673,7 +744,12 @@ fn build_snapshot_row(
     {
         let m = std::sync::Arc::clone(machine);
         let spawn = MutatingGesture::new(client);
+        let error_label = error_label.clone();
         delete_btn.connect_clicked(move |btn| {
+            let answer = row_answer(&m.snapshot(), snapshot_id, |p, i| p.delete_possibility(i));
+            if !super::allowed(&error_label, &answer) {
+                return;
+            }
             let m = std::sync::Arc::clone(&m);
             let spawn = spawn.clone();
             // No wire kind here — it is declared on the ENTRY button above, the
@@ -705,16 +781,22 @@ fn build_snapshot_row(
     // only when both inputs match exactly.
     let immediate_delete_btn = gtk::Button::new();
     immediate_delete_btn.set_icon_name("user-trash-full-symbolic");
-    immediate_delete_btn.set_tooltip_text(Some(backups_strings::IMMEDIATE_DELETE_BUTTON));
     immediate_delete_btn.add_css_class("flat");
     immediate_delete_btn.add_css_class("destructive-action");
-    immediate_delete_btn.set_sensitive(!busy);
     crate::testid::set_test_id(&immediate_delete_btn, ids::SNAPSHOT_IMMEDIATE_DELETE_BUTTON);
+    paint_row_deletes(&delete_btn, &immediate_delete_btn, page, index);
     {
         let m = std::sync::Arc::clone(machine);
         let client = Rc::clone(client);
         let target = Rc::clone(immediate_delete_target);
+        let error_label = error_label.clone();
         immediate_delete_btn.connect_clicked(move |btn| {
+            let answer = row_answer(&m.snapshot(), snapshot_id, |p, i| {
+                p.immediate_delete_possibility(i)
+            });
+            if !super::allowed(&error_label, &answer) {
+                return;
+            }
             let parent = btn.root().and_then(|r| r.downcast::<gtk::Window>().ok());
             target.set(Some(snapshot_id));
             open_immediate_delete_modal(parent.as_ref(), snapshot_id, &m, &client, &target);
@@ -753,9 +835,12 @@ fn build_snapshot_row(
     {
         let m = std::sync::Arc::clone(machine);
         let rt = client.runtime_handle();
-        item_btn.connect_clicked(move |_| {
+        item_btn.connect_clicked(move |btn| {
             let m = std::sync::Arc::clone(&m);
             rt.spawn(async move { m.open_snapshot(snapshot_id).await });
+            // Re-opening the snapshot already open (after a back in compact)
+            // changes no selection: push its detail again.
+            crate::layout_class::show_detail_from(btn);
         });
     }
 
@@ -765,38 +850,70 @@ fn build_snapshot_row(
     // `snapshot-prune-execute-button`. The machine refuses the gesture for any
     // non-`SoftDeleted` row regardless, so a stray click past the render cannot
     // get ahead of the rule.
-    let undelete_btn = matches!(snap.state, SnapshotState::SoftDeleted { .. }).then(|| {
+    let undelete_answer = page.undelete_possibility(index);
+    let undelete_btn = undelete_answer.is_shown().then(|| {
         let btn = gtk::Button::new();
         btn.set_icon_name("edit-undo-symbolic");
-        btn.set_tooltip_text(Some(backups_strings::SNAPSHOT_UNDELETE_BUTTON));
         btn.add_css_class("flat");
-        btn.set_sensitive(!busy);
+        super::paint_icon(
+            &btn,
+            backups_strings::SNAPSHOT_UNDELETE_BUTTON,
+            undelete_answer.clone(),
+        );
         crate::testid::set_test_id(&btn, ids::SNAPSHOT_UNDELETE_BUTTON);
         crate::offline_gate::declare_wire_kind(&btn, "fauna.filesync.snapshot.undelete");
         let m = std::sync::Arc::clone(machine);
         let spawn = MutatingGesture::new(client);
+        let error_label = error_label.clone();
         btn.connect_clicked(move |_| {
+            let answer = row_answer(&m.snapshot(), snapshot_id, |p, i| p.undelete_possibility(i));
+            if !super::allowed(&error_label, &answer) {
+                return;
+            }
             let m = std::sync::Arc::clone(&m);
             spawn.run(async move { m.undelete_snapshot(snapshot_id).await });
         });
         btn
     });
 
+    assemble_row(
+        &item_btn,
+        undelete_btn.as_ref(),
+        &immediate_delete_btn,
+        &delete_btn,
+    )
+}
+
+/// Lay a row's summary button and its per-row affordances side by side, and
+/// declare the row as `snapshot-item`'s scope.
+///
+/// ⚠ The `snapshot-item` id sits on the summary button, and the delete buttons
+/// are its SIBLINGS (so they stay independently clickable). Without
+/// [`crate::testid::set_test_scope`] a `scope="snapshot-item[i]"` read resolves
+/// to the summary button alone and finds no delete button beside it
+/// (`automation::find::scope_container`).
+fn assemble_row(
+    item_btn: &gtk::Button,
+    undelete_btn: Option<&gtk::Button>,
+    immediate_delete_btn: &gtk::Button,
+    delete_btn: &gtk::Button,
+) -> gtk::ListBoxRow {
     let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     hbox.set_margin_top(8);
     hbox.set_margin_bottom(8);
     hbox.set_margin_start(12);
     hbox.set_margin_end(12);
-    hbox.append(&item_btn);
-    if let Some(btn) = &undelete_btn {
+    hbox.append(item_btn);
+    if let Some(btn) = undelete_btn {
         hbox.append(btn);
     }
-    hbox.append(&immediate_delete_btn);
-    hbox.append(&delete_btn);
+    hbox.append(immediate_delete_btn);
+    hbox.append(delete_btn);
 
     let row = gtk::ListBoxRow::new();
     row.set_child(Some(&hbox));
     row.set_activatable(false);
+    crate::testid::set_test_scope(&row, ids::SNAPSHOT_ITEM);
     row
 }
 
@@ -831,6 +948,7 @@ fn open_immediate_delete_modal(
         .modal(true)
         .default_width(480)
         .build();
+    crate::modal_escape::close_on_escape(&dialog);
     if let Some(win) = parent {
         dialog.set_transient_for(Some(win));
     }
@@ -975,6 +1093,7 @@ pub fn close_immediate_delete_modal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fauna_backups_machine::SnapshotState;
     use fauna_backups_machine::{CheckOutcome, PruneCandidate, PrunePreview, RowIntegrity};
 
     // Struct-update, so a field the shared record grows does not break this
@@ -1072,6 +1191,106 @@ mod tests {
         assert!(
             snapshot_row_text(&soft).contains(backups_strings::SNAPSHOT_STATE_SOFT_DELETED_UNDATED)
         );
+    }
+
+    fn page_of(states: Vec<SnapshotState>) -> BackupsSnapshot {
+        BackupsSnapshot {
+            folders: vec![fauna_backups_machine::BackupFolderRow::default()],
+            selected_folder: Some("f".into()),
+            snapshots: states
+                .into_iter()
+                .enumerate()
+                .map(|(i, state)| SnapshotRow {
+                    state,
+                    ..row(i as i64 + 1)
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn resolved(answer: &Possibility) -> String {
+        answer
+            .reason()
+            .expect("a blocked answer")
+            .resolve(crate::i18n::strings::lookup)
+    }
+
+    /// A row already pending deletion is not offered the soft delete — it
+    /// paints disabled with the machine's reason — while its immediate delete
+    /// stays live; a press that got past the paint is refused with that same
+    /// reason on `error-message`, by the row's id.
+    #[test]
+    fn a_pending_rows_soft_delete_is_refused_with_its_reason() {
+        crate::testid::run_on_gtk_thread(|| {
+            crate::offline_gate::reset_for_test("connected");
+            let page = page_of(vec![
+                SnapshotState::Active,
+                SnapshotState::DeletionPending {
+                    execute_after: None,
+                },
+            ]);
+            let (delete, immediate) = (gtk::Button::new(), gtk::Button::new());
+            paint_row_deletes(&delete, &immediate, &page, 1);
+            let pending = page.delete_possibility(1);
+            assert_eq!(
+                pending.reason().map(|r| r.key.as_str()),
+                Some("backups.snapshot_delete_already_pending")
+            );
+            assert!(!delete.is_sensitive());
+            assert_eq!(
+                delete.tooltip_text().as_deref(),
+                Some(resolved(&pending).as_str())
+            );
+            assert!(
+                immediate.is_sensitive(),
+                "the hard delete stays a real choice"
+            );
+
+            let answer = row_answer(&page, 2, |p, i| p.delete_possibility(i));
+            let error_label = gtk::Label::new(None);
+            assert!(!super::super::allowed(&error_label, &answer));
+            assert_eq!(error_label.text().as_str(), resolved(&pending));
+
+            paint_row_deletes(&delete, &immediate, &page, 0);
+            assert!(delete.is_sensitive());
+            assert_eq!(
+                delete.tooltip_text().as_deref(),
+                Some(backups_strings::DELETE_SNAPSHOT)
+            );
+            assert_eq!(
+                row_answer(&page, 99, |p, i| p.delete_possibility(i)),
+                Possibility::Absent,
+                "a row gone since the paint is a stale press"
+            );
+            crate::offline_gate::reset_for_test("disconnected");
+        });
+    }
+
+    /// A `scope="snapshot-item[i]"` read reaches the row's own delete buttons:
+    /// the id sits on the summary button and the buttons are its siblings, so
+    /// the row must declare itself the item's scope.
+    #[test]
+    fn a_snapshot_item_scope_reaches_its_rows_delete_buttons() {
+        crate::testid::run_on_gtk_thread(|| {
+            let item = gtk::Button::new();
+            crate::testid::set_test_id(&item, ids::SNAPSHOT_ITEM);
+            let (delete, immediate) = (gtk::Button::new(), gtk::Button::new());
+            crate::testid::set_test_id(&delete, ids::SNAPSHOT_DELETE_BUTTON);
+            crate::testid::set_test_id(&immediate, ids::SNAPSHOT_IMMEDIATE_DELETE_BUTTON);
+            let row = assemble_row(&item, None, &immediate, &delete);
+            let scope =
+                crate::automation::find::scope_container(item.clone().upcast(), ids::SNAPSHOT_ITEM);
+            assert_eq!(scope, row.clone().upcast::<gtk::Widget>());
+            for id in [
+                ids::SNAPSHOT_DELETE_BUTTON,
+                ids::SNAPSHOT_IMMEDIATE_DELETE_BUTTON,
+            ] {
+                let mut found = Vec::new();
+                crate::automation::find::collect_in(&scope, id, &mut found);
+                assert_eq!(found.len(), 1, "{id} under the snapshot-item scope");
+            }
+        });
     }
 
     /// Every `BackupOp` names itself on the busy line. A missing arm would leave

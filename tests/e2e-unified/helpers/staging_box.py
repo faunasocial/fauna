@@ -425,7 +425,14 @@ REVIEWER_ACCOUNTS = tuple(lp for lp in _ORG_LOCALPARTS if lp != SEEDING_ACCOUNT)
 #: so the box's admin seed never leaves the machine that provisioned it.
 #: `dev.fauna.build` alone: `test.fauna.build` is CI's, `fauna.build` humans'.
 MULTISEAT_SEAT_ACCOUNT = "multiseat-seat"
-SEAT_ACCOUNTS = {"dev.fauna.build": (MULTISEAT_SEAT_ACCOUNT,)}
+#: The LINK ACCOUNT of each bridge the fleet reads a link of: the Fauna
+#: account the owner links a real outside account to (a live leg's one human
+#: act), and the one a read-only check signs in as to read that the link
+#: exists. An
+#: account of its own, used by no test and no seeding: whatever is posted as a
+#: linked account may leave the nest for the real network.
+BRIDGE_LINK_ACCOUNTS = {"bluesky": "bluesky-link"}
+SEAT_ACCOUNTS = {"dev.fauna.build": (MULTISEAT_SEAT_ACCOUNT, *BRIDGE_LINK_ACCOUNTS.values())}
 
 
 def org_accounts_for(domain: str) -> tuple[str, ...]:

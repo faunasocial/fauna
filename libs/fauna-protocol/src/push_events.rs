@@ -251,6 +251,30 @@ pub struct ResyncRequiredPayload {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// `fauna.test.rpc_held` — **test-only**: the nest's rpc-hold hook has parked
+/// the request with this `correlation_id` on this connection, so its caller
+/// stops that one call's client-side deadline backstop
+/// (`docs/goal/architecture/e2e-latency-independent-assertions.md`
+/// § The convention, *The held-read announce*).
+///
+/// Both halves are compiled out of every production build (convention 15):
+/// the nest sends it only under its `test-hooks` feature, and the shared
+/// dispatcher consumes it only under this crate's `e2e-agent` feature. A
+/// build without that feature never names the kind beyond this constant: the
+/// push decodes as [`Unknown`] like any kind it does not know, which is why
+/// the carrier is a Push kind and never a new frame type. Deliberately no
+/// [`PushEvent`] variant — an app is never handed it.
+pub const RPC_HELD_PUSH_KIND: &str = "fauna.test.rpc_held";
+
+/// The payload of [`RPC_HELD_PUSH_KIND`]: the correlation id of the parked
+/// request, as the caller allocated it on this connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcHeldPayload {
+    pub correlation_id: u64,
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, Value>,
+}
+
 /// `fauna.mail.received` — a per-record mail arrival for the recipient
 /// actor. The per-kind arrival push the `SegmentsChangedPayload` doc
 /// below refers to (segment-lifecycle events ≠ per-record arrivals).
@@ -378,6 +402,29 @@ pub const KIND_SYNC_DEVICES_CHANGED: &str = "fauna.sync.devices.changed";
 /// forward-compat catch-all.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct DevicesChangedPayload {
+    /// Forward-compat: preserved unknown CBOR-map keys (per § 2.3 rule 4).
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `fauna.bridges.push.link_changed` — the actor's bridge links took a
+/// committed write: a link stored by a provider's OAuth callback (the person
+/// finished in their browser, `bridges.md` § Linking a Bluesky account (OAuth)
+/// step 3), a link `fauna.bridges.link` completed in its own reply, or an
+/// unlink (`fauna.bridges.unlink`). Own-device fanout to every connected
+/// socket of the actor — never to a bridge's connection — so the app that
+/// opened the provider's page, and a page already open on another of the
+/// user's devices, re-read `fauna.bridges.list`. Hint-less, like
+/// [`KIND_SYNC_DEVICES_CHANGED`]: which bridge moved and to what is the
+/// list's to say, and the push is only the nudge. Lossy like every push: a
+/// missed one is recovered by the reconnect and `ResyncRequired` sweeps, and
+/// by the page's own re-read on every visit.
+pub const KIND_BRIDGE_LINK_CHANGED: &str = "fauna.bridges.push.link_changed";
+
+/// The payload of [`KIND_BRIDGE_LINK_CHANGED`] — nothing but the
+/// forward-compat catch-all.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct BridgeLinkChangedPayload {
     /// Forward-compat: preserved unknown CBOR-map keys (per § 2.3 rule 4).
     #[serde(flatten, default)]
     pub extra: BTreeMap<String, Value>,
@@ -736,6 +783,10 @@ pub enum PushEvent {
     /// committed write; every connected device re-reads it. See
     /// [`DevicesChangedPayload`].
     DevicesChanged(DevicesChangedPayload),
+    /// `fauna.bridges.push.link_changed` — the actor's bridge links took a
+    /// committed write; every connected device re-reads the bridge list. See
+    /// [`BridgeLinkChangedPayload`].
+    BridgeLinkChanged(BridgeLinkChangedPayload),
     Unknown(Unknown),
 }
 
@@ -884,6 +935,16 @@ pub struct StaleSurfaces {
     /// "connection to the nest was lost" error once the nest is back
     /// (`folders.md` § Errors & edge cases).
     pub devices: bool,
+    /// The actor's bridge list — `fauna.bridges.list`: which bridges are
+    /// linked, and as whom. It is what the Bridges page's cards and the
+    /// dedicated pages' link panels (AT Protocol, Nostr) are painted from. Fed
+    /// by `fauna.bridges.push.link_changed`, which the nest sends the actor's
+    /// own sockets when a link or an unlink commits — above all the link an
+    /// OAuth callback stores, which no reply to the app ever announces
+    /// (`bridges.md` § Linking a Bluesky account (OAuth) step 3). Not
+    /// page-gated: a link changes once per gesture, and the dedicated pages
+    /// read the same list.
+    pub bridges: bool,
 }
 
 impl StaleSurfaces {
@@ -907,6 +968,7 @@ impl StaleSurfaces {
         mail_export: false,
         mail_import: false,
         devices: false,
+        bridges: false,
     };
 
     /// **Everything.** A reconnect resets the push `seq` to 0
@@ -936,6 +998,7 @@ impl StaleSurfaces {
             mail_export: true,
             mail_import: true,
             devices: true,
+            bridges: true,
         }
     }
 
@@ -1019,6 +1082,10 @@ impl StaleSurfaces {
                 devices: true,
                 ..Self::NONE
             },
+            KIND_BRIDGE_LINK_CHANGED => Self {
+                bridges: true,
+                ..Self::NONE
+            },
             "fauna.protocol.resync_required" => Self {
                 feed: false,
                 family: false,
@@ -1050,6 +1117,7 @@ impl StaleSurfaces {
             && (self.mail_export || !other.mail_export)
             && (self.mail_import || !other.mail_import)
             && (self.devices || !other.devices)
+            && (self.bridges || !other.bridges)
     }
 
     /// Both sets' surfaces — for a caller accumulating several pushes into one
@@ -1073,6 +1141,7 @@ impl StaleSurfaces {
             mail_export: self.mail_export || other.mail_export,
             mail_import: self.mail_import || other.mail_import,
             devices: self.devices || other.devices,
+            bridges: self.bridges || other.bridges,
         }
     }
 
@@ -1099,6 +1168,7 @@ impl StaleSurfaces {
             && !self.mail_export
             && !self.mail_import
             && !self.devices
+            && !self.bridges
     }
 }
 
@@ -1186,6 +1256,15 @@ impl PushEvent {
             // follows a sibling's write*): the Devices & Folders lists re-read.
             PushEvent::DevicesChanged(_) => StaleSurfaces {
                 devices: true,
+                ..StaleSurfaces::NONE
+            },
+            // A link or an unlink committed on one of the actor's bridges —
+            // from an OAuth callback, this device or another
+            // (`bridges.md` § Linking a Bluesky account (OAuth) step 3): the
+            // bridge list re-reads. Unlike the `fauna.bridges.*` kinds below,
+            // this one goes to the actor's apps, never to a bridge.
+            PushEvent::BridgeLinkChanged(_) => StaleSurfaces {
+                bridges: true,
                 ..StaleSurfaces::NONE
             },
 
@@ -1698,6 +1777,16 @@ impl PushEvent {
                         })
                     })
             }
+            KIND_BRIDGE_LINK_CHANGED => {
+                fauna_cbor::decode_strict::<BridgeLinkChangedPayload>(&payload_bytes)
+                    .map(PushEvent::BridgeLinkChanged)
+                    .unwrap_or_else(|_| {
+                        PushEvent::Unknown(Unknown {
+                            kind: kind.to_string(),
+                            payload,
+                        })
+                    })
+            }
             _ => PushEvent::Unknown(Unknown {
                 kind: kind.to_string(),
                 payload,
@@ -1757,6 +1846,7 @@ impl PushEvent {
             PushEvent::SyncChunkWanted(_) => KIND_SYNC_CHUNK_WANTED,
             PushEvent::NestInfoChanged(_) => KIND_NEST_INFO_CHANGED,
             PushEvent::DevicesChanged(_) => KIND_SYNC_DEVICES_CHANGED,
+            PushEvent::BridgeLinkChanged(_) => KIND_BRIDGE_LINK_CHANGED,
             PushEvent::Unknown(u) => &u.kind,
         }
     }
@@ -2583,6 +2673,10 @@ mod tests {
         PushEvent::DevicesChanged(DevicesChangedPayload::default())
     }
 
+    fn bridge_link_changed() -> PushEvent {
+        PushEvent::BridgeLinkChanged(BridgeLinkChangedPayload::default())
+    }
+
     fn spam_model_reset() -> PushEvent {
         PushEvent::BridgeSpamModelReset(crate::bridge_routing::BridgeSpamModelResetPush {
             actor_id: vec![6u8; 32],
@@ -2809,6 +2903,7 @@ mod tests {
             spam_model_reset(),
             nest_info_changed(),
             devices_changed(),
+            bridge_link_changed(),
         ] {
             assert!(
                 sweep.covers(&event.invalidates()),
@@ -2858,6 +2953,7 @@ mod tests {
             spam_model_reset(),
             nest_info_changed(),
             devices_changed(),
+            bridge_link_changed(),
         ] {
             assert!(
                 reconnect.covers(&event.invalidates()),
@@ -2895,6 +2991,7 @@ mod tests {
             spam_model_reset(),
             nest_info_changed(),
             devices_changed(),
+            bridge_link_changed(),
         ] {
             assert!(
                 !event.invalidates().family,
@@ -3012,6 +3109,57 @@ mod tests {
         assert_eq!(PushEvent::from_push(event.kind(), payload), event);
     }
 
+    /// The bridge list (`fauna.bridges.list`) is what every link card is
+    /// painted from, and the link an OAuth callback stores is announced by no
+    /// reply: before this push an app showed the account linked only when the
+    /// page was next read (`bridges.md` § Linking a Bluesky account (OAuth)
+    /// step 3). The link push stales it, and so do the two sweeps; no other
+    /// kind does, and the push stales nothing else.
+    #[test]
+    fn the_link_push_and_both_sweeps_stale_the_bridge_list_and_no_other_kind_does() {
+        assert!(StaleSurfaces::on_reconnect().bridges);
+        assert!(resync_required().invalidates().bridges);
+        assert!(StaleSurfaces::for_kind("fauna.protocol.resync_required").bridges);
+        assert_eq!(
+            bridge_link_changed().invalidates(),
+            StaleSurfaces {
+                bridges: true,
+                ..StaleSurfaces::NONE
+            }
+        );
+        assert_eq!(
+            StaleSurfaces::for_kind(KIND_BRIDGE_LINK_CHANGED),
+            bridge_link_changed().invalidates()
+        );
+        const { assert!(!StaleSurfaces::NONE.bridges) };
+        for event in [
+            knock(),
+            notification(),
+            account_updated(),
+            calendar_changed(),
+            address_book_changed(),
+            sync_changed(),
+            consent_requested(),
+            mail_received(),
+            mail_flags_changed(),
+            spam_model_updated(),
+            spam_model_reset(),
+            nest_info_changed(),
+            devices_changed(),
+        ] {
+            assert!(!event.invalidates().bridges, "{:?}", event.kind());
+        }
+    }
+
+    /// The link push travels as a bare map and decodes back to its own variant.
+    #[test]
+    fn the_bridge_link_changed_push_round_trips() {
+        let event = bridge_link_changed();
+        assert_eq!(event.kind(), "fauna.bridges.push.link_changed");
+        let payload: Value = decode(&encode_canonical(&event).unwrap()).unwrap();
+        assert_eq!(PushEvent::from_push(event.kind(), payload), event);
+    }
+
     /// The viewer's own thresholds (`fauna.spam.get_preferences`) are the other
     /// reconnect-only render input: they compose into the same render fold as
     /// the guardian floor, and no push feeds them. Before this flag existed a
@@ -3075,6 +3223,7 @@ mod tests {
             spam_model_reset(),
             nest_info_changed(),
             devices_changed(),
+            bridge_link_changed(),
         ] {
             assert!(
                 !event.invalidates().admin_gate,
@@ -3128,6 +3277,7 @@ mod tests {
             mail_flags_changed(),
             nest_info_changed(),
             devices_changed(),
+            bridge_link_changed(),
         ] {
             assert_eq!(
                 StaleSurfaces::for_kind(event.kind()),

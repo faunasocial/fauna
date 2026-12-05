@@ -41,7 +41,7 @@ default = ["store-safe", "payments", "zaps", "p2p-share"]
 # lands here (kept by the kids app) or in `store-safe`'s own tail (excised),
 # never in a second copy. The kids build is
 # `--no-default-features --features kids-safe,kids-floor`.
-kids-safe = ["accounts-registry", "pairing", "value-format", "moderation-badge", "mime", "render", "folders", "folders-author", "logs", "conversations-session", "markdown-authoring", "backup-destinations", "backup-audit", "task-delegation", "deployment-seed", "host-address", "muted-keywords", "nest-rules", "sync-prefs", "member-review", "contact-overlays", "recovery-ceremony", "recovery-aftermath", "filter-marks", "spam-threshold-override", "custody", "snapshots-immediate-delete", "profile-client", "nest-trust", "drafts", "labeler", "qr-render", "personalization", "sync-engine-host", "sync-agent-provisioning", "push-subscription", "account-runtime", "sessions"]
+kids-safe = ["accounts-registry", "pairing", "value-format", "moderation-badge", "mime", "render", "folders", "folders-author", "logs", "conversations-session", "markdown-authoring", "backup-destinations", "backup-audit", "task-delegation", "deployment-seed", "host-address", "muted-keywords", "nest-rules", "sync-prefs", "member-review", "contact-overlays", "recovery-ceremony", "recovery-aftermath", "filter-marks", "spam-threshold-override", "custody", "snapshots-immediate-delete", "profile-client", "nest-trust", "drafts", "labeler", "qr-render", "personalization", "sync-engine-host", "sync-agent-provisioning", "push-subscription", "account-runtime", "sessions", "settings-search"]
 # Every app surface that is NOT a gated-feature-registry member. This is the
 # App-Store escape-hatch flavor's feature set: the kids complement plus the
 # planes the kids flavor excises — the feed and posting (`feed-badge`,
@@ -106,6 +106,8 @@ payments = [
     "dep:fauna-client-payments",
     "fauna-protocol/payments",
     "fauna-feed/payments",
+    "fauna-ui-ids?/payments",
+    "fauna-client-settings-search?/payments",
 ]
 # ── the `zaps` registry feature (dynamic-features.md § Charter members) ──────
 # The NIP-57 half: the `fauna.nostr.zap_signers.*` trust root
@@ -124,7 +126,7 @@ payments = [
 # feature — the client face AND the wire plane — because forwarding only the
 # client crate leaves the `fauna.nostr.zap_signers.*` kind strings in the
 # artifact, a half-excision that reads green to a symbol-level check.
-zaps = ["payments", "fauna-protocol/zaps", "fauna-client-nostr/zaps"]
+zaps = ["payments", "fauna-protocol/zaps", "fauna-client-nostr/zaps", "fauna-ui-ids?/zaps"]
 # The Python e2e harness's NETWORKED seed exports (`src/cabi/harness.rs`:
 # `fauna_harness_create_set` / `_record_change` / `_report_conflict` — a set
 # born custody-first and its change records signed through the shared funnels,
@@ -498,6 +500,13 @@ spam-threshold-override = []
 # bridge). The marks rest on the succession ledger, read through the
 # account-store handle, hence `account-runtime`.
 filter-marks = ["account-runtime"]
+# Settings search (src/settings_search.rs — docs/goal/ui/README.md § Placement,
+# cost and explanation, rule 9): the one binding macos / ios / android /
+# windows call over the pure fauna-client-settings-search index + match.
+# Default-on in every flavor (Settings search is on all 7 apps); the Go
+# mail-bridge --no-default-features build drops it (no settings UI on the
+# bridge) and keeps the checked-in Go bindings byte-identical.
+settings-search = ["dep:fauna-client-settings-search"]
 # The T16 custody facet FFI (src/custody.rs — the boundary the android / macOS /
 # iOS / windows `custody-holder-*` legs render from: the FFI projection of
 # `fauna_client_capabilities::view_model`'s three-family fold, the owner-side
@@ -580,6 +589,8 @@ custody = [
 # red if any `<dep>/p2p-share` forward re-enters it under another name.
 p2p-share = [
     "offline-share",
+    "fauna-ui-ids?/p2p-share",
+    "fauna-client-settings-search?/p2p-share",
     "conversations-session",
     "sync-agent-provisioning",
     "dep:fauna-client-share-host",
@@ -898,7 +909,7 @@ folders-author = ["fauna-client-folders/mls", "conversations-session", "dep:faun
 # (not a `fauna_core` type), so it carries none of this feature's own
 # Go-incompatibility; harmless to bundle since the Go build already turns the
 # whole feature off.
-value-format = ["fauna-core/local-clock", "fauna-client-notifications/local-clock","dep:fauna-client-features", "dep:fauna-client-region", "dep:fauna-client-status"]
+value-format = ["fauna-core/local-clock", "fauna-client-notifications/local-clock","dep:fauna-client-features", "dep:fauna-client-region", "dep:fauna-client-status", "dep:fauna-ui-ids"]
 # Shared search-result card formatters (src/search.rs — content_type_badge +
 # clean_snippet over fauna_client_search::render). Default-on for the
 # Apple/Android/Windows app FFI; gated out of the Go mail-bridge
@@ -1131,6 +1142,10 @@ test-helpers = [
     # command's anchor for a standing paid request (`e2e_seams.rs`), in the
     # release-profile `*-ffi-test` flavors too (convention 15).
     "fauna-client-subscriptions/test-helpers",
+    # `hold_custody_reads_for_test` — the `folders_hold_custody_reads`
+    # command's hold on the Folders page's mail-custody read (`e2e_seams.rs`,
+    # `folders.md` § Errors & edge cases), in the release-profile flavors too.
+    "fauna-client-folders/test-helpers",
     # The Feed-page snapshot injection seam (FfiFeedManager::inject_posts_for_test
     # over fauna_feed::test_support + set_feed_snapshot_for_test) — the windows/apple
     # e2e twin of the conversations inject seam, driving the unverified-source-badge
@@ -1308,6 +1323,11 @@ fauna-client-region = { path = "../fauna-client-region", optional = true }
 # the `status-*` text projection, `ui/status.md` § State & data shape). Optional
 # behind `value-format` for the same reason as `fauna-client-features` above.
 fauna-client-status = { path = "../fauna-client-status", features = ["local-clock"], optional = true }
+# The placement table the presentation faces read (src/presentation.rs —
+# `ui/README.md` § Offer only what is possible → *The presentation answer*).
+# Optional behind `value-format` for the same reason as `fauna-client-features`
+# above: the faces carry `Possibility`'s `LocalizedText`.
+fauna-ui-ids = { path = "../fauna-ui-ids", optional = true, default-features = false }
 fauna-client-bridges = { path = "../fauna-client-bridges" }
 # Encrypted-CalDAV Events store (events.md Decision B): `CalDavClient` over the
 # `fauna.bridges.*` calendar RPCs + client-side seal/unseal of the
@@ -1365,6 +1385,8 @@ fauna-feed = { path = "../fauna-feed", optional = true }
 # this is the raw typed-call client, wasm-clean and Go-bridge-emittable, so it
 # is unconditional like fauna-client-snapshots/-stats.
 fauna-client-folders = { path = "../fauna-client-folders" }
+# Settings search's index + match (the `settings-search` feature).
+fauna-client-settings-search = { path = "../fauna-client-settings-search", optional = true, default-features = false }
 fauna-client-posts = { path = "../fauna-client-posts" }
 # User-facing profile read/write + sign/decode (`fauna.profile.{get,set}` +
 # build_profile / decode_profile). Wrapped by FfiProfileClient + the
@@ -1801,9 +1823,13 @@ fauna-client-region = { path = "../fauna-client-region", features = [
 # `chunk_seal::FramedChunk::arbitrary_for_fixtures` — the fixtures-only door
 # src/mail.rs's `webdav_open_file` tests use to reproduce a file the Go WebDAV
 # MDA sealed UNFRAMED before 2026-09-03, a shape no production writer can
-# produce any more. Dev-only: the release FFI cannot reach it.
+# produce any more. Dev-only: the release FFI cannot reach it. `test-util`
+# opens `PagingRule::with_thresholds`, the small paging rule the paged-manifest
+# tests of `webdav_seal_file` / `webdav_open_file` seal under (production uses
+# the hard-coded `PagingRule::STANDARD`, `file-sync.md` § Paged manifests).
 fauna-core = { path = "../fauna-core", default-features = false, features = [
     "test-helpers",
+    "test-util",
 ] }
 # `locks::ServingLock` — src/erase_guard.rs's tests stand in for a sibling APP
 # declared only at the shared store root, and read the root back to prove the

@@ -56,9 +56,32 @@ env:
   CARGO_RESOLVER_FEATURE_UNIFICATION: selected
 
 jobs:
+  # The artifacts this version builds, as release.yml's job of the same name
+  # reads them (installer/release-set.py; patch-release.md § What is built and
+  # what is read): a patch release builds its set alone, and every job below
+  # outside it is skipped, never failed.
+  artifact-set:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      macos_app: ${{ steps.set.outputs.macos_app }}
+      ios_app: ${{ steps.set.outputs.ios_app }}
+      release_macos_yml: ${{ steps.set.outputs.release_macos_yml }}
+      built: ${{ steps.set.outputs.built }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Install uv
+        run: bash scripts/install-uv.sh
+      - name: Read the artifact set
+        id: set
+        run: uv run --no-project python installer/release-set.py | tee -a "$GITHUB_OUTPUT"
+
   build:
     name: Build Fauna.app (no credentials)
-    if: inputs.stores_commit == ''
+    needs: artifact-set
+    if: inputs.stores_commit == '' && needs.artifact-set.outputs.macos_app == 'true'
     runs-on: macos-15
     # Measured at most 99 min over five 0.1.5 runs (80-99 min); the serial job,
     # with the terminal app's two darwin builds, took 2 h 47 m -- which is why
@@ -111,7 +134,8 @@ jobs:
   # Developer ID certificate; one job per target, in parallel with `build`.
   build-tui:
     name: Build the fauna-tui archive (no credentials)
-    if: inputs.stores_commit == ''
+    needs: artifact-set
+    if: inputs.stores_commit == '' && needs.artifact-set.outputs.macos_app == 'true'
     strategy:
       matrix:
         include:
@@ -149,7 +173,7 @@ jobs:
       - name: Stage the archive
         run: |
           just shipped-notices terminal-archive-macos notices/terminal-archive-macos.txt --target ${{ matrix.target }}
-          bash apps/fauna-tui/packaging/assemble-archive.sh --no-tar \
+          bash installer/assemble-archive.sh --payload tui --no-tar \
             --bin-dir target/${{ matrix.target }}/release --out tui-unsigned --suffix ${{ matrix.suffix }} \
             --notices notices/terminal-archive-macos.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
@@ -167,11 +191,39 @@ jobs:
   # credential and no Environment — signing happens only in `sign`, by the
   # tree's own signer (installers/store-review.md § The store legs, *How the
   # iOS store app is signed*). The artifact's name is no publish pattern.
-  ios-store-app:
-    name: Build the App Store app (no credentials)
-    runs-on: macos-15
-    timeout-minutes: 150
+  #
+  # The runner is `xcode-27`, not `macos-15`: the Apple targets need an Xcode
+  # 27.x (installers/store-review.md, the store legs' reading (3)), and `macos-15`'s only
+  # Xcode, 16.4, failed the archive at FaunaKit's Swift compile (public run
+  # 43842999669, 2026-11-16). GitHub ships Xcode 27 on its own `xcode-27`
+  # label (macOS 27, Apple Silicon); no `macos-*` label carries it. A job
+  # never trusts the label alone: its first step selects the newest Xcode 27.x
+  # by path and is red on any major below 27.
+  #
+  # Two jobs, the FFI and then the archive: on that run the store-safe FFI
+  # alone took 2 h 18 min (09:49 -> 12:07; the flavour's three slices, cold),
+  # and the archive failed 5 min after it, so the one job would sit near the
+  # hosted ceiling. `ios-store-ffi` builds the tree's xcframework and hands it
+  # over as an artifact; `ios-store-app` archives over it. The FFI's ceiling
+  # is the 180 every release job keeps (1.3x that reading); its lever, if a
+  # run nears it, is the device slice alone, which is all the archive links.
+  ios-store-ffi:
+    name: Build the App Store app's FFI (no credentials)
+    needs: artifact-set
+    if: needs.artifact-set.outputs.ios_app == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 180
     steps:
+      - name: Select Xcode 27
+        run: |
+          set -euo pipefail
+          XCODE="$(ls -d /Applications/Xcode_27*.app 2>/dev/null | grep -v -i -e beta -e release_candidate | sort -V | tail -n 1 || true)"
+          [ -n "$XCODE" ] || { echo "no /Applications/Xcode_27*.app on this runner" >&2; ls -d /Applications/Xcode*.app >&2 || true; exit 1; }
+          export DEVELOPER_DIR="$XCODE/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          MAJOR="$(xcodebuild -version | sed -n 's/^Xcode \([0-9]*\).*/\1/p')"
+          [ "${MAJOR:-0}" -ge 27 ] || { echo "Xcode ${MAJOR:-unknown} selected; the Apple targets need 27.x" >&2; exit 1; }
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
           persist-credentials: false
@@ -207,18 +259,130 @@ jobs:
       - name: Install uv
         run: bash scripts/install-uv.sh
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3  # v4.0.0
-      # The App Store leg's text is checked here, with no credential in scope: a
-      # text missing or approved for another version is red before any store
-      # call. A dry run (a branch dispatch) stops at this job's end: `sign`
-      # never runs.
+      # The cargo boundary (build-compile-cache.md § The boundary's scope and
+      # what OFF means, decision (6)), as in `build`: the tree's
+      # `apple-ffi-store-safe`, reached through the script, compiles with no
+      # network — a `stores_commit` tree too, whose cargo's fetch prelude reads
+      # that tree's own lockfile — and the job's last step witnesses it.
+      - name: Put every cargo behind the boundary
+        run: uv run --no-project python scripts/cargo-boundary.py runner-setup
+
+      - name: Build the store-safe FFI
+        run: bash scripts/ios-store-upload.sh "$VERSION" ffi --tree "$TREE" --out "$RUNNER_TEMP/ios-store"
+      # The xcframework AND the generated Swift bindings: `apple-ffi` writes the
+      # UniFFI Swift into FaunaFFISwift/Sources (gitignored, beside the tracked
+      # FFICompat.swift), so a fresh checkout in the archive job has none.
+      - name: Package the xcframework and its Swift bindings
+        run: |
+          set -euo pipefail
+          mkdir -p store-ios-ffi
+          ditto -c -k --keepParent "$TREE/apps/fauna-apple/FaunaFFI.xcframework" store-ios-ffi/FaunaFFI.xcframework.zip
+          ditto -c -k --keepParent "$TREE/apps/fauna-apple/FaunaFFISwift/Sources" store-ios-ffi/FaunaFFISwift-Sources.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: store-ios-ffi
+          path: store-ios-ffi/
+          if-no-files-found: error
+      - name: Keep the build logs of a red build
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: ios-store-ffi-logs
+          path: ${{ runner.temp }}/ios-store/logs/
+          if-no-files-found: warn
+
+      - name: Every cargo compiled behind the boundary
+        if: ${{ !cancelled() }}
+        run: uv run --no-project python scripts/cargo-boundary.py runner-witness
+
+  ios-store-app:
+    name: Build the App Store app (no credentials)
+    needs: [ios-store-ffi]
+    runs-on: xcode-27
+    # The archive alone, over the FFI job's xcframework; no green reading yet
+    # (the one red run failed 5 min in, before the link). Re-derive it from
+    # the first green run.
+    timeout-minutes: 90
+    steps:
+      - name: Select Xcode 27
+        run: |
+          set -euo pipefail
+          XCODE="$(ls -d /Applications/Xcode_27*.app 2>/dev/null | grep -v -i -e beta -e release_candidate | sort -V | tail -n 1 || true)"
+          [ -n "$XCODE" ] || { echo "no /Applications/Xcode_27*.app on this runner" >&2; ls -d /Applications/Xcode*.app >&2 || true; exit 1; }
+          export DEVELOPER_DIR="$XCODE/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          MAJOR="$(xcodebuild -version | sed -n 's/^Xcode \([0-9]*\).*/\1/p')"
+          [ "${MAJOR:-0}" -ge 27 ] || { echo "Xcode ${MAJOR:-unknown} selected; the Apple targets need 27.x" >&2; exit 1; }
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        if: inputs.stores_commit != ''
+        with:
+          ref: ${{ inputs.stores_commit }}
+          path: store-build
+          persist-credentials: false
+      - name: Resolve the tree and the version
+        env:
+          STORES_COMMIT: ${{ inputs.stores_commit }}
+        run: |
+          set -euo pipefail
+          if [ -n "$STORES_COMMIT" ]; then
+            [[ "$STORES_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "stores_commit is not a full 40-hex SHA" >&2; exit 1; }
+            [ "$(git -C store-build rev-parse HEAD)" = "$STORES_COMMIT" ] || { echo "the checkout is not $STORES_COMMIT" >&2; exit 1; }
+            TREE="$PWD/store-build"
+          else
+            TREE="$PWD"
+          fi
+          VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$TREE/Cargo.toml")"
+          if [ -z "$STORES_COMMIT" ] && [[ "$GITHUB_REF" == refs/tags/v* ]] && [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "the tree's version $VERSION is not the tag $GITHUB_REF_NAME" >&2; exit 1
+          fi
+          echo "TREE=$TREE" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659  # v1.17.0, toolchain from rust-toolchain.toml
+        with:
+          target: aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-darwin
+          rustflags: ""
+          cache: false
+      - name: Install uv
+        run: bash scripts/install-uv.sh
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3  # v4.0.0
+      # The App Store leg's texts are checked here, with no credential in scope:
+      # a text missing or approved for another version is red before any store
+      # call. With furthest = "public" the public arm's texts (the listing, the
+      # version's What's New, the review notes) and its screenshots travel too
+      # (installers/store-review.md § The store legs, *The App Store's public
+      # arm*), and the setting itself, so `sign` acts on the reading made here.
+      # A dry run (a branch dispatch) stops at this job's end: `sign` never runs.
       - name: Check the App Store leg's text
         run: |
           set -euo pipefail
           mkdir -p store-ios-app
           uv run --no-project python scripts/store-legs.py text app-store what-to-test "$VERSION" \
             > store-ios-app/what-to-test.txt
+          FURTHEST="$(uv run --no-project python scripts/store-legs.py furthest app-store)"
+          echo "$FURTHEST" > store-ios-app/FURTHEST
+          if [ "$FURTHEST" = public ]; then
+            uv run --no-project python scripts/store-legs.py texts app-store public "$VERSION" \
+              store-ios-app/listing
+            test -d installer/store-texts/app-store/images
+            cp -R installer/store-texts/app-store/images store-ios-app/images
+          fi
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: store-ios-ffi
+          path: store-ios-ffi
+      - name: Restore the FFI job's xcframework and Swift bindings
+        run: |
+          set -euo pipefail
+          rm -rf "$TREE/apps/fauna-apple/FaunaFFI.xcframework"
+          ditto -x -k store-ios-ffi/FaunaFFI.xcframework.zip "$TREE/apps/fauna-apple"
+          test -d "$TREE/apps/fauna-apple/FaunaFFI.xcframework"
+          ditto -x -k store-ios-ffi/FaunaFFISwift-Sources.zip "$TREE/apps/fauna-apple/FaunaFFISwift"
       - name: Archive the App Store app (unsigned, store-safe)
-        run: bash scripts/ios-store-upload.sh "$VERSION" build --tree "$TREE" --out "$RUNNER_TEMP/ios-store"
+        run: bash scripts/ios-store-upload.sh "$VERSION" archive --tree "$TREE" --out "$RUNNER_TEMP/ios-store"
       - name: Package the unsigned app and its symbols
         run: |
           set -euo pipefail
@@ -230,18 +394,36 @@ jobs:
           name: store-ios-app
           path: store-ios-app/
           if-no-files-found: error
+      # A red build names its own error: the build half's logs (the FFI's, the
+      # archive's, the notices') stay on the runner otherwise, and the job's
+      # output carries only their last 40 lines.
+      - name: Keep the build logs of a red build
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: ios-store-logs
+          path: ${{ runner.temp }}/ios-store/logs/
+          if-no-files-found: warn
 
   sign:
     name: Sign, notarize, attest, publish
-    # A stores-only run (`stores_commit`) skips the download builds, so the
-    # guard reads each need's result instead of the default "every need passed".
+    # A stores-only run (`stores_commit`) skips the download builds, and a
+    # patch release skips every job outside its artifact set, so the guard
+    # reads each need's result instead of the default "every need passed": a
+    # need passes when it succeeded or its artifact is not this version's.
     if: >-
       !cancelled()
-      && needs.ios-store-app.result == 'success'
+      && needs.artifact-set.result == 'success'
+      && needs.artifact-set.outputs.release_macos_yml == 'true'
+      && (needs.ios-store-app.result == 'success'
+          || needs.artifact-set.outputs.ios_app != 'true')
       && (inputs.stores_commit != ''
-          || (needs.build.result == 'success' && needs.build-tui.result == 'success'))
-    needs: [build, build-tui, ios-store-app]
-    runs-on: macos-15
+          || (needs.build.result == 'success' && needs.build-tui.result == 'success')
+          || needs.artifact-set.outputs.macos_app != 'true')
+    needs: [artifact-set, build, build-tui, ios-store-app]
+    # On `ios-store-app`'s toolchain: this job signs the store app and runs
+    # Apple's upload tool and `xcrun swift` over it (the label's why is there).
+    runs-on: xcode-27
     timeout-minutes: 60
     environment: release-macos
     permissions:
@@ -254,22 +436,32 @@ jobs:
       FAUNA_NOTARY_KEY_ID: ${{ secrets.FAUNA_NOTARY_KEY_ID }}
       FAUNA_NOTARY_ISSUER: ${{ secrets.FAUNA_NOTARY_ISSUER }}
     steps:
+      - name: Select Xcode 27
+        run: |
+          set -euo pipefail
+          XCODE="$(ls -d /Applications/Xcode_27*.app 2>/dev/null | grep -v -i -e beta -e release_candidate | sort -V | tail -n 1 || true)"
+          [ -n "$XCODE" ] || { echo "no /Applications/Xcode_27*.app on this runner" >&2; ls -d /Applications/Xcode*.app >&2 || true; exit 1; }
+          export DEVELOPER_DIR="$XCODE/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          MAJOR="$(xcodebuild -version | sed -n 's/^Xcode \([0-9]*\).*/\1/p')"
+          [ "${MAJOR:-0}" -ge 27 ] || { echo "Xcode ${MAJOR:-unknown} selected; the Apple targets need 27.x" >&2; exit 1; }
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
           persist-credentials: false
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3  # v4.0.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
-        if: inputs.stores_commit == ''
+        if: inputs.stores_commit == '' && needs.artifact-set.outputs.macos_app == 'true'
         with:
           name: Fauna.app-unsigned
       - name: Restore the bundle
-        if: inputs.stores_commit == ''
+        if: inputs.stores_commit == '' && needs.artifact-set.outputs.macos_app == 'true'
         run: |
           mkdir -p build/Release
           ditto -x -k Fauna.app.zip build/Release
           test -d build/Release/Fauna.app
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
-        if: inputs.stores_commit == ''
+        if: inputs.stores_commit == '' && needs.artifact-set.outputs.macos_app == 'true'
         with:
           pattern: fauna-tui-unsigned-*
           path: tui-unsigned
@@ -281,7 +473,7 @@ jobs:
       # this job is that nothing but the runner image and this file touches the
       # key material.
       - name: Import the Developer ID certificate into a throwaway keychain
-        if: inputs.stores_commit == ''
+        if: inputs.stores_commit == '' && needs.artifact-set.outputs.macos_app == 'true'
         env:
           CERT_P12_BASE64: ${{ secrets.FAUNA_SIGN_CERT_P12 }}
           CERT_PASSWORD: ${{ secrets.FAUNA_SIGN_CERT_PASSWORD }}
@@ -301,7 +493,7 @@ jobs:
           security find-identity -v -p codesigning "$KEYCHAIN"
 
       - name: Write the App Store Connect API key
-        if: inputs.stores_commit == ''
+        if: inputs.stores_commit == '' && needs.artifact-set.outputs.macos_app == 'true'
         env:
           NOTARY_KEY_P8: ${{ secrets.FAUNA_NOTARY_KEY_P8 }}
         run: |
@@ -310,11 +502,33 @@ jobs:
           chmod 600 "$RUNNER_TEMP/AuthKey.p8"
           echo "FAUNA_NOTARY_KEY_FILE=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
 
+      # The two Developer ID provisioning profiles — the app's and the File
+      # Provider appex's — written to files and handed to the signer, which
+      # embeds each before it seals the bundle and refuses one without the
+      # other. A no-op while neither secret is set: the bundle is then signed
+      # exactly as before, with no profile.
+      - name: Write the Developer ID provisioning profiles
+        if: inputs.stores_commit == '' && needs.artifact-set.outputs.macos_app == 'true'
+        env:
+          PROFILE_APP: ${{ secrets.FAUNA_MACOS_PROFILE_APP }}
+          PROFILE_FILEPROVIDER: ${{ secrets.FAUNA_MACOS_PROFILE_FILEPROVIDER }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/macos-profiles"
+          if [ -n "$PROFILE_APP" ]; then
+            printf '%s' "$PROFILE_APP" | base64 --decode > "$RUNNER_TEMP/macos-profiles/app.provisionprofile"
+            echo "FAUNA_APP_PROVISION_PROFILE=$RUNNER_TEMP/macos-profiles/app.provisionprofile" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$PROFILE_FILEPROVIDER" ]; then
+            printf '%s' "$PROFILE_FILEPROVIDER" | base64 --decode > "$RUNNER_TEMP/macos-profiles/fileprovider.provisionprofile"
+            echo "FAUNA_APPEX_PROVISION_PROFILE=$RUNNER_TEMP/macos-profiles/fileprovider.provisionprofile" >> "$GITHUB_ENV"
+          fi
+
       # Signs with the hardened runtime + entitlements, builds the .dmg, signs
       # it, notarizes (App Store Connect API key), and staples the .dmg AND the
       # bundle.
       - name: Sign, notarize and staple
-        if: inputs.stores_commit == ''
+        if: inputs.stores_commit == '' && needs.artifact-set.outputs.macos_app == 'true'
         run: just mac-dmg-package
 
       # The terminal app's archives: Developer ID + hardened runtime on all
@@ -323,7 +537,7 @@ jobs:
       # ad-hoc-signed archive never ships (installers/tui.md § Decisions).
       # Same recipe for both targets.
       - name: Sign and notarize the fauna-tui archives
-        if: inputs.stores_commit == ''
+        if: inputs.stores_commit == '' && needs.artifact-set.outputs.macos_app == 'true'
         run: |
           just mac-tui-archive aarch64-darwin tui-unsigned/fauna-tui-aarch64-darwin
           just mac-tui-archive x86_64-darwin tui-unsigned/fauna-tui-x86_64-darwin
@@ -343,15 +557,17 @@ jobs:
         run: bash scripts/install-uv.sh
 
       - name: The downloads table matches the release
-        if: inputs.stores_commit == ''
+        if: inputs.stores_commit == '' && needs.artifact-set.outputs.macos_app == 'true'
+        env:
+          BUILT: ${{ needs.artifact-set.outputs.built }}
         run: |
           VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
-          uv run --no-project python installer/check-downloads.py installer/downloads.json release-macos.yml build "$VERSION"
+          uv run --no-project python installer/check-downloads.py installer/downloads.json release-macos.yml build "$VERSION" --built "$BUILT"
 
       # Build provenance: a signed, transparency-logged statement binding each
       # artifact's digest to this repository, this commit and this workflow.
       - name: Attest build provenance
-        if: inputs.stores_commit == ''
+        if: inputs.stores_commit == '' && needs.artifact-set.outputs.macos_app == 'true'
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be  # v2.4.0
         with:
           subject-path: |
@@ -359,7 +575,7 @@ jobs:
             build/fauna-tui-*-darwin.tar.gz
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
-        if: inputs.stores_commit == ''
+        if: inputs.stores_commit == '' && needs.artifact-set.outputs.macos_app == 'true'
         with:
           name: Fauna-macos
           path: |
@@ -370,7 +586,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish the GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') && inputs.stores_commit == ''
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.stores_commit == '' && needs.artifact-set.outputs.macos_app == 'true'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
         with:
           files: |
@@ -423,10 +639,12 @@ jobs:
           path: store-build
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        if: needs.artifact-set.outputs.ios_app == 'true'
         with:
           name: store-ios-app
           path: store-ios-app
       - name: "App Store: import the Distribution identity, the profiles and the key"
+        if: needs.artifact-set.outputs.ios_app == 'true'
         env:
           DIST_P12_BASE64: ${{ secrets.FAUNA_IOS_DIST_CERT_P12 }}
           DIST_PASSWORD: ${{ secrets.FAUNA_IOS_DIST_CERT_PASSWORD }}
@@ -466,6 +684,7 @@ jobs:
             echo "STORE_VERSION=$(cat store-ios-app/VERSION)"
           } >> "$GITHUB_ENV"
       - name: "App Store: sign the app with the tree's own signer"
+        if: needs.artifact-set.outputs.ios_app == 'true'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ios-store/unsigned"
@@ -474,6 +693,7 @@ jobs:
             --out "$RUNNER_TEMP/ios-store" --profiles-dir "$RUNNER_TEMP/store-profiles" \
             --keychain "$RUNNER_TEMP/store.keychain-db"
       - name: "App Store: upload unless App Store Connect holds the build"
+        if: needs.artifact-set.outputs.ios_app == 'true'
         run: |
           set -euo pipefail
           rc=0
@@ -484,21 +704,27 @@ jobs:
             5) bash scripts/ios-store-upload.sh "$STORE_VERSION" send --tree "$STORE_TREE" --out "$RUNNER_TEMP/ios-store" ;;
             *) exit "$rc" ;;
           esac
-      - name: "App Store: TestFlight groups and Beta App Review"
+      - name: "App Store: TestFlight groups and Beta App Review, and the public version at furthest = public"
+        if: needs.artifact-set.outputs.ios_app == 'true'
         run: |
           set -euo pipefail
+          FURTHEST="$(cat store-ios-app/FURTHEST)"
+          PUBLIC=()
+          if [ "$FURTHEST" = public ]; then
+            PUBLIC=(--listing store-ios-app/listing --images store-ios-app/images)
+          fi
           cat scripts/asc/common.swift scripts/asc/store-leg.swift | xcrun swift - \
             --version "$STORE_VERSION" --what-to-test store-ios-app/what-to-test.txt \
             --legs "$RUNNER_TEMP/app-store-leg.json" \
-            --furthest "$(uv run --no-project python scripts/store-legs.py furthest app-store)"
+            --furthest "$FURTHEST" ${PUBLIC[@]+"${PUBLIC[@]}"}
       - name: "App Store: add the leg to the record"
-        if: always()
+        if: always() && needs.artifact-set.outputs.ios_app == 'true'
         run: |
           if [ -s "$RUNNER_TEMP/app-store-leg.json" ]; then
             uv run --no-project python scripts/store-legs.py add store-legs.json "$RUNNER_TEMP/app-store-leg.json"
           fi
       - name: "App Store: delete the throwaway keychain, the profiles and the key"
-        if: always()
+        if: always() && needs.artifact-set.outputs.ios_app == 'true'
         run: |
           security delete-keychain "$RUNNER_TEMP/store.keychain-db" || true
           rm -rf "$RUNNER_TEMP/store-profiles" "$RUNNER_TEMP/store-key"

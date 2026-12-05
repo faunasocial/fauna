@@ -23,13 +23,14 @@ export interface ForwardQueueView {
 }
 
 /**
- * The block to paint, or `null` when there is none: an absent queue
- * or a queue that is empty. The reason is relay-chosen
+ * The block's text, or `null` when no queue is reported. Whether the block is
+ * painted at all (nothing queued → absent) is the shared
+ * `ForwardQueueStatus::actions_possibility`'s answer, asked by the page. The reason is relay-chosen
  * text (`private-mode.md` § Post Forwarding) — the caller interpolates it as
  * plain text, never through `{@html}`, markdown or a linkify pass.
  */
 export function forwardQueueView(q: ForwardQueueStatus | null | undefined): ForwardQueueView | null {
-  if (!q || q.queued <= 0) return null;
+  if (!q) return null;
   let summary = t.nests.forward_queue_summary({ count: String(q.queued) });
   if (q.stuck > 0) summary += ' ' + t.nests.forward_queue_stuck({ count: String(q.stuck) });
   const reason = q.last_error ? t.nests.forward_queue_last_error({ error: q.last_error }) : null;

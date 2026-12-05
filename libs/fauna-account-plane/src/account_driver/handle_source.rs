@@ -52,8 +52,9 @@ pub async fn wait_for_account_handle(
     }
 }
 
-/// What a sourced store answers when no account runtime came up in time.
-pub const RUNTIME_ABSENT: &str = "the account runtime is not running";
+/// What a sourced store answers when no account runtime came up in time —
+/// one constant, owned beside `StoreError`, so a caller classifies it by type.
+pub use fauna_client_config::RUNTIME_ABSENT;
 
 /// What a store-backed surface is handed to reach the account store: a live
 /// [`AccountStoreHandle`], for a caller that already holds one, or the seat's
@@ -433,6 +434,13 @@ impl MailStore for AccountMailStore {
 
     async fn write_state(&self, state: MailStateRow) -> Result<bool, StoreError> {
         self.handle(false).await?.write_state(state).await
+    }
+
+    async fn write_state_background(&self, state: MailStateRow) -> Result<bool, StoreError> {
+        self.handle(false)
+            .await?
+            .write_state_background(state)
+            .await
     }
 
     async fn clear_rotation(&self, new_msek: SecretArray32) -> Result<bool, StoreError> {

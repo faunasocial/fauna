@@ -20,8 +20,9 @@ steps:
 
 1. **Source** — pick the service and read how to request the archive there;
    the step gives the address of the service's own download page.
-2. **Archive** — choose the zip you downloaded (on the terminal app, type its
-   path). Fauna reads the archive's table of contents and shows what it holds.
+2. **Archive** — choose the zip you downloaded (on the terminal app and the
+   Linux app, type its path). Fauna reads the archive's table of contents and
+   shows what it holds.
 3. **What to import** — tick the categories you want. Posts, albums and events
    become your own Fauna content; comments, reactions, friends and message threads are kept inside the archive and are not published, except that once you link with a friend who imported too, your own comments and reactions on their posts come back as your own posts where Fauna can match them. The comments the archive holds under your own posts are shown beneath the post they belong to where Fauna can match them, and your message threads are listed in **Conversations**, marked with a box icon and read-only — both for you alone. This step also tells you how many posts carry a recorded audience: a public one can be seen on Fauna and a Friends-only one by the people who follow you, and every other post — whatever its audience there, or none recorded — is visible only to you. Choose
    **Only me** to keep everything private regardless. To import only part of
@@ -56,13 +57,13 @@ A friend from your archive who is one of your contacts on Fauna, and has importe
 Once you have both said yes, your comments and reactions on each other's posts come back on Fauna where Fauna can match them to the post they were on (a comment's words, not its photos), each at its original date and signed by the person who wrote it:
 
 - only on a post its writer can see on Fauna;
-- today only on Facebook posts that shared a link, and no Instagram ones yet;
+- today only on Facebook posts that shared a link, and no Instagram ones;
 - a comment on a Friends-only post only when you each follow the other, and then it can be seen by the people who follow its writer.
 
 Where your friend's comment already showed beneath your post for you alone, their own signed one takes its place. The contact's row then says you are linked ("Linked: Facebook", for a Facebook link), and adds how many could not be matched to a post when there are any.
 
 **Unlink** on the same row stops anything more coming back. What already came back stays: it is its writer's own post, deleted like any other.
 
-## Not yet
+## Comments Fauna cannot place
 
-A comment under one of your posts that Fauna cannot match to it is kept in the archive but shown nowhere, and the Done step says how many there were ("3 comments could not be placed under a post"). Today Fauna can match only comments on Facebook posts that shared a link, and no Instagram comments yet.
+A comment under one of your posts that Fauna cannot match to it is kept in the archive but shown nowhere, and the Done step says how many there were ("3 comments could not be placed under a post"). Today Fauna can match only comments on Facebook posts that shared a link, and no Instagram comments.

@@ -1,7 +1,7 @@
 import SwiftUI
 import FaunaKit
 
-/// Unified conversations page (macOS). Two-pane `NavigationSplitView`:
+/// Unified conversations page (macOS). Two panes by layout class (`ByClassSplit`):
 /// the list pane (`new-conversation-button`, `conversation-sort`,
 /// `conversation-search-box`, indexed `conversation-item` rows, page-level
 /// `error-message`) and a detail pane that swaps between an empty hint, the
@@ -23,7 +23,11 @@ struct MacConversationsView: View {
     @Environment(MacAppState.self) private var appState
 
     var body: some View {
-        NavigationSplitView {
+        // One pane in compact — the list the root, an open thread or the
+        // new-thread compose pushed over it — list + detail wider
+        // (`ByClassSplit`). Back closes whichever is pushed.
+        ByClassSplit(showsDetail: vm.newThreadCompose != nil || vm.selectedDetail != nil,
+                     onBack: closeDetail) {
             listPane
         } detail: {
             detailPane
@@ -73,6 +77,14 @@ struct MacConversationsView: View {
             // The standing community-room invitations, atop the list.
             RoomInvitationsSection()
 
+            // Empty state, chrome with no id — painted only once the room list
+            // has loaded (`ConversationsVM.showsEmptyState`).
+            if vm.showsEmptyState {
+                Text(L.conversations.list.noConversations)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 12)
+            }
+
             List(selection: selectionBinding) {
                 ForEach(Array(vm.rows.enumerated()), id: \.element.id) { index, row in
                     ConversationListRow(model: row)
@@ -92,6 +104,9 @@ struct MacConversationsView: View {
                         .automationScope(Ids.conversationItem, index: index)
                 }
             }
+            // A click on a row selects the thread (ui/README.md § Text the person
+            // reads can be copied, rule 3): its labels stay controls.
+            .faunaActsOnClick()
 
             // Always-present page-level error element (Rule 2).
             ErrorBanner(message: vm.pageError)
@@ -116,6 +131,17 @@ struct MacConversationsView: View {
     /// keep in step.
     private func selectRow(_ id: ThreadId) {
         vm.selectThread(id)
+    }
+
+    /// Back from a pushed detail in a compact window: the compose closes
+    /// first (it was opened over whatever thread was selected), else the open
+    /// thread is deselected — the same acts the shared manager exposes.
+    private func closeDetail() {
+        if vm.newThreadCompose != nil {
+            vm.cancelNewConversation()
+        } else {
+            vm.clearSelection()
+        }
     }
 
     // ── Detail pane ────────────────────────────────────────────────────────

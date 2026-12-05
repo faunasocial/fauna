@@ -16,6 +16,7 @@ using uniffi.fauna_provisioning;
 // reference them. Targeted aliases keep this consumer building without a
 // broad namespace import.
 using LocalizedText = uniffi.fauna_core.LocalizedText;
+using Possibility = uniffi.fauna_core.Possibility;
 using NodeMode = uniffi.fauna_core.NodeMode;
 // The onboarding launch glue (LoggedIn arm) seals the captured DNS credential
 // via the shared DnsManagementMachine. Targeted aliases (not a broad
@@ -238,11 +239,11 @@ internal partial class OnboardingViewModel : ObservableObject
         // project can't reference, so the caller (FaunaApp.Controls.
         // GenericProviderForm, which can) does the open.
         HostedAuthLabelDns = id => ResolveHostedAuthLabel(CredentialForm.Dns, id);
-        HostedAuthEnabledDns = id => _m.HostedAuthCanBegin(CredentialForm.Dns, id);
+        HostedAuthAnswerDns = id => _m.HostedAuthPossibility(CredentialForm.Dns, id);
         HostedAuthRunDns = (id, openUrl) => RunHostedAuth(CredentialForm.Dns, id, openUrl);
 
         HostedAuthLabelVps = id => ResolveHostedAuthLabel(CredentialForm.Vps, id);
-        HostedAuthEnabledVps = id => _m.HostedAuthCanBegin(CredentialForm.Vps, id);
+        HostedAuthAnswerVps = id => _m.HostedAuthPossibility(CredentialForm.Vps, id);
         HostedAuthRunVps = (id, openUrl) => RunHostedAuth(CredentialForm.Vps, id, openUrl);
     }
 
@@ -1103,7 +1104,7 @@ internal partial class OnboardingViewModel : ObservableObject
     //
     // The shared OnboardingMachine drives handle_entry through
     // HandleCheckSnapshot { phase, outcome, message, continueEnabled,
-    // controlCheckboxVisible, controlCheckboxChecked }. The view binds to
+    // termsNoticeVisible }. The view binds to
     // the derived properties below; pressing Check kicks off StartHandleCheck
     // and the observer fires PropertyChanged on every phase boundary so the
     // message panel updates as DNS → nest probe → challenge complete.
@@ -1125,7 +1126,6 @@ internal partial class OnboardingViewModel : ObservableObject
     }
 
     public bool HandleCheckContinueEnabled => _m.HandleCheckSnapshot().@continueEnabled;
-    public bool HandleControlCheckboxVisible => _m.HandleCheckSnapshot().@controlCheckboxVisible;
 
     /// <summary>The by-continuing notice shows only while Continue signs in —
     /// the shared snapshot's rule, not re-derived here.</summary>
@@ -1143,12 +1143,6 @@ internal partial class OnboardingViewModel : ObservableObject
     /// </summary>
     internal uniffi.fauna_client_policy.NestRulesSummary? JoiningNestRules
         => _m.JoiningNestRules(RegionPlaneHost.UiLang);
-
-    public bool HandleControlCheckboxChecked
-    {
-        get => _m.HandleCheckSnapshot().@controlCheckboxChecked;
-        set => _m.SetControlCheckbox(value);
-    }
 
     /// <summary>
     /// Check button is disabled while the input is empty. The machine
@@ -1600,11 +1594,13 @@ internal partial class OnboardingViewModel : ObservableObject
     public Func<string, string> GetDnsCred { get; }
 
     /// <summary>Hosted-auth (bundled provider) delegates for the DNS form's
-    /// <c>hosted-auth</c> field button — label, pressability, begin (returns
-    /// the URL to open, or null on failure) and wait. See the constructor's
-    /// caching note above; onboarding.md § 4.</summary>
+    /// <c>hosted-auth</c> field button — label, the shared answer it is painted
+    /// from (<c>hosted_auth_possibility</c>: blocked with its reason until the
+    /// provider address is filled; <c>docs/goal/ui/README.md</c> § Offer only
+    /// what is possible, rules 2 and 6), and the whole flow. See the
+    /// constructor's caching note above; onboarding.md § 4.</summary>
     public Func<string, string> HostedAuthLabelDns { get; }
-    public Func<string, bool> HostedAuthEnabledDns { get; }
+    public Func<string, Possibility> HostedAuthAnswerDns { get; }
 
     /// <summary>The whole device flow as ONE delegate — see
     /// <see cref="RunHostedAuth"/> for why the view no longer sequences
@@ -1612,10 +1608,13 @@ internal partial class OnboardingViewModel : ObservableObject
     public Func<string, Action<string>, Task> HostedAuthRunDns { get; }
 
     /// <summary>
-    /// Whether the verify button is enabled — the machine returns true
-    /// once all required fields for the selected provider are non-empty.
+    /// The shared answer <c>dns-verify-button</c> is painted from
+    /// (<c>verify_dns_possibility</c>; <c>docs/goal/ui/README.md</c> § Offer
+    /// only what is possible, rules 2 and 6): blocked naming the provider to
+    /// pick, the check on its way or the required field left empty; possible
+    /// otherwise. The machine's <c>verify_dns</c> asks it again first.
     /// </summary>
-    public bool CanVerifyDns => _m.CanVerifyDns();
+    public Possibility VerifyDnsAnswer => _m.VerifyDnsPossibility();
 
     /// <summary>
     /// Whether the dns-config-continue-button is enabled — the machine
@@ -1856,17 +1855,16 @@ internal partial class OnboardingViewModel : ObservableObject
     /// carries over here since both forms address the same machine field id
     /// per the machine's own state.</summary>
     public Func<string, string> HostedAuthLabelVps { get; }
-    public Func<string, bool> HostedAuthEnabledVps { get; }
+    public Func<string, Possibility> HostedAuthAnswerVps { get; }
 
     /// <summary>See <see cref="HostedAuthRunDns"/>.</summary>
     public Func<string, Action<string>, Task> HostedAuthRunVps { get; }
 
     /// <summary>
-    /// Whether the VPS verify button is enabled — the machine returns
-    /// <c>true</c> once all required VPS-kind fields for the selected
-    /// provider are non-empty.
+    /// The shared answer <c>vps-verify-button</c> is painted from
+    /// (<c>verify_vps_possibility</c>) — see <see cref="VerifyDnsAnswer"/>.
     /// </summary>
-    public bool CanVerifyVps => _m.CanVerifyVps();
+    public Possibility VerifyVpsAnswer => _m.VerifyVpsPossibility();
 
     /// <summary>
     /// Whether the <c>vps-config-continue-button</c> is enabled — the
@@ -2320,6 +2318,44 @@ internal partial class OnboardingViewModel : ObservableObject
     public bool ProvisioningBomVpsLineVisible
         => ProvisioningBomVpsLineText.Length > 0;
 
+    /// <summary>
+    /// The DNS plan (<c>provisioning-dns-plan</c>,
+    /// <c>onboarding-provisioning.md</c> § 6 <i>The DNS plan</i>): every record
+    /// the run will keep, add, change or remove in the domain's zone, shown
+    /// under the price recap before <i>Buy and set up</i>. The machine reads the
+    /// zone itself as it enters the page and resolves every sentence
+    /// (<c>OnboardingMachine::dns_plan</c>), so these getters only render —
+    /// no row is derived and no action decided here. Hidden on the manual
+    /// path and for a bought domain's fresh zone.
+    /// </summary>
+    public bool ProvisioningDnsPlanVisible => _m.DnsPlan().@visible;
+
+    /// <summary>The plan's heading — or, while the zone is read or after a
+    /// failed read, the line that says so (then there are no rows).</summary>
+    public string ProvisioningDnsPlanHeadingText
+    {
+        get
+        {
+            var plan = _m.DnsPlan();
+            return plan.@visible ? Strings.Resolve(plan.@heading) : "";
+        }
+    }
+
+    /// <summary>One row per record, its key <c>&lt;name&gt;|&lt;type&gt;</c> —
+    /// the view keys it <c>provisioning-dns-plan-row[&lt;key&gt;]</c>.</summary>
+    public IReadOnlyList<ProvisioningDnsPlanRowItem> ProvisioningDnsPlanRows
+    {
+        get
+        {
+            var plan = _m.DnsPlan();
+            if (!plan.@visible) return Array.Empty<ProvisioningDnsPlanRowItem>();
+            var list = new List<ProvisioningDnsPlanRowItem>();
+            foreach (var row in plan.@rows)
+                list.Add(new ProvisioningDnsPlanRowItem(row.@key, Strings.Resolve(row.@text)));
+            return list;
+        }
+    }
+
     /// <summary>Visible only when overall == Idle (top-region "Buy and
     /// set up" CTA per target doc §6).</summary>
     public bool ProvisioningStartButtonVisible
@@ -2453,14 +2489,14 @@ internal partial class OnboardingViewModel : ObservableObject
     }
 
     /// <summary>Build one row from a snapshot step. Per-step row visibility is
-    /// the shared canonical projection — <c>shows_substep</c>/<c>shows_error</c>/
-    /// <c>shows_attempt_suffix</c>, computed once in
+    /// the shared canonical projection — <c>shows_substep</c>/<c>shows_error</c>,
+    /// computed once in
     /// <c>fauna_provisioning::progress::StepSnapshot::recompute_display</c> and
     /// carried on the snapshot (linux/web/android read the same booleans). This
     /// renderer reads them rather than re-deriving the rule (priority #2/#4). The
     /// substep <em>text</em> is still composed here: <c>shows_substep</c> is
     /// designed to be true exactly when this resolved text is non-empty.</summary>
-    private static ProvisioningStepItemViewModel BuildStepItem(StepSnapshot step)
+    internal static ProvisioningStepItemViewModel BuildStepItem(StepSnapshot step)
     {
         string substepText = "";
         if (step.@showsSubstep)
@@ -2473,29 +2509,13 @@ internal partial class OnboardingViewModel : ObservableObject
                 : (step.@substep is SubstepKey k
                     ? ValueFormat.ProvisioningSubstepLabel(k, step.@lastError)
                     : "");
-            if (step.@showsAttemptSuffix)
-            {
-                // The resw template keeps en.yaml's NAMED placeholders
-                // ({attempt}/{max_attempts}) verbatim — the windows resw
-                // format is flat, it does not renumber them to {0}/{1}.
-                // A bare string.Format here throws FormatException (can't
-                // parse "attempt" as a positional index), which aborts this
-                // getter and — since it's read from a single
-                // OnPropertyChanged(string.Empty) batch alongside every
-                // other x:Bind on the page — silently stalls sibling
-                // bindings too. Strings.Format maps each positional arg
-                // onto the i-th distinct {name} token in textual order,
-                // same as every other multi-arg key in this file (e.g.
-                // Strings.Error's errors/http_error).
-                substepText += Strings.Format(
-                    "onboarding/provision/step_attempt_template",
-                    step.@attempt, step.@maxAttempts);
-            }
+            // No attempt count is ever shown (onboarding-provisioning.md § 6).
         }
 
         return new ProvisioningStepItemViewModel
         {
             Glyph          = ValueFormat.ProvisioningStatusGlyph(step.@status),
+            IsRunning      = step.@status is StepStatus.Running,
             Label          = ValueFormat.ProvisioningStepLabel(step.@kind),
             Substep        = substepText,
             SubstepVisible = step.@showsSubstep,

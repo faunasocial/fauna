@@ -22,8 +22,8 @@ export interface CastEntry {
 }
 
 interface Props {
-  /** Extra sky above the hills, in drawing units (the front page has none);
-      the talk slides use it to make room for a picture behind the meadow. */
+  /** Extra sky above the hills, in drawing units (the front page has none),
+      to make room for a picture behind the meadow. */
   sky?: number;
   /** The line-up, left to right. Defaults to the front page's cast. */
   cast?: CastEntry[];
@@ -68,11 +68,9 @@ const sunY = 42 - sky;
       a scene that fills it places its own trees — `foreground` between the
       middle hill and the near grass strip, and `front` in front of
       everything, on the near grass itself. */}
-  {/* --hills-h sizes the box; the unitless --hills-units twin lets a page
-      compute its own height from the drawing's proportions (the talk slides:
-      100vw * units / 1200) without hard-coding each scene's sky. */}
+  {/* --hills-h sizes the box. */}
   <svg class="hills" viewBox={`0 ${-sky} 1200 ${210 + sky}`}
-    style={`--hills-h:${210 + sky}px; --hills-units:${210 + sky}`}
+    style={`--hills-h:${210 + sky}px`}
     preserveAspectRatio="xMidYMax slice" aria-hidden="true">
     <circle cx="1060" cy={sunY} r="30" fill="var(--sun)" />
     <slot name="backdrop" />

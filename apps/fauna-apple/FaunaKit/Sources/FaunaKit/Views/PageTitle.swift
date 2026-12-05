@@ -29,6 +29,9 @@ struct PageTitleModifier: ViewModifier {
                         .font(.headline)
                 }
             }
+            // In a short window the bar scrolls away with the content
+            // (ui/README.md § Navigation model → *Floors — width and height*).
+            .faunaShortWindowHeader()
             #endif
     }
 }

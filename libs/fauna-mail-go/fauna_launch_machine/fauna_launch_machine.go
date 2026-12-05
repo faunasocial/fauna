@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"github.com/faunasocial/fauna/libs/fauna-mail-go/fauna_core"
 	"io"
 	"math"
 	"reflect"
@@ -382,6 +383,24 @@ func uniffiCheckChecksums() {
 		if checksum != 53876 {
 			// If this happens try cleaning and rebuilding your project
 			panic("fauna_launch_machine: uniffi_fauna_launch_machine_checksum_func_resolved_dial_url: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_fauna_launch_machine_checksum_func_account_index_start_over_possibility()
+		})
+		if checksum != 17516 {
+			// If this happens try cleaning and rebuilding your project
+			panic("fauna_launch_machine: uniffi_fauna_launch_machine_checksum_func_account_index_start_over_possibility: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_fauna_launch_machine_checksum_func_launch_recover_possibility()
+		})
+		if checksum != 26288 {
+			// If this happens try cleaning and rebuilding your project
+			panic("fauna_launch_machine: uniffi_fauna_launch_machine_checksum_func_launch_recover_possibility: UniFFI API checksum mismatch")
 		}
 	}
 	{
@@ -3990,6 +4009,31 @@ func ResolvedDialUrl(nestUrl string) string {
 	return FfiConverterStringINSTANCE.Lift(rustCall(func(_uniffiStatus *C.RustCallStatus) RustBufferI {
 		return GoRustBuffer{
 			inner: C.uniffi_fauna_launch_machine_fn_func_resolved_dial_url(FfiConverterStringINSTANCE.Lower(nestUrl), _uniffiStatus),
+		}
+	}))
+}
+
+// [`AccountIndexRefusal::start_over_possibility`] over FFI (a UniFFI enum
+// carries no methods).
+func AccountIndexStartOverPossibility(refusal AccountIndexRefusal) fauna_core.Possibility {
+	return fauna_core.FfiConverterPossibilityINSTANCE.Lift(rustCall(func(_uniffiStatus *C.RustCallStatus) RustBufferI {
+		return GoRustBuffer{
+			inner: C.uniffi_fauna_launch_machine_fn_func_account_index_start_over_possibility(FfiConverterAccountIndexRefusalINSTANCE.Lower(refusal), _uniffiStatus),
+		}
+	}))
+}
+
+// `launch-recover-button` on the transient-retry surface: the recover entry
+// leads to the recovery hub's custodied boxes, so with none found by the
+// launch-time read (this device's account store joined with a cold read of
+// the saved nest, `box-recovery.md` § The plane-era recovery floor) it is
+// `Possibility::Absent` — offering it would dead-end the admin on an empty
+// hub (`docs/goal/ui/README.md` § Offer only what is possible, rules 2 and
+// 6). The recover gesture asks it first.
+func LaunchRecoverPossibility(custodiedBoxes uint32) fauna_core.Possibility {
+	return fauna_core.FfiConverterPossibilityINSTANCE.Lift(rustCall(func(_uniffiStatus *C.RustCallStatus) RustBufferI {
+		return GoRustBuffer{
+			inner: C.uniffi_fauna_launch_machine_fn_func_launch_recover_possibility(FfiConverterUint32INSTANCE.Lower(custodiedBoxes), _uniffiStatus),
 		}
 	}))
 }

@@ -16,11 +16,10 @@
 //! Producing the owing arm needs exactly one wire step to fail, and **which**
 //! step decides whether the retry can finish:
 //!
-//! * Refusing the **add** Commit is not it. `commit_add_successor` merges the
-//!   add into the old engine locally before the publish, so a refusal there
-//!   leaves the old engine an epoch ahead of the group with no way to
-//!   re-author — the retry answers `NeedsMemberReAdd`, which is § Propagation's
-//!   member-side remedy, not a finishable sweep.
+//! * Refusing the **add** Commit is not it. `commit_add_successor` only stages
+//!   the add, and the sweep clears it on a refusal, so nothing is left to
+//!   resume: the successor never joined, and the retry re-runs the whole
+//!   ceremony rather than the remove-only arm this hook exists to produce.
 //! * Refusing the **statement** is. The add landed, the successor joined, and
 //!   `sweep_one` aborts the group before remove-old *by design* (so that "the
 //!   old leaf is removed" keeps implying "the statement was offered to the

@@ -308,3 +308,94 @@ fn the_agent_binary_boots_in_the_user_domain_and_never_creates_the_container() {
          instance (installers/macos.md § Identifier domain, item 5)"
     );
 }
+
+/// How long the agent may take, from SIGTERM to its exit, while the nest it is
+/// provisioned for never answers (`sync-agent.md` § Packaging + lifecycle, the
+/// bounded-stop paragraph). The agent's own bound is 3 s; the rest is slack for a
+/// loaded machine — still seconds, not tens of seconds.
+const UNREACHABLE_EXIT_BOUND: Duration = Duration::from_secs(8);
+
+/// **The stop is bounded while the nest is unreachable** — the real binary, a
+/// capability for a nest that black-holes every connection, SIGTERM, a deadline
+/// on the exit.
+///
+/// Observed live: an agent whose nest had been deleted logged `SIGTERM — shutting
+/// down` at once and was still running passes 40 s later, until SIGKILL; a
+/// service manager's stop ends in a kill that way, and a hand-started agent holds
+/// its socket lock as long. The nest here is a listener the kernel completes
+/// handshakes for and nobody ever reads — the `connect timed out` shape of a
+/// vanished box, every connect in flight for as long as its own timeout.
+///
+/// The assertions: the agent exits inside the bound, and it exits — code 0 (the
+/// orderly path finished) or the overrun code 2 (the orderly path overran and the
+/// agent ended itself at its bound) — rather than being killed by the signal.
+#[test]
+fn the_agent_binary_stops_within_its_bound_while_its_nest_is_unreachable() {
+    // The black hole: bound and listening, never accepted — the backlog completes
+    // the TCP handshake and nothing ever answers the upgrade.
+    let hole = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let nest_url = format!("http://{}", hole.local_addr().unwrap());
+
+    let world = AgentWorld::new();
+    let mut agent = world.spawn_agent();
+    let socket = world.socket_path();
+    common::await_agent(&socket);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    common::expect_ok(
+        &socket,
+        fauna_ipc::sync::RequestMethod::ProvisionCapability(fauna_ipc::sync::SyncCapability::new(
+            vec![0x11; 32],
+            vec![0x42; 32],
+            nest_url,
+            hex::encode([0x07; 32]),
+            fauna_ipc::sync::BearerToken::new("unreachable-nest-bearer".into(), now + 3600),
+        )),
+    );
+    // Let every host take the capability and put its connect in flight.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        agent.try_wait().expect("try_wait must not error").is_none(),
+        "the agent exited before the signal"
+    );
+
+    // SAFETY: as in the first test — our own live, unreaped child.
+    let sent = Instant::now();
+    let rc = unsafe { libc::kill(agent.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(
+        rc,
+        0,
+        "kill(SIGTERM) failed: {}",
+        std::io::Error::last_os_error()
+    );
+
+    let status = loop {
+        if let Some(status) = agent.try_wait().expect("try_wait must not error") {
+            break status;
+        }
+        assert!(
+            sent.elapsed() < UNREACHABLE_EXIT_BOUND,
+            "the agent was still running {UNREACHABLE_EXIT_BOUND:?} after SIGTERM with its \
+             nest unreachable — the stop waits on something that does not observe it"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    eprintln!(
+        "stop under an unreachable nest: exit {status:?} after {:?}",
+        sent.elapsed()
+    );
+    assert_eq!(
+        status.signal(),
+        None,
+        "the agent was killed by the signal instead of handling it"
+    );
+    assert!(
+        matches!(status.code(), Some(0) | Some(2)),
+        "the agent stopped with {status:?} — neither the orderly exit (0) nor the \
+         overrun exit (2)"
+    );
+    drop(hole);
+}

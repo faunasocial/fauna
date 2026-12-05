@@ -303,11 +303,6 @@ public class RecoveryKitVM {
 
     // MARK: - The let-go of a dead generation
 
-    /// The let-go's confirm word — shared Rust's one constant
-    /// (`generation_let_go::LET_GO_CONFIRM_WORD`), so every app gates on the
-    /// same text. Never localized; only its prompt is.
-    static let letGoConfirmWord = recoveryLetGoConfirmWord()
-
     /// `recovery-kit-unreadable-status`, and the render gate of the whole trio:
     /// the line, its confirm field and its button render only while the shared
     /// projection answers one — never re-derived here from the id list.
@@ -315,10 +310,20 @@ public class RecoveryKitVM {
         deadGenerations.unreadableStatus
     }
 
-    /// Whether `recovery-kit-let-go-button` is armed — on the confirm word
-    /// alone.
+    /// `recovery-kit-let-go-button`'s answer — the shared
+    /// `recovery_let_go_possibility` over the last dead read and the confirm
+    /// field: absent while nothing is dead, blocked with the prompt naming the
+    /// word until the field holds it, else possible. The paint and `letGo()`
+    /// both ask it; no app compares the word itself (`ui/README.md` § Offer
+    /// only what is possible, rule 6).
+    public var letGoAnswer: Possibility {
+        recoveryLetGoPossibility(dead: deadGenerations, confirmWord: letGoConfirmInput)
+    }
+
+    /// Whether `recovery-kit-let-go-button` is armed: the shared answer is
+    /// possible and no ceremony is in flight (app state, kept beside it).
     public var letGoArmed: Bool {
-        letGoConfirmInput == Self.letGoConfirmWord && !busy
+        letGoAnswer.isPossible && !busy
     }
 
     /// Read the dead generations from the account runtime, at hydrate.
@@ -330,7 +335,7 @@ public class RecoveryKitVM {
     /// `recovery-kit-let-go-button` — the user's confirmed act
     /// (`account-data-taxonomy.md` clause (3)(j)).
     ///
-    /// The confirm word is re-checked **here**, not only in the render, for the
+    /// The shared answer is asked again **here**, not only in the render, for the
     /// stolen gate's reason: a test agent driving the id reaches this handler,
     /// and the data cannot be brought back. The refreshed dead read REPLACES
     /// the list, so the trio leaves the screen once nothing is dead; what the
@@ -339,8 +344,10 @@ public class RecoveryKitVM {
     /// skipped.
     public func letGo() async {
         guard !busy else { return }
-        guard letGoConfirmInput == Self.letGoConfirmWord else {
-            setErrorText(L.settings.recoveryKit.letGoConfirmPlaceholder)
+        if let refusal = letGoAnswer.refusal {
+            // Rule 7: a refused press says why; an absent answer (nothing
+            // dead — the trio should not be on screen) has nothing to add.
+            if !refusal.isEmpty { setErrorText(refusal) }
             return
         }
         guard let api else { return }
@@ -458,12 +465,10 @@ public class RecoveryKitVM {
         onSucceeded: @escaping (String) -> Void
     ) async {
         guard let api, !busy else { return }
-        guard stolenConfirmInput == Self.stolenConfirmWord else {
-            setErrorText(L.settings.recoveryKit.stolenConfirmPlaceholder)
-            return
-        }
-        guard !phraseInput.isEmpty else {
-            setErrorText(L.settings.recoveryKit.kitPhraseRequired)
+        // The press asks what the paint asked: the shared draft answer (kit
+        // first, then the word), refusing with its reason.
+        if let refusal = stolenAnswer.refusal {
+            setErrorText(refusal)
             return
         }
         busy = true
@@ -839,12 +844,6 @@ public class RecoveryKitVM {
 
 
 
-    /// The type-to-confirm token. **Never localized** — only its prompt is
-    /// (`recovery_kit.stolen_confirm_placeholder`), or the gate would differ per
-    /// locale. Every app spells the same literal at its own call site, exactly as
-    /// account deletion spells `"DELETE"`.
-    static let stolenConfirmWord = "SUCCEED"
-
     /// Whether the succession trigger and its type-to-confirm gate render. Per
     /// `settings.md` § Recovery kit the stolen action belongs to "stolen
     /// (any)" — every state — and `allows_stolen` being unconditionally true
@@ -866,12 +865,17 @@ public class RecoveryKitVM {
         status?.allowsStolen != false
     }
 
-    /// Whether `identity-stolen-button` is armed. The confirm gate is a **second**
-    /// condition, not a replacement for the status one — `allowsStolen` is
-    /// unconditionally true, so this gate is the only thing between a stray click
-    /// and a re-pointed account.
-    public var stolenArmed: Bool {
-        stolenConfirmInput == Self.stolenConfirmWord && !busy
+    /// `identity-stolen-button`'s one answer: the shared draft predicate
+    /// (`recovery_stolen_entry_possibility` — a kit pasted, then the
+    /// never-localized confirm word; `docs/goal/ui/README.md` § Offer only
+    /// what is possible, rule 4's form case), then no ceremony in flight. The
+    /// confirm gate is a **second** condition, not a replacement for the
+    /// status one — `allowsStolen` is unconditionally true, so this answer is
+    /// the only thing between a stray click and a re-pointed account; the
+    /// press re-asks it.
+    public var stolenAnswer: Possibility {
+        recoveryStolenEntryPossibility(phrase: phraseInput, confirmWord: stolenConfirmInput)
+            .and(writeAfterReadPossibility(read: .resolved, idle: !busy))
     }
 
     /// The phrase field renders while a ceremony that consumes one is

@@ -49,5 +49,22 @@ struct SharedKeychainItemE2ETests {
 
         #expect(SharedKeychainItem.systemKeychainCalls == before)
     }
+
+    /// The File Provider reconcile lift sends one e2e seat to the system keychain, and that seat
+    /// is the appex-embedding bundle alone (`on-demand-files-apple.md` § Apple File Provider
+    /// binding, *Headless-first testing*). This test process embeds no extension, as the bare e2e
+    /// binary embeds none: with the lift's variable set it must still read the lift as off and
+    /// keep every item in memory.
+    @Test func theReconcileLiftIsNotHonouredWithoutTheEmbeddedExtension() {
+        setenv("FAUNA_E2E_BRIDGE", "1", 1)
+        setenv("FAUNA_E2E_FILE_PROVIDER_RECONCILE", "1", 1)
+        defer {
+            unsetenv("FAUNA_E2E_BRIDGE")
+            unsetenv("FAUNA_E2E_FILE_PROVIDER_RECONCILE")
+        }
+        #expect(!FaunaE2E.embedsFileProviderExtension)
+        #expect(!FaunaE2E.fileProviderReconcile)
+        #expect(SharedKeychainItem.e2eHeldInMemory)
+    }
 }
 #endif

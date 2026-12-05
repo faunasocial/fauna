@@ -116,7 +116,7 @@ def _wait_calendars_ready(app, *, timeout: float = 90.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         app.events.navigate()
-        if app.driver.count("calendar-item") > 0:
+        if app.events.calendar_names():
             return
         time.sleep(3.0)
     pytest.fail(f"client Events page never loaded a calendar within {timeout:.0f}s")

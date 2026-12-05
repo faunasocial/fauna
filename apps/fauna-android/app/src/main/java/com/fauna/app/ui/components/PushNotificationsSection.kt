@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.fauna.app.R
+import com.fauna.app.ui.screen.settings.settingsSearchTarget
 import com.fauna.app.ui.viewmodel.PushNotificationsVM
 import social.fauna.generated.Ids
 
@@ -95,6 +96,7 @@ fun PushNotificationsContent(
                     enabled = !busy,
                     modifier = Modifier
                         .testTag(Ids.PUSH_NOTIFICATIONS_OPT_IN_TOGGLE)
+                        .settingsSearchTarget(Ids.PUSH_NOTIFICATIONS_OPT_IN_TOGGLE, enabled = !busy)
                         .semantics { stateDescription = if (optedIn) "on" else "off" },
                 )
             }

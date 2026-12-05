@@ -6,7 +6,6 @@
 
 import {
   generationPathText,
-  generationShowsRestore,
   generationNoticeText,
   holdersStatusText,
   showsTrustEmpty,
@@ -28,22 +27,8 @@ function generationRow(status: 'Listed' | 'Unreachable', path: string | null): T
   };
 }
 
-// Mutation 1 (nests.md:122): an Unreachable row must never offer the restore
-// affordance — there is no address to restore, and offering it would imply
-// we knew something we do not.
-Deno.test('an unreachable row offers no restore', () => {
-  const row = generationRow('Unreachable', null);
-  if (generationShowsRestore(row)) {
-    throw new Error('an unreachable row must not show the restore affordance');
-  }
-});
-
-Deno.test('a listed row offers restore', () => {
-  const row = generationRow('Listed', '/Mail/2026');
-  if (!generationShowsRestore(row)) {
-    throw new Error('a listed row must show the restore affordance');
-  }
-});
+// Mutation 1 (nests.md:122), the restore affordance, is the shared
+// `TrustGenerationRow::restore_possibility`'s: see nests-possibility-contract.test.ts.
 
 // Mutation 2 (nests.md:123): a path-less Listed row (a sealed custody
 // row with its path scrubbed) must render its hash, never be hidden or skipped —

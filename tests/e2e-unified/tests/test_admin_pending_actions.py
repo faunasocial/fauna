@@ -20,8 +20,10 @@ controls (convention 8 — the mutations are UI actions):
    needs — on this one-admin nest, none: the quorum is capped at the peers who
    could give one (`pending_actions::effective_quorum`), so the grant executes
    on the delay alone instead of expiring;
-3. approving one's own action is refused, and the refusal lands on the
-   page-scoped `admin-users-action-error` (`admin.md` § Errors);
+3. one's own scheduled action offers no Approve at all — the nest would
+   refuse it as self-approval, and what this person can never do here is not
+   shown (`ui/README.md` § Offer only what is possible;
+   `fauna_client_admin::pending_approve_possibility` answers `Absent`);
 4. `admin-pending-action-cancel-button` is ONE CLICK and removes the row, and
    the nest's own record of the action reads `cancelled` — the sanctioned
    black-box VERIFICATION (convention 8's carve-out).
@@ -112,12 +114,12 @@ def test_a_scheduled_grant_is_listed_and_cancellable_from_the_admin_console(
         f"approvals rather than expire unapproved; the row reads {approvals!r}"
     )
 
-    # (3) Self-approval is refused, on the page's own error line.
-    admin_app.admin.approve_pending_action(index)
-    wait_until(
-        lambda: admin_app.admin.users_action_error_text(),
-        RPC_ROUNDTRIP_S,
-        diagnose=lambda: "approving one's own action must be refused and say so",
+    # (3) One's own action offers no Approve: the nest refuses self-approval,
+    # so the shared answer is Absent and the row paints no button (the press
+    # this step used to make met a 404 on tui once apps 6167 hid it).
+    assert not admin_app.admin.pending_action_approve_offered(index), (
+        "one's own scheduled action must offer no Approve (the nest refuses "
+        f"self-approval); row: {admin_app.admin.pending_action_descriptions()!r}"
     )
 
     # (4) One click cancels; the nest's record agrees.

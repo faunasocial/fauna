@@ -66,7 +66,12 @@ def _attempt_module():
     return mod
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, readings: tuple[str, ...] = ()) -> int:
+    """The recipe. `readings` is no flag: it is a store reader's in-process argument (the
+    period pass, `_store_period.write_in_tree`) naming the dated reading sentences its
+    answer introduces; a `--note` alone may only carry forward one the cell already holds
+    (`_store_review.reading_faults`; task-kinds.md § Kinds → *A proof may read the store
+    record*, hold (ii))."""
     ap = argparse.ArgumentParser(prog="just store-review", description=__doc__.split("\n\n")[0])
     ap.add_argument("store", nargs="?", choices=sr.STORES)
     ap.add_argument("version", nargs="?")
@@ -112,6 +117,7 @@ def main(argv: list[str] | None = None) -> int:
             build=args.build,
             flavour=args.flavour,
             note=args.note,
+            readings=tuple(readings),
         )
     except sr.RecordError as err:
         print(f"store-review: refused: {err}", file=sys.stderr)

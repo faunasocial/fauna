@@ -30,9 +30,12 @@ import time
 
 import pytest
 
+from helpers import budgets
 from helpers.budgets import MLS_HANDSHAKE_S
 from helpers.mail_client_ui import route_inbound_mail_to_app
 from helpers.mail_wire import _connect_smtp_starttls
+from helpers.nav_tab_click import click_nav_tab
+from helpers.use_case_walk import assert_use_case_walked
 from helpers.waiting import wait_until
 
 # Client-driven SMTP receive runs the real shared receive loop
@@ -89,6 +92,7 @@ def _deliver_inbound(mx_port: int, server_name: str, recipient_addr: str,
         conn.cmd("QUIT", "221", deadline)
 
 
+@pytest.mark.use_case("receive-mail-at-the-firms-domain")
 @pytest.mark.feature("email-in-conversations")
 def test_client_driven_receive_renders_decrypted(
     logged_in_app, mail_bridge_mta, nest_instance, test_user
@@ -171,3 +175,32 @@ def test_client_driven_receive_renders_decrypted(
     assert found.rail == "Smtp", (
         f"received mail must land on the Smtp rail; got {found.rail!r}"
     )
+
+    # ── 5. The use case (docs/use-cases/receive-mail-at-the-firms-domain.md),
+    # walked as a person does from where a signed-in user starts, the feed: the
+    # Conversations tab, the mail's row in the list, then its text in the thread.
+    d = app.driver
+    app.feed.navigate()
+    click_nav_tab(d, "conversations-tab", canary="new-conversation-button")
+    wait_until(
+        lambda: any(nonce in row for row in d.get_texts("conversation-item")),
+        budgets.UI_SETTLE_S,
+        diagnose=lambda: (
+            f"the mail tagged {nonce!r} is in the conversations state but no "
+            f"conversation-item row shows it: {d.get_texts('conversation-item')[:5]}; "
+            f"error={app.error_text()!r}"
+        ),
+    )
+    app.conversations.open_thread_by_id(found.thread_id)
+    wait_until(
+        lambda: any(
+            nonce in d.get_text("dm-message-text", index=i)
+            for i in range(d.count("dm-message-text"))
+        ),
+        budgets.UI_SETTLE_S,
+        diagnose=lambda: (
+            f"opening the mail tagged {nonce!r} showed no message carrying it: "
+            f"{d.diagnose('dm-message-text')}; error={app.error_text()!r}"
+        ),
+    )
+    assert_use_case_walked(d, "receive-mail-at-the-firms-domain")

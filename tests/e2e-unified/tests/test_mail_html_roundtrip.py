@@ -42,6 +42,8 @@ import pytest
 
 from helpers.budgets import UI_SETTLE_S
 from helpers.mail_client_ui import claim_enable_and_ready, deliver_inbound
+from helpers.nav_tab_click import click_nav_tab
+from helpers.use_case_walk import assert_use_case_walked
 from helpers.waiting import wait_until
 
 # `real_conversations`: a native app (windows, macOS/iOS) starts the REAL shared-Rust
@@ -449,6 +451,7 @@ def _bubble_index(app, word: str) -> tuple[int] | None:
     return None
 
 
+@pytest.mark.use_case("read-a-mail")
 @pytest.mark.feature("email-in-conversations")
 def test_html_mail_keeps_quotes_lists_and_bold_italic_and_the_sent_copy_renders_formatted(
     app, unclaimed_mail_nest_ui
@@ -501,6 +504,10 @@ def test_html_mail_keeps_quotes_lists_and_bold_italic_and_the_sent_copy_renders_
         f"threads: {[(t.label, t.snippet) for t in app.conversations.list_threads()]}; "
         f"error: {app.error_text()!r}; {nest.bridge_log_hint()}",
     )
+    # The reading use case's first act is the person's tap on the tab: leave
+    # by a state write (it records no gesture) and tap Conversations.
+    app.feed.navigate()
+    click_nav_tab(app.driver, "conversations-tab", canary="conversation-item")
     app.conversations.open_thread_for_sender(rin)
     index = wait_until(
         lambda: _bubble_index(app, f"first-{rin}"),
@@ -509,6 +516,9 @@ def test_html_mail_keeps_quotes_lists_and_bold_italic_and_the_sent_copy_renders_
         f"{app.driver.get_texts('dm-message-text')!r}; error: {app.error_text()!r}",
     )[0]
     _assert_rendered_structure(app, index, rin, "the received HTML mail")
+    # The reading use case (docs/use-cases/read-a-mail.md) ends here: the
+    # Conversations tab, the mail's row, its formatted text in the thread.
+    assert_use_case_walked(app.driver, "read-a-mail")
 
     # ── SENT: the same shapes, written as markdown in the app ──────────────────
     out = f"htmlsent{int(time.time() * 1000)}qx"

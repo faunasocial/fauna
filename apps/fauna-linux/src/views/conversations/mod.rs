@@ -36,6 +36,42 @@ use fauna_conversations::ConversationsManager;
 
 use crate::conversations::observer;
 
+/// The shared answer for a thread or room control a role or the rail decides
+/// (`ThreadCapabilities::possibility`; `ui/conversations.md` § Errors & edge
+/// cases → *Controls this person can never use*), for the viewer's role in
+/// the room (`None` on a policy-less thread). Every such control on this page
+/// is painted from it through [`crate::possible::paint`] and its handler asks
+/// the same answer, so linux never decides absent-versus-blocked itself.
+pub(crate) fn thread_control(
+    detail: &fauna_conversations::snapshot::ThreadDetail,
+    control: fauna_conversations::ThreadControl,
+) -> fauna_core::possibility::Possibility {
+    let my_role = detail.room.as_ref().and_then(|room| room.my_role);
+    detail.capabilities.possibility(control, my_role)
+}
+
+/// Whether `control` is possible in the open new-thread composer — the same
+/// `new_thread_possibility` answer [`compose_bar::ComposeBar::paint_new_thread_controls`]
+/// painted, asked again by the handler (`ui/README.md` § Offer only what is
+/// possible, rule 6). A refusal is said on `error-message` with the reason the
+/// paint showed, never dropped (rule 7); `false` means the handler stops.
+pub(crate) fn new_thread_control(
+    manager: &ConversationsManager,
+    client: &crate::client::FaunaClient,
+    control: fauna_conversations::NewThreadControl,
+) -> bool {
+    let compose = manager.snapshot().new_thread_compose;
+    let answer = fauna_conversations::new_thread_possibility(compose.as_ref(), control);
+    if let Some(reason) = answer.reason() {
+        client.tx().send(crate::app::UiMessage::Action(
+            crate::app::ActionResult::FailedLocalized {
+                message: reason.resolve(crate::i18n::strings::lookup),
+            },
+        ));
+    }
+    answer.is_possible()
+}
+
 /// Build the conversations page widget. Returns the outer `NavigationSplitView`
 /// for placement into the main window's `gtk::Stack`. The page owns its own
 /// observer subscription; calling `build_conversations_view` repeatedly
@@ -72,14 +108,28 @@ pub fn build_conversations_view(
         .title(crate::i18n::strings::conversations::list::TITLE)
         .child(&list_pane.root)
         .build();
+    // The detail's header carries the way back to the list while the split is
+    // collapsed (compact's push stack); wider, the list beside it is the way
+    // back and the header is not painted.
+    let detail_header = adw::HeaderBar::builder()
+        .show_end_title_buttons(false)
+        .show_start_title_buttons(false)
+        .visible(false)
+        .build();
+    let detail_column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    detail_column.append(&detail_header);
+    detail_column.append(&detail_pane.root);
     let detail_page = adw::NavigationPage::builder()
         .title(crate::i18n::strings::conversations::detail::TITLE)
-        .child(&detail_pane.root)
+        .child(&detail_column)
         .build();
 
     let split = adw::NavigationSplitView::new();
     split.set_sidebar(Some(&list_page));
     split.set_content(Some(&detail_page));
+    split.connect_collapsed_notify(move |split| {
+        detail_header.set_visible(split.is_collapsed());
+    });
 
     // Re-entering the page re-reads the open thread's withheld badges
     // (`dm-message-withheld-badge`): a decision made while the author was elsewhere
@@ -103,7 +153,7 @@ pub fn build_conversations_view(
         let manager = manager.clone();
         // Initial render so the empty state shows correctly even
         // before the first mutation.
-        refresh(&manager, &list_pane, &detail_pane);
+        refresh(&manager, &list_pane, &detail_pane, &split);
         {
             // Self-terminate when this view's window is torn down. The
             // authenticated window is rebuilt on every session change (re-login,
@@ -121,6 +171,7 @@ pub fn build_conversations_view(
             // closes our now-orphaned dialog and frees the observer, leaving only
             // the live window's observer attached.
             let panes = Rc::new((list_pane, detail_pane));
+            let split_weak = split.downgrade();
             // A change to the reporter-side hide list (a report just filed, or
             // the list landing after sign-in) is a render source outside the
             // manager's snapshot: re-render the open thread through the same
@@ -128,6 +179,7 @@ pub fn build_conversations_view(
             {
                 let panes = Rc::clone(&panes);
                 let manager = manager.clone();
+                let split_weak = split_weak.clone();
                 let mut was_rooted = false;
                 crate::async_helper::spawn_wake_loop(
                     crate::report::subscribe_repaint(),
@@ -137,7 +189,9 @@ pub fn build_conversations_view(
                         } else if was_rooted {
                             return glib::ControlFlow::Break;
                         }
-                        refresh(&manager, &panes.0, &panes.1);
+                        if let Some(split) = split_weak.upgrade() {
+                            refresh(&manager, &panes.0, &panes.1, &split);
+                        }
                         glib::ControlFlow::Continue
                     },
                 );
@@ -151,7 +205,9 @@ pub fn build_conversations_view(
                 } else if was_rooted {
                     return glib::ControlFlow::Break;
                 }
-                refresh(&manager, &panes.0, &panes.1);
+                if let Some(split) = split_weak.upgrade() {
+                    refresh(&manager, &panes.0, &panes.1, &split);
+                }
                 glib::ControlFlow::Continue
             });
         }
@@ -164,15 +220,28 @@ fn refresh(
     manager: &Arc<ConversationsManager>,
     list_pane: &list::ConversationList,
     detail_pane: &detail::ConversationDetail,
+    split: &adw::NavigationSplitView,
 ) {
     let snap = manager.snapshot();
+    // The detail shows a new-thread compose over a selected thread (the
+    // detail's own stack order), else the selected thread.
+    let selection = if snap.new_thread_compose.is_some() {
+        Some("new-thread".to_string())
+    } else {
+        snap.selected_thread_id
+            .as_ref()
+            .map(|i| format!("thread:{}", i.0))
+    };
+    crate::layout_class::note_selection(split, selection.as_deref());
     let active_detail = snap
         .selected_thread_id
         .as_ref()
         .and_then(|id| manager.thread_detail(id.clone()));
     list_pane.render_invitations(&snap.room_invitations);
+    list_pane.render_sort(snap.sort);
     list_pane.render(
         &snap.threads,
+        snap.loaded,
         snap.selected_thread_id.as_ref().map(|i| i.0.as_str()),
     );
     // Linux app doesn't yet thread the local user's display handle

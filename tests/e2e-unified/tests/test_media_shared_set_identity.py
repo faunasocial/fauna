@@ -14,9 +14,9 @@ sentence a user lives, through two real tui seats on one handled nest:
 3. with the shared set chosen, the member uploads a file: it lands in the
    owner's set — the owner's Media lists it — and not in the member's own
    same-named set (clauses (d)/(e));
-4. the owner takes write access away; the member's next upload into the shared
-   set is refused with its reason on `error-message` before anything is sent,
-   and the owner sees nothing new (clause (d)).
+4. the owner takes write access away; with the shared set chosen, the member's
+   upload controls are blocked with the reader's reason before anything is
+   pressed (clause (d); `media.md` § What this person may write, rule 1).
 
 Each step reads its own observable (convention 6): the painted option labels,
 the select's value membership (the driver refuses an unoffered value), each
@@ -298,30 +298,74 @@ def test_a_same_named_shared_set_is_its_own_option_and_upload_target(
         diagnose=lambda: f"the demotion never persisted; error={owner_app.error_text()!r}",
     )
 
-    refused = tmp_path / f"refused-{secrets.token_hex(3)}.txt"
-    refused.write_text(f"must never land — {secrets.token_hex(8)}\n")
+    # The refusal is offered before anything is pressed (`media.md` § What this
+    # person may write, rule 1, ruled 2026-11-16): with the shared set chosen,
+    # `file-upload` and `upload-button` stay visible (picking another folder
+    # lifts the block) but are not live, and the reason beside `upload-button`
+    # is the reader's. An actuation route refuses to drive a disabled control
+    # (convention 11), so the journey reads the painted block, not a press.
+    # An app whose driver cannot read a painted reason yet (the
+    # `blocked-reason-read` surface; windows has not lifted the Media gate)
+    # still answers at the press, so it keeps the press's refusal.
+    from helpers.app_surface import app_name, surface_built
 
-    def _refused_with_reason():
+    reason = S.media.error_read_only_shared_folder
+    md = member_app.driver
+    if not surface_built("blocked-reason-read", app_name(md)):
+        refused = tmp_path / f"refused-{secrets.token_hex(3)}.txt"
+        refused.write_text(f"must never land — {secrets.token_hex(8)}\n")
+
+        def _refused_with_reason():
+            mm.reenter()
+            mm.ensure_loaded()
+            mm.set_filter(shared_value)
+            mm.upload_file(str(refused))
+            return mm.wait_for_error(timeout=5.0) and (
+                member_app.error_text() == reason
+            )
+
+        wait_until(
+            _refused_with_reason,
+            60.0,
+            interval=2.0,
+            diagnose=lambda: (
+                f"[member] an upload into a set shared to read must be refused "
+                f"with its reason; error={member_app.error_text()!r}"
+            ),
+        )
+        assert refused.name not in _scoped_names(owner_app, set_name), (
+            "a refused upload must never reach the owner's set"
+        )
+        return
+
+    def _diag(element: str) -> str:
+        return md.diagnose(element, attrs=("enabled", "reason", "title"))
+
+    def _blocked_as_reader():
         mm.reenter()
         mm.ensure_loaded()
         mm.set_filter(shared_value)
-        mm.upload_file(str(refused))
-        return mm.wait_for_error(timeout=5.0) and (
-            member_app.error_text() == S.media.error_read_only_shared_folder
+        return (
+            not md.is_enabled("upload-button")
+            and not md.is_enabled("file-upload")
+            and md.blocked_reason("upload-button") == reason
         )
 
     wait_until(
-        _refused_with_reason,
+        _blocked_as_reader,
         60.0,
         interval=2.0,
         diagnose=lambda: (
-            f"[member] an upload into a set shared to read must be refused with "
-            f"its reason; error={member_app.error_text()!r}"
+            f"[member] with a set shared to read chosen, the upload controls must "
+            f"be blocked with {reason!r}: {_diag('upload-button')}; "
+            f"{_diag('file-upload')}; error={member_app.error_text()!r}"
         ),
     )
-    assert refused.name not in _scoped_names(owner_app, set_name), (
-        "a refused upload must never reach the owner's set"
-    )
+    for element in ("upload-button", "file-upload"):
+        assert not md.is_absent(element), (
+            f"[member] {element} must stay visible in a read-only set; picking "
+            f"another folder lifts the block: {_diag(element)}"
+        )
 
 
 @pytest.mark.parametrize(
@@ -417,7 +461,14 @@ def test_a_namesake_made_before_the_accept_does_not_hide_the_shared_set(
     "folder_share_owner_app,folder_share_recipient_app",
     # tui leads (outcome 26 of `docs/features/share-a-folder.md`); the other
     # apps add their pair as they are witnessed.
-    [("tui", "tui")],
+    [
+        ("tui", "tui"),
+        # android is the MEMBER (a tui owner granting to the phone): its Media
+        # versions and delete pass the item's row (`filterValue`) and its
+        # restore stamps the version's own row (`FileVersionInfo::folder_id`),
+        # so none resolves by name. First run owed on the host emulator.
+        pytest.param("tui", "android", marks=pytest.mark.android),
+    ],
     indirect=True,
 )
 @pytest.mark.real_conversations

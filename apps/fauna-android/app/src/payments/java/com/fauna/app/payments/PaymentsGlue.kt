@@ -78,6 +78,12 @@ fun ApiClient.paymentsWebhookUrl(kind: String): String {
 fun paymentsReturnUrl(siteOrigin: String, kind: String): String =
     com.fauna.ffi.paymentsReturnUrl(siteOrigin, kind)
 
+/** `subscription-provider-form-return-url-copy-button`'s answer — the shared
+ *  `fauna_client_payments::return_url_copy_possibility` over the creator's
+ *  web-site origin (`null` with no public web address). */
+fun paymentsReturnUrlCopyPossibility(siteOrigin: String?): uniffi.fauna_core.Possibility =
+    com.fauna.ffi.paymentsReturnUrlCopyPossibility(siteOrigin)
+
 /** The creator's web-site origin for the §4 return-URL display — the shared
  *  `WebPublishStore` resolution (active custom domain > enabled subdomain) the
  *  `web-settings` page shows, so the two surfaces never disagree. Every build type that takes

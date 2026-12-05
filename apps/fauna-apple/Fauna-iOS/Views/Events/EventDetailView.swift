@@ -221,6 +221,7 @@ struct EventDetailView: View {
         }
         .navigationTitle(L.events.detailTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .faunaShortWindowHeader()
     }
 
     /// Shared logic — FaunaKit's `submitInvite(vm:inviteEmail:)`.

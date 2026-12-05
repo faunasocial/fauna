@@ -283,3 +283,56 @@ def test_a_nest_the_image_does_not_run_says_so_and_its_controls_are_inert(
     assert reply["enactable"] is False, reply
     assert not reply.get("channel"), reply
     assert _health(nest)["update_channel"] is None
+
+
+@pytest.fixture(scope="module")
+def journey_channel_nest(request, nest_mode, tmp_path_factory):
+    """Installed from a commit tag, like ``pinned_channel_nest``, but its own:
+    the pinned test leaves that one on Stable, and this journey starts from a
+    box that follows nothing."""
+    nest, cleanup = _dedicated(
+        request, nest_mode, tmp_path_factory, "update-channel-ui-journey",
+        {"FAUNA_IMAGE_TAG": "sha-abc1234"},
+    )
+    try:
+        yield nest
+    finally:
+        cleanup()
+
+
+@pytest.fixture
+def journey_channel_spa_url(static_dir, journey_channel_nest):
+    from conftest import _serve_spa_proxy
+
+    url, server = _serve_spa_proxy(static_dir, journey_channel_nest["url"])
+    yield url
+    server.shutdown()
+
+
+@pytest.mark.use_case("update-the-nest")
+@pytest.mark.feature("admin-nest")
+def test_admin_puts_a_pinned_box_on_stable_by_gestures(request, app, journey_channel_nest):
+    """The use case ``update-the-nest`` (``docs/use-cases/update-the-nest.md``),
+    walked from the feed: the admin tab, the nest page's rail row, Stable, save,
+    and the status line saying the box now follows Stable. The release the box
+    then takes is the updater's, on the box's own next check (``update-channel.md``
+    § The updater) — the world this journey does not reach (convention 8,
+    carve-out (b))."""
+    from conftest import _login_admin_on_primary
+    from helpers.use_case_walk import assert_use_case_walked
+
+    nest = journey_channel_nest
+    _login_admin_on_primary(app, request, nest, spa_url_fixture="journey_channel_spa_url",
+                            fixture_name="update-the-nest journey")
+    version = _health(nest)["version"]
+
+    app.admin.open_page_by_click("admin-nest", "admin-nest-update-channel-status")
+    pinned = S.admin.nest_page.update_channel_status_pinned(version=version)
+    assert _wait_for(lambda: app.admin.update_channel_status_text() == pinned), (
+        f"the box must start following no channel; status "
+        f"{app.admin.update_channel_status_text()!r}, error: {app.error_text()!r}"
+    )
+
+    _choose(app, nest, "stable",
+            S.admin.nest_page.update_channel_status_following_stable(version=version))
+    assert_use_case_walked(app.driver, "update-the-nest")

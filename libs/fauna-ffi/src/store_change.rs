@@ -56,6 +56,46 @@ fn notify() {
     }
 }
 
+/// The app's one **store-ready** handler — the edge the store-change notice
+/// deliberately is not: assembly is not a change, so the watch seeds silently
+/// at the store's mount, and a read made before the mount (one that waited
+/// out the ledger-ready wait and was refused not-ready, `common.needs_nest`)
+/// would otherwise not be read again until the next visit
+/// (`docs/goal/ui/mail-settings.md` § Errors & edge cases, *Controls wait for
+/// their reads*). tui's twin is its `AccountStoreReady` message. Called once
+/// per installed runtime, on a runtime thread — hop before touching UI state.
+/// The app re-reads only what has not resolved: unlike the notice, this never
+/// refreshes every open page once per login.
+#[uniffi::export(with_foreign)]
+pub trait FfiStoreReadyListener: Send + Sync {
+    /// An account store was installed for this process's session.
+    fn store_ready(&self);
+}
+
+/// This process's store-ready listener (one per process, as [`LISTENER`]).
+static READY_LISTENER: Mutex<Option<Arc<dyn FfiStoreReadyListener>>> = Mutex::new(None);
+
+/// Register the app's store-ready handler, replacing any earlier one; `None`
+/// clears it. Call once at app start — like the store-change listener, the
+/// registration survives sign-out and account switch. Additive (2026-11-20).
+#[uniffi::export]
+pub fn set_store_ready_listener(listener: Option<Arc<dyn FfiStoreReadyListener>>) {
+    *READY_LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = listener;
+}
+
+/// Deliver the store-ready edge to the registered listener, if any — called
+/// by the account runtime's store edge once a store is installed. The slot's
+/// lock is released before the foreign call.
+pub(crate) fn notify_ready() {
+    let listener = READY_LISTENER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(listener) = listener {
+        listener.store_ready();
+    }
+}
+
 /// Relay `store`'s watch to the listener until its runtime is gone — sign-out's
 /// deterministic shutdown makes the floor's read err — so the handle clone
 /// held here never keeps alive a runtime the app has let go of.
@@ -83,6 +123,44 @@ pub(crate) mod tests {
         fn store_changed(&self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// A listener that counts its store-ready calls.
+    #[derive(Default)]
+    struct CountingReady(AtomicUsize);
+
+    impl FfiStoreReadyListener for CountingReady {
+        fn store_ready(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_store_ready_edge_reaches_its_own_listener_not_the_notice() {
+        let _slot = SLOT_TESTS.lock().await;
+        set_store_ready_listener(None);
+        notify_ready(); // nobody registered: dropped, not a panic
+
+        let change = Arc::new(Counting::default());
+        set_store_change_listener(Some(change.clone()));
+        let ready = Arc::new(CountingReady::default());
+        set_store_ready_listener(Some(ready.clone()));
+        notify_ready();
+        assert_eq!(ready.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            change.0.load(Ordering::SeqCst),
+            0,
+            "the mount is not a store change: the notice stays silent"
+        );
+
+        set_store_ready_listener(None);
+        notify_ready();
+        assert_eq!(
+            ready.0.load(Ordering::SeqCst),
+            1,
+            "a cleared listener hears nothing more"
+        );
+        set_store_change_listener(None);
     }
 
     #[tokio::test]

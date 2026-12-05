@@ -329,7 +329,13 @@ async fn duplicate_agent_in_second_logon_session_terminates_instead_of_degrading
 
     let result = tokio::time::timeout(
         Duration::from_secs(30),
-        crate::service::run_agent_with_store(&pipe, Some(agent_tmp.path()), store),
+        // No close request ever reaches this duplicate: it must end on its own.
+        crate::service::run_agent_with_store(
+            &pipe,
+            Some(agent_tmp.path()),
+            store,
+            std::future::pending::<()>(),
+        ),
     )
     .await
     .expect(

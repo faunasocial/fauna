@@ -20,6 +20,8 @@
 use std::collections::BTreeSet;
 
 use fauna_core::localized::LocalizedText;
+#[cfg(feature = "value-format")]
+use fauna_sync_engine::generation_let_go::let_go_possibility;
 use fauna_sync_engine::generation_let_go::{
     DeadGeneration, LET_GO_CONFIRM_WORD, unreadable_status,
 };
@@ -77,6 +79,38 @@ pub struct FfiLetGoOutcome {
 #[uniffi::export]
 pub fn recovery_let_go_confirm_word() -> String {
     LET_GO_CONFIRM_WORD.to_string()
+}
+
+/// `recovery-kit-let-go-button`'s answer (`docs/goal/ui/README.md`
+/// § Offer only what is possible, rules 2, 4 and 6): the FFI door to the
+/// shared `generation_let_go::let_go_possibility` over the section's last
+/// dead read and what `recovery-kit-let-go-confirm-field` holds — absent while
+/// nothing is dead, blocked with the prompt naming the word until the field
+/// holds it, else possible. The app paints the button from it and its let-go
+/// action asks it again before [`recovery_let_go`], so no app compares the
+/// word itself.
+#[cfg(feature = "value-format")]
+#[uniffi::export]
+pub fn recovery_let_go_possibility(
+    dead: FfiDeadGenerations,
+    confirm_word: String,
+) -> fauna_core::possibility::Possibility {
+    let_go_possibility(&dead_for_the_gate(&dead), &confirm_word)
+}
+
+/// The dead read as the shared predicate takes it. The predicate reads only
+/// whether anything is dead, so each listed id stands for one generation; the
+/// counts and dates the record no longer carries play no part in the answer.
+#[cfg(feature = "value-format")]
+fn dead_for_the_gate(dead: &FfiDeadGenerations) -> Vec<DeadGeneration> {
+    dead.generation_ids
+        .iter()
+        .map(|id| DeadGeneration {
+            generation_id: <[u8; 32]>::try_from(id.as_slice()).unwrap_or([0; 32]),
+            minted_at_ms: None,
+            live_rows: 0,
+        })
+        .collect()
 }
 
 /// The dead generations of this account's fleet scope — what the Settings
@@ -188,6 +222,32 @@ mod tests {
         let set = generation_set(&[vec![1u8; 32], vec![2u8; 32]]).expect("two 32-byte ids");
         assert_eq!(set, BTreeSet::from([[1u8; 32], [2u8; 32]]));
         assert!(generation_set(&[vec![1u8; 32], vec![2u8; 31]]).is_err());
+    }
+
+    /// The let-go door forwards the shared answer: absent while the read lists
+    /// nothing dead, blocked with the prompt until the word is typed, then
+    /// possible.
+    #[cfg(feature = "value-format")]
+    #[test]
+    fn let_go_door_forwards_the_shared_answer() {
+        use fauna_core::possibility::Possibility;
+        let none = FfiDeadGenerations::default();
+        assert_eq!(
+            recovery_let_go_possibility(none, LET_GO_CONFIRM_WORD.into()),
+            Possibility::Absent
+        );
+        let some = FfiDeadGenerations {
+            generation_ids: vec![vec![1u8; 32]],
+            unreadable_status: None,
+        };
+        assert_eq!(
+            recovery_let_go_possibility(some.clone(), "let go".into())
+                .reason()
+                .map(|r| r.key.clone())
+                .as_deref(),
+            Some("settings.recovery_kit.let_go_confirm_placeholder")
+        );
+        assert!(recovery_let_go_possibility(some, LET_GO_CONFIRM_WORD.into()).is_possible());
     }
 
     /// The gate word is shared Rust's constant, not a second spelling.

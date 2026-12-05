@@ -33,7 +33,7 @@ pub mod render_text;
 pub mod snapshots;
 pub(crate) mod state;
 
-pub use machine::LaunchMachine;
+pub use machine::{LAUNCH_ATTEMPT_BOUND, LaunchMachine};
 
 pub use dial::resolved_dial_url;
 #[cfg(any(test, debug_assertions, feature = "e2e-agent"))]
@@ -48,7 +48,8 @@ pub use error::LaunchError;
 pub use observer::LaunchObserver;
 pub use persistence::{
     AccountIndexRefusal, AwaitingDnsRecord, LaunchPersistence, PendingFactoryResetRecord,
-    PendingInviteRecord, PendingProvisionStore, complete_pending_provision_reach,
+    PendingInviteRecord, PendingProvisionStore, account_index_start_over_possibility,
+    complete_pending_provision_reach, launch_recover_possibility,
     mint_and_persist_pending_factory_reset, mint_and_persist_pending_provision,
     persist_pending_provision,
 };
@@ -58,7 +59,7 @@ pub use snapshots::*;
 pub use observer::NullObserver;
 
 #[cfg(any(test, debug_assertions, feature = "test-helpers"))]
-pub use connector::MockAuthConnector;
+pub use connector::{MockAuthConnector, MockReplyDelay};
 #[cfg(any(test, debug_assertions, feature = "test-observer"))]
 pub use observer::CountingObserver;
 #[cfg(any(test, debug_assertions, feature = "test-helpers"))]

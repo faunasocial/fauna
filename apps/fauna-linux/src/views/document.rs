@@ -68,6 +68,10 @@ pub fn render_to_widget(
     scope: &MediaScope,
 ) -> gtk::Box {
     let container = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    // Running text never paints a line wider than the shared reading width,
+    // at any class (`ui/README.md` § Navigation model): every body — a post,
+    // a message, a mail body — is laid out through this one box.
+    crate::layout_class::cap_reading_width(&container);
     let split = Cell::new(false);
     let walk = Walk {
         rt,
@@ -1017,6 +1021,59 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    /// Running text never paints a line wider than the reading width (`ui/README.md`
+    /// § Navigation model): a long paragraph in a pane far wider than 720 units wraps at
+    /// the cap, the rest of the pane left as margin; in a pane narrower than the cap it
+    /// takes the pane.
+    #[test]
+    fn running_text_paints_no_line_wider_than_the_reading_width() {
+        crate::testid::run_on_gtk_thread(|| {
+            let rt = test_runtime();
+            let doc = RenderDocument {
+                blocks: vec![RenderBlock::Paragraph {
+                    inlines: vec![Inline::Text {
+                        text: "a long line of running text that goes on ".repeat(40),
+                    }],
+                }],
+            };
+            let cap = crate::layout_class::reading_max_px();
+            for (window_width, want_at_most) in [(cap * 3, cap), (cap / 2, cap / 2)] {
+                let body = render_to_widget(&doc, rt.handle(), &MediaScope::conversations());
+                let window = gtk::Window::new();
+                window.set_default_size(window_width, 400);
+                let scroll = gtk::ScrolledWindow::builder()
+                    .hscrollbar_policy(gtk::PolicyType::Never)
+                    .child(&body)
+                    .build();
+                window.set_child(Some(&scroll));
+                window.present();
+                let ctx = gtk::glib::MainContext::default();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !(body.is_mapped() && body.width() > 0) {
+                    assert!(std::time::Instant::now() < deadline, "never laid out");
+                    if !ctx.iteration(false) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                for _ in 0..20 {
+                    ctx.iteration(false);
+                }
+                let widest = labels_under(&body)
+                    .iter()
+                    .map(|l| l.width())
+                    .max()
+                    .expect("a label");
+                assert!(widest > 0, "the paragraph painted");
+                assert!(
+                    widest <= want_at_most,
+                    "in a {window_width} px window a line paints {widest} px wide \
+                     (reading width {cap} px)"
+                );
+                window.destroy();
+            }
+        });
     }
 
     /// A block within the shared line budget — nearly every real message — paints exactly

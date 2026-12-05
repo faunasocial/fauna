@@ -593,3 +593,57 @@ async fn an_anonymous_api_never_sends_a_bearer() {
         "an anonymous request carried a bearer"
     );
 }
+
+// ===========================================================================
+// 429 — the nest's request-rate governor is paced, never surfaced at once
+// ===========================================================================
+
+/// A nest's per-IP governor answers a burst with a bare `429`; the call is
+/// paced and retried (`fauna_nest_http::throttle`), so a burst that outruns
+/// the governor slows down instead of failing — the import of a post naming
+/// hundreds of pictures over the internet stopped on the first `429` before.
+#[tokio::test]
+async fn static_bearer_429_is_paced_and_retried_until_the_nest_admits_it() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/quota"))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/quota"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("quota-ok"))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let body = api(&server, StaticBearer("t0".into()))
+        .get("/api/v1/quota")
+        .await
+        .expect("two 429s, then a 2xx");
+    assert_eq!(&body[..], b"quota-ok");
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+/// A governor that never admits the call is surfaced after
+/// [`fauna_nest_http::throttle::MAX_ATTEMPTS`] attempts — bounded, never a
+/// loop. `Retry-After: 0` keeps the test from sleeping; the header is honoured.
+#[tokio::test]
+async fn static_bearer_429_that_never_ends_surfaces_after_the_bounded_attempts() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/quota"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+        .mount(&server)
+        .await;
+    let err = api(&server, StaticBearer("t0".into()))
+        .get("/api/v1/quota")
+        .await
+        .expect_err("a governor that never admits is still an error");
+    assert!(matches!(err, ApiError::Status { code: 429, .. }), "{err:?}");
+    assert_eq!(
+        server.received_requests().await.unwrap().len() as u32,
+        fauna_nest_http::throttle::MAX_ATTEMPTS
+    );
+}

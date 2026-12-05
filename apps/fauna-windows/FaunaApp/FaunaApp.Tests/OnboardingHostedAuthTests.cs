@@ -132,7 +132,7 @@ public class OnboardingHostedAuthTests
     /// <summary>
     /// The whole button flow in one call: begin hands the verification URL to
     /// the open-URL callback, and the poll that follows must actually REACH the
-    /// token endpoint — leaving `CanVerifyDns` true — without the caller ever
+    /// token endpoint — leaving `VerifyDnsAnswer` possible — without the caller ever
     /// touching the token itself.
     /// </summary>
     [Fact]
@@ -150,8 +150,8 @@ public class OnboardingHostedAuthTests
         var url = Assert.Single(opened);
         Assert.Contains("/activate", url);
         Assert.Contains(provider.SeenPaths, p => p.Contains("/v1/auth/token"));
-        Assert.True(vm.CanVerifyDns,
-            "the token landing in the credential bag is what turns can_verify_dns true (onboarding.md § 4)");
+        // the token landing in the credential bag is what turns verify_dns_possibility possible (onboarding.md § 4).
+        Assert.IsType<uniffi.fauna_core.Possibility.Possible>(vm.VerifyDnsAnswer);
     }
 
     /// <summary>
@@ -172,7 +172,7 @@ public class OnboardingHostedAuthTests
         await vm.HostedAuthRunDns("api-token", _ => throw new InvalidOperationException("no browser"));
 
         Assert.Contains(provider.SeenPaths, p => p.Contains("/v1/auth/token"));
-        Assert.True(vm.CanVerifyDns);
+        Assert.IsType<uniffi.fauna_core.Possibility.Possible>(vm.VerifyDnsAnswer);
     }
 
     /// <summary>
@@ -236,8 +236,8 @@ public class OnboardingHostedAuthTests
             "the hosted-auth flow must finish when driven from a single-threaded UI context. "
             + $"Provider saw: [{string.Join(", ", provider.SeenPaths)}]");
         Assert.Contains(provider.SeenPaths, p => p.Contains("/v1/auth/token"));
-        Assert.True(vm!.CanVerifyDns,
-            "the token landing in the credential bag is what turns can_verify_dns true");
+        // the token landing in the credential bag is what turns verify_dns_possibility possible.
+        Assert.IsType<uniffi.fauna_core.Possibility.Possible>(vm!.VerifyDnsAnswer);
     }
 
     /// <summary>
@@ -255,6 +255,6 @@ public class OnboardingHostedAuthTests
         await vm.HostedAuthRunDns("api-token", opened.Add);
 
         Assert.Empty(opened);
-        Assert.False(vm.CanVerifyDns);
+        Assert.IsNotType<uniffi.fauna_core.Possibility.Possible>(vm.VerifyDnsAnswer);
     }
 }

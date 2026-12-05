@@ -140,16 +140,18 @@ class FamilyActions:
         {accept,decline}_journey` uses to prove the widened family-tab gate
         (any relationship OR a pending/incoming transfer).
 
-        On desktop (macOS/windows/linux) `family-tab` is a persistent sidebar/
-        top-nav entry, so it is either in the tree or it isn't. On mobile
-        (iOS/android) it is nested inside Settings (the same shape as
-        `admin-tab` — see `test_admin_nav.py`'s module comment, "reached via
-        Settings, never on the primary view"), so it is only observable once
-        Settings is actually mounted — this navigates there first. Web's
-        `family-tab` sits on the persistent top nav bar (unlike its
-        Settings-nested `admin-tab`), so it needs no extra navigation either.
+        Wider than compact `family-tab` is a persistent sidebar/top-nav entry,
+        so it is either in the tree or it isn't. In a compact window (iOS and
+        android always; tui in a narrow terminal) it is nested inside Settings
+        (ui.yaml `navigation.gated_tabs`, the same shape as `admin-tab` — see
+        `test_admin_nav.py`'s module comment, "reached via Settings, never on
+        the primary view"), so it is only observable once Settings is actually
+        mounted — this navigates there first; the layout decides it, so the
+        branch keys on the layout class (convention 3). Web's `family-tab`
+        sits on the persistent top nav bar (unlike its Settings-nested
+        `admin-tab`), so it needs no extra navigation either.
         """
-        if self.driver.is_mobile():
+        if self.driver.layout_class() == "compact":
             self.driver.navigate_to("settings")
         # `is_nav_tab_revealed`, the reveal-is-tree-membership check for a gated nav
         # tab: on a nav pane taller than the window the gated row renders correctly

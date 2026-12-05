@@ -137,6 +137,50 @@ def test_a_version_never_changes_its_build() -> None:
         sr.apply(subs, store="app-store", version="0.1.5", state="in-review", read=TODAY, build="2", today=TODAY)
 
 
+# ── the named readings (store-review.md § The store legs, *A reading has a name*) ──
+
+
+def test_the_readings_are_one_registry() -> None:
+    # The App Store reader's side of the pin is private: tests/scripts/test_store_private_pins.py.
+    assert set(sr.READINGS) == {"served", "installed", "opened"}
+    note = f"Serving. {sr.reading_sentence('installed', '2026-11-21')}"
+    assert note.endswith("An install from outside the fleet's own device (2026-11-21).")
+    assert sr.note_readings(note) == {"installed": "2026-11-21"}
+
+
+def _serving(note: str = "Serving the external group.") -> list[dict]:
+    subs, _ = sr.apply([], **{**_FIRST, "track": "testflight-external", "state": "serving",
+                              "note": note})
+    return subs
+
+
+def test_the_writer_refuses_a_note_that_introduces_a_reading() -> None:
+    forged = f"Serving. {sr.reading_sentence('installed', '2026-10-17')}"
+    with pytest.raises(sr.RecordError, match="the `installed` reading"):
+        sr.apply(_serving(), store="app-store", version="0.1.5", state="serving", read=TODAY,
+                 note=forged, today=TODAY)
+    with pytest.raises(sr.RecordError, match="the `installed` reading"):
+        sr.apply([], **{**_FIRST, "note": forged})
+    with pytest.raises(sr.RecordError, match="outside its dated sentence"):
+        sr.apply(_serving(), store="app-store", version="0.1.5", state="serving", read=TODAY,
+                 note="An install from outside the fleet's own device, says the owner.", today=TODAY)
+
+
+def test_a_stored_sentence_is_carried_forward_and_a_reader_introduces_one_in_process() -> None:
+    sentence = sr.reading_sentence("installed", "2026-10-17")
+    subs, _ = sr.apply(_serving(), store="app-store", version="0.1.5", state="serving", read=TODAY,
+                       note=f"Serving. {sentence}", today=TODAY, readings=(sentence,))
+    assert sentence in subs[0]["note"]
+    later = f"Serving the external group. {sentence}"
+    subs, _ = sr.apply(subs, store="app-store", version="0.1.5", state="serving", read=TODAY,
+                       note=later, today=TODAY)
+    assert subs[0]["note"] == later, "a later write carries the stored sentence forward"
+    other = sr.reading_sentence("installed", "2026-10-18")
+    with pytest.raises(sr.RecordError, match="the `installed` reading"):
+        sr.apply(subs, store="app-store", version="0.1.5", state="serving", read=TODAY,
+                 note=f"Serving. {other}", today=TODAY)
+
+
 # ── the `:test` hold (store-review.md § The `:test` hold) ───────────────────
 # The predicate `fauna-publish stage` refuses on; that caller is pinned by
 # the release tooling's own tests.

@@ -46,7 +46,7 @@ store-safe = []
 # `ffi-store-safe-check` red on 2026-08-11 with no sender anywhere in the graph):
 # criterion 1 is a `strings`-grep for ELEMENT IDS, and a dead render still
 # carries them.
-payments = ["dep:fauna-client-payments", "fauna-feed/payments"]
+payments = ["dep:fauna-client-payments", "fauna-feed/payments", "fauna-ui-ids/payments", "fauna-client-settings-search/payments"]
 # ── the `zaps` registry member (dynamic-features.md § Charter members) ────────
 # A SUBSET member of `payments`: the NIP-57 Lightning plane's tui surface — the
 # payee's zap-signer trust root on the Nostr page (`monetization.md` § Zap
@@ -66,7 +66,7 @@ payments = ["dep:fauna-client-payments", "fauna-feed/payments"]
 # dead render still carries its ELEMENT IDS into a `strings`-grep, so the render
 # site carries `#[cfg]` too, not just the glue. ui.yaml's `gated_features:` block
 # declares the `nostr-zap-signer-` prefix that names them.
-zaps = ["payments", "fauna-client-nostr/zaps"]
+zaps = ["payments", "fauna-client-nostr/zaps", "fauna-ui-ids/zaps"]
 # ── the `p2p-share` registry member (dynamic-features.md § Charter members) ───
 # The co-present offline share-initiation ceremony's tui surface (`p2p.md`
 # § Offline share initiation) — `crate::offline_share` and the Folders page's
@@ -86,6 +86,8 @@ zaps = ["payments", "fauna-client-nostr/zaps"]
 # endpoint.
 p2p-share = [
     "fauna-client-capabilities/p2p-share",
+    "fauna-ui-ids/p2p-share",
+    "fauna-client-settings-search/p2p-share",
     # The ceremony half of `fauna-iroh` (`ceremony_transport()`), forwarded
     # here so a store-safe build keeps only its peer-leg half.
     "fauna-iroh/ceremony",
@@ -145,6 +147,9 @@ e2e-agent = [
     # The FAUNA_E2E_REGION_REGISTRY seed — the synthetic authority a tier_3
     # region journey trusts (`fauna_client_region::effective_registry`).
     "fauna-client-region/e2e-agent",
+    # The Folders page's mail-custody read hold
+    # (`folders_hold_custody_reads`, `folders.md` § Errors & edge cases).
+    "fauna-client-folders/test-helpers",
     # The FAUNA_E2E_CREDENTIAL_DIR store redirect — where the identity secret
     # is read and written; also FAUNA_E2E_FORCE_HEADLESS_STORE (the sealed-arm
     # forcing the tui headless constructor honours in test builds).
@@ -249,7 +254,9 @@ fauna-build-commit = { path = "../../libs/fauna-build-commit" }
 # `crate::i18n::strings`; its former byte-identical emit_rust twin is deleted, so
 # the generator now has exactly one Rust target.
 fauna-i18n = { path = "../../libs/fauna-i18n" }
-fauna-ui-ids = { path = "../../libs/fauna-ui-ids" }
+# Settings search: the index and the match (ui/README.md § Placement, rule 9).
+fauna-client-settings-search = { path = "../../libs/fauna-client-settings-search", default-features = false }
+fauna-ui-ids = { path = "../../libs/fauna-ui-ids", default-features = false }
 # Shared in-process log capture: the `RingLayer` + rolling-file subscriber
 # (`init_with_stderr`, stderr suppressed while the tui owns the screen) and the
 # `snapshot`/`clear`/`format` surface the Settings → Logs page renders
@@ -317,6 +324,9 @@ fauna-peer-share = { workspace = true, optional = true }
 # The share-plane host's shared half (`p2p.md` § Cross-user shared-set transfer
 # → *What a leg still writes*): `ShareHostSeams` + the durable sink. Same gate.
 fauna-client-share-host = { path = "../../libs/fauna-client-share-host", optional = true }
+# The share-link gate's typed answer (`share_link_possibility`), declared on
+# the media detail's "Share a link" element.
+fauna-client-share = { path = "../../libs/fauna-client-share" }
 # The `ShareIngestDoor` seam's error contract (share_pump's Result); the
 # agent adapter in sync_agent.rs implements it.
 anyhow = { workspace = true }

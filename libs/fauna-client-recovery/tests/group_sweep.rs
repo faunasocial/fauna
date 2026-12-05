@@ -27,8 +27,12 @@ use fauna_core::recovery::{
 };
 use fauna_mls::channel::GroupChannel;
 use fauna_mls::engine::MlsEngine;
+use fauna_mls::state_replica::ProviderReplica;
 use fauna_mls::types::{ChannelId, ChannelMessage, ChannelMessageBody, GroupMetaMessage};
-use fauna_protocol::conversations::{ChannelEnvelope, ChannelSendReply, ChannelSendRequest};
+use fauna_protocol::conversations::{
+    ChannelEnvelope, ChannelFetchEntry, ChannelFetchReply, ChannelFetchRequest, ChannelSendReply,
+    ChannelSendRequest,
+};
 use fauna_protocol::recovery as recovery_wire;
 use fauna_protocol::{ByteBuf, RpcError, RpcErrorClass, RpcRequester};
 
@@ -58,6 +62,12 @@ impl RpcErrorClass for FakeError {
 /// Delivering for real is the point — a fake that only *counted* sends would
 /// pass while every member's group state silently diverged, which is precisely
 /// the failure the ceremony exists to prevent.
+///
+/// It keeps each channel's log in order (`seq` = position + 1), serves it to
+/// `fauna.conversations.channel.fetch`, and holds a gated commit to the
+/// nest's commit precondition: a `Commit` with `expect_no_commit_since` below
+/// a landed commit's seq is refused `fauna.conversations.channel.stale`, never
+/// appended — the nest's `append_gated`.
 struct ChannelNest {
     /// Members who apply every commit posted to a channel they hold.
     members: Vec<Arc<MlsEngine>>,
@@ -77,6 +87,21 @@ struct ChannelNest {
     /// canonical bytes — what [`retry_group_sweep`]'s chain-verified
     /// re-acquisition walks. Absent = no succession landed for that identity.
     landed: HashMap<ActorId, (Vec<u8>, Vec<u8>)>,
+    /// Another seat that lands a commit of its own just before the sweep's
+    /// `n`-th commit on a channel reaches the nest — the race 0.1.7's red 44
+    /// lost: a member's device-owned-epoch takeover, or another device of the
+    /// succeeded identity, committing while the ceremony runs.
+    race: Mutex<Option<Race>>,
+    /// Commits this nest accepted from the sweep, per channel.
+    swept_commits: Mutex<HashMap<ChannelId, usize>>,
+}
+
+/// See [`ChannelNest::race`].
+struct Race {
+    channel: ChannelId,
+    /// The 1-based sweep commit the racer's commit lands just before.
+    before_sweep_commit: usize,
+    racer: Arc<MlsEngine>,
 }
 
 impl ChannelNest {
@@ -87,7 +112,85 @@ impl ChannelNest {
             sent: Mutex::new(HashMap::new()),
             delivered: Mutex::new(HashMap::new()),
             landed: HashMap::new(),
+            race: Mutex::new(None),
+            swept_commits: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Arm [`ChannelNest::race`]: `racer` posts a self-`Update` takeover on
+    /// `channel` just before the sweep's `before_sweep_commit`-th commit there.
+    fn racing(self, channel: ChannelId, before_sweep_commit: usize, racer: Arc<MlsEngine>) -> Self {
+        *self.race.lock().unwrap() = Some(Race {
+            channel,
+            before_sweep_commit,
+            racer,
+        });
+        self
+    }
+
+    /// Land the armed race on `channel` if the sweep's next commit is the one
+    /// it waits for: the racer stages, merges and posts its takeover, and every
+    /// other member applies it, exactly as a real seat's gated takeover lands.
+    fn run_race(&self, channel: &ChannelId) {
+        let next = self
+            .swept_commits
+            .lock()
+            .unwrap()
+            .get(channel)
+            .copied()
+            .unwrap_or(0)
+            + 1;
+        let race = {
+            let mut armed = self.race.lock().unwrap();
+            match armed.as_ref() {
+                Some(r) if r.channel == *channel && r.before_sweep_commit == next => armed.take(),
+                _ => None,
+            }
+        };
+        let Some(race) = race else { return };
+        let commit = race
+            .racer
+            .self_update(channel)
+            .expect("the racer stages its takeover");
+        race.racer
+            .merge_pending_commit(channel)
+            .expect("the racer merges its accepted takeover");
+        for member in &self.members {
+            if member.has_group(channel)
+                && member.identity_actor_id() != race.racer.identity_actor_id()
+            {
+                member
+                    .process_commit(channel, &commit)
+                    .expect("a member applies the racer's takeover");
+            }
+        }
+        self.sent
+            .lock()
+            .unwrap()
+            .entry(*channel)
+            .or_default()
+            .push(ChannelEnvelope::Commit(commit).to_bytes().unwrap());
+    }
+
+    /// The log's records after `after`, as `channel.fetch` serves them.
+    fn fetch(&self, channel: &ChannelId, after: i64) -> Vec<ChannelFetchEntry> {
+        self.sent
+            .lock()
+            .unwrap()
+            .get(channel)
+            .map(|log| {
+                log.iter()
+                    .enumerate()
+                    .map(|(i, envelope)| (i as i64 + 1, envelope))
+                    .filter(|(seq, _)| *seq > after)
+                    .map(|(seq, envelope)| ChannelFetchEntry {
+                        seq,
+                        envelope: envelope.clone(),
+                        ..Default::default()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn refusing(mut self, channel: ChannelId) -> Self {
@@ -152,7 +255,7 @@ impl ChannelNest {
             .unwrap_or_default()
     }
 
-    fn accept(&self, req: &ChannelSendRequest) -> Result<(), FakeError> {
+    fn accept(&self, req: &ChannelSendRequest) -> Result<i64, FakeError> {
         let channel = ChannelId::from_hex(&req.channel_id).expect("channel id is 32-byte hex");
         if self.refuse.contains(&channel) {
             // The shape a roster refusal takes on the wire.
@@ -162,7 +265,42 @@ impl ChannelNest {
             )));
         }
 
-        match ChannelEnvelope::from_bytes(&req.envelope).expect("a decodable envelope") {
+        let envelope = ChannelEnvelope::from_bytes(&req.envelope).expect("a decodable envelope");
+        if let ChannelEnvelope::Commit(_) = &envelope {
+            self.run_race(&channel);
+            // The nest's commit gate, inside the seq-locked append.
+            if let Some(since) = req.expect_no_commit_since {
+                let landed_after = self
+                    .sent
+                    .lock()
+                    .unwrap()
+                    .get(&channel)
+                    .map(|log| {
+                        log.iter().enumerate().any(|(i, e)| {
+                            i as i64 + 1 > since
+                                && matches!(
+                                    ChannelEnvelope::from_bytes(e),
+                                    Ok(ChannelEnvelope::Commit(_))
+                                )
+                        })
+                    })
+                    .unwrap_or(false);
+                if landed_after {
+                    return Err(FakeError(RpcError::new(
+                        "fauna.conversations.channel.stale",
+                        "a commit landed since the precondition",
+                    )));
+                }
+            }
+            *self
+                .swept_commits
+                .lock()
+                .unwrap()
+                .entry(channel)
+                .or_default() += 1;
+        }
+
+        match envelope {
             ChannelEnvelope::Commit(commit) => {
                 for member in &self.members {
                     if member.has_group(&channel) {
@@ -197,13 +335,10 @@ impl ChannelNest {
             }
         }
 
-        self.sent
-            .lock()
-            .unwrap()
-            .entry(channel)
-            .or_default()
-            .push(req.envelope.clone());
-        Ok(())
+        let mut sent = self.sent.lock().unwrap();
+        let log = sent.entry(channel).or_default();
+        log.push(req.envelope.clone());
+        Ok(log.len() as i64)
     }
 }
 
@@ -223,9 +358,20 @@ impl RpcRequester for ChannelNest {
         let reply = match kind {
             "fauna.conversations.channel.send" => {
                 let req: ChannelSendRequest = fauna_protocol::decode_strict(&bytes).unwrap();
-                self.accept(&req)?;
+                let seq = self.accept(&req)?;
                 fauna_protocol::encode_canonical(&ChannelSendReply {
-                    seq: 1,
+                    seq,
+                    extra: Default::default(),
+                })
+                .unwrap()
+            }
+            // The sweep's catch-up: it reads the log it gate-sends against.
+            "fauna.conversations.channel.fetch" => {
+                let req: ChannelFetchRequest = fauna_protocol::decode_strict(&bytes).unwrap();
+                let channel =
+                    ChannelId::from_hex(&req.channel_id).expect("channel id is 32-byte hex");
+                fauna_protocol::encode_canonical(&ChannelFetchReply {
+                    messages: self.fetch(&channel, req.after),
                     extra: Default::default(),
                 })
                 .unwrap()
@@ -261,9 +407,9 @@ impl RpcRequester for ChannelNest {
                 .unwrap()
             }
             other => panic!(
-                "the sweep uploads over channel.send, and its retry adds only the two \
-                 read-only recovery kinds — {other} would mean the transport ruling \
-                 was quietly reopened"
+                "the sweep uploads over channel.send and reads the log it gates against \
+                 over channel.fetch, and its retry adds only the two read-only recovery \
+                 kinds — {other} would mean the transport ruling was quietly reopened"
             ),
         };
         Ok(fauna_protocol::decode_strict(&reply).unwrap())
@@ -1190,4 +1336,151 @@ async fn a_retry_under_a_superseded_key_refuses_and_names_the_real_successor() {
         0,
         "a refused retry must post nothing"
     );
+}
+
+// ── the sweep is not the channel's only writer ──
+
+/// Whether `member`'s view of `channel` is the successor's: the successor
+/// seated, the succeeded identity gone, and both reading each other's traffic.
+fn assert_converged_on_the_successor(
+    member: &MlsEngine,
+    successor: &MlsEngine,
+    channel: &ChannelId,
+    old_actor: &ActorId,
+) {
+    let members = member.group_members(channel);
+    assert!(
+        members.contains(&successor.identity_actor_id()),
+        "the member must see the successor seated on {channel}"
+    );
+    assert!(
+        !members.contains(old_actor),
+        "the member must see the succeeded identity gone from {channel}"
+    );
+    let from_member = member
+        .encrypt(channel, &text_msg(member, 7, "after the race"))
+        .unwrap();
+    let seen = successor
+        .decrypt(channel, &from_member)
+        .expect("the successor reads the member: both are on one epoch, not two branches");
+    assert!(matches!(&seen.body, ChannelMessageBody::Text(t) if t == "after the race"));
+    let from_successor = successor
+        .encrypt(channel, &text_msg(successor, 8, "the successor writes"))
+        .unwrap();
+    assert!(
+        member.decrypt(channel, &from_successor).is_ok(),
+        "the member reads the successor's later traffic"
+    );
+}
+
+/// A member's takeover lands on the channel just before the sweep's
+/// add-successor (0.1.7's red 44 measured this race with the commit coming
+/// from a second device of the succeeded identity; its foreign-member half is
+/// pinned here). The add, gated on the log the old leaf has processed, is
+/// refused stale; the old leaf catches up on the member's commit and
+/// re-authors, so the member — following the log in order — ends on the
+/// successor's epoch instead of skipping a past-epoch add and every record
+/// after it.
+#[tokio::test]
+async fn a_member_commit_landing_before_the_add_does_not_fork_the_ceremony() {
+    let (old, old_kp) = keyed_engine(1);
+    let bob = engine();
+    let (successor, successor_kp) = keyed_engine(2);
+    let old_actor = old.identity_actor_id();
+    let (statement, _head) = signed_statement(&old_kp, &successor_kp);
+    let channel = shared_group(&old, &bob);
+
+    let nest = ChannelNest::new(vec![Arc::clone(&bob)]).racing(channel, 1, Arc::clone(&bob));
+    let client = RecoveryClient::new(nest);
+    let report = sweep_groups(&client, &old, &successor, &statement).await;
+
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .all(|o| o.state == GroupSweepState::Swept),
+        "the lost race is rebased, not reported: {report:?}"
+    );
+    assert_converged_on_the_successor(&bob, &successor, &channel, &old_actor);
+    // The member's takeover, the add, the statement, remove-old — no second
+    // commit at the epoch the takeover left.
+    assert_eq!(client.transport().sent_count(&channel), 4);
+}
+
+/// The same race one commit later: a member's takeover lands between the add
+/// and remove-old. remove-old is refused stale; the successor catches up,
+/// posts the statement again at the new epoch and re-authors, and the member
+/// ends on the successor's epoch with the succeeded identity gone.
+#[tokio::test]
+async fn a_member_commit_landing_before_remove_old_does_not_fork_the_ceremony() {
+    let (old, old_kp) = keyed_engine(1);
+    let bob = engine();
+    let (successor, successor_kp) = keyed_engine(2);
+    let old_actor = old.identity_actor_id();
+    let (statement, _head) = signed_statement(&old_kp, &successor_kp);
+    let channel = shared_group(&old, &bob);
+
+    let nest = ChannelNest::new(vec![Arc::clone(&bob)]).racing(channel, 2, Arc::clone(&bob));
+    let client = RecoveryClient::new(nest);
+    let report = sweep_groups(&client, &old, &successor, &statement).await;
+
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .all(|o| o.state == GroupSweepState::Swept),
+        "the lost race is rebased, not reported: {report:?}"
+    );
+    assert_converged_on_the_successor(&bob, &successor, &channel, &old_actor);
+    assert!(
+        old.decrypt(
+            &channel,
+            &bob.encrypt(&channel, &text_msg(&bob, 9, "thief?")).unwrap()
+        )
+        .is_err(),
+        "the removed old leaf reads nothing after the rebased remove-old"
+    );
+}
+
+/// The race as red 44 ran it: another device of the SUCCEEDED identity — one
+/// leaf, two seats — lands a takeover just before the add. Its new epoch lives
+/// only in that device's state, which the old leaf here cannot derive from the
+/// log, so the sweep can author nothing at the group's tip: it must say the
+/// group owes the ceremony and post nothing at the epoch the group left —
+/// never the forked add that strands every member behind a successor on a
+/// branch of its own.
+#[tokio::test]
+async fn a_sibling_device_commit_before_the_add_is_reported_and_forks_nothing() {
+    let (old, old_kp) = keyed_engine(1);
+    let bob = engine();
+    let (successor, successor_kp) = keyed_engine(2);
+    let old_actor = old.identity_actor_id();
+    let (statement, _head) = signed_statement(&old_kp, &successor_kp);
+    let channel = shared_group(&old, &bob);
+
+    // The succeeded identity's second device: the same seed, the same leaf.
+    let (sibling, _) = keyed_engine(1);
+    ProviderReplica::from_engine(&old)
+        .restore_into(&sibling)
+        .expect("the sibling seat restores the identity's group state");
+
+    let nest = ChannelNest::new(vec![Arc::clone(&bob)]).racing(channel, 1, sibling);
+    let client = RecoveryClient::new(nest);
+    let report = sweep_groups(&client, &old, &successor, &statement).await;
+
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .all(|o| o.state != GroupSweepState::Swept),
+        "a group the sweep could not author at the tip of is reported, never Swept: {report:?}"
+    );
+    assert!(
+        !report.old_leaf_removed_everywhere(),
+        "the group owes the ceremony: {report:?}"
+    );
+    // Only the sibling's takeover is on the log — no add at the epoch it left.
+    assert_eq!(client.transport().sent_count(&channel), 1);
+    let members = bob.group_members(&channel);
+    assert!(members.contains(&old_actor) && !members.contains(&successor.identity_actor_id()));
 }

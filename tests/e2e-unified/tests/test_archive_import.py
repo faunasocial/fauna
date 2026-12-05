@@ -262,6 +262,41 @@ def _skips_on_done(wizard: ArchiveImportActions) -> str:
                       diagnose=lambda: "Review skipped revealed no skip log") or ""
 
 
+def _done_diagnosis(wizard: ArchiveImportActions) -> str:
+    """What a Done summary short of its expected count is diagnosed by, never
+    raising: a summary with nothing skipped has no skip log behind Review
+    skipped, and a raise there would hide the summary itself (convention 6)."""
+    try:
+        skips = _skips_on_done(wizard)
+    except AssertionError as e:
+        skips = f"<no skip log: {e}>"
+    return (f"skips {skips!r}, progress {wizard.progress_summary()!r}, "
+            f"error {wizard.error_text()!r}")
+
+
+# The default fixture's records in scope: 3 posts + 1 album + 1 event.
+DEFAULT_RECORDS = IMPORTED_CARDS + 1
+CALENDAR_SKIP_REASON = "calendar not enabled on this nest"
+
+
+def _assert_every_record_settled_once(wizard: ArchiveImportActions, done: str) -> None:
+    """A resumed run's Done line: every record in scope settled exactly once.
+    The one event imports only when the account already holds a calendar,
+    which is created lazily some time after sign-in — so a run resumed on a
+    relaunched app or a second seat may find one the first run did not
+    (measured 2026-11-24: "5 imported · 0 skipped"). Assert the sum and that
+    any skip is the calendar's, never when the calendar appeared
+    (convention 14)."""
+    m = re.match(r"(\d+) imported · (\d+) skipped", done)
+    assert m, (done, _done_diagnosis(wizard))
+    imported, skipped = int(m.group(1)), int(m.group(2))
+    assert imported + skipped == DEFAULT_RECORDS and imported >= IMPORTED_CARDS, (
+        done, _done_diagnosis(wizard))
+    if skipped:
+        log = _skips_on_done(wizard)
+        assert CALENDAR_SKIP_REASON in log, (done, log)
+
+
 def _wait_imported_cards(app) -> int:
     return wait_until(
         lambda: app.driver.count("post-card") == IMPORTED_CARDS or None,
@@ -565,7 +600,7 @@ def test_a_restart_mid_import_resumes_from_the_folder(app, request, archive_nest
     assert " elapsed · estimating the time left" in resumed, resumed
     wizard.resume()
     done = _wait_done(wizard)
-    assert done.startswith("4 imported"), (done, _skips_on_done(wizard))
+    _assert_every_record_settled_once(wizard, done)
 
     feed = app.feed
     app.driver.navigate_to("feed")
@@ -646,7 +681,7 @@ def test_an_import_started_on_one_device_is_finished_from_another(app, request, 
         assert "1 of" in found, f"device B must pick up at A's checkpoint: {found!r}"
         wizard_b.resume()
         done = _wait_done(wizard_b)
-        assert done.startswith("4 imported"), (done, _skips_on_done(wizard_b))
+        _assert_every_record_settled_once(wizard_b, done)
 
         feed = seat_b.feed
         driver_b.navigate_to("feed")
@@ -738,7 +773,7 @@ def test_a_resume_refuses_an_archive_that_is_not_the_one_the_import_started_from
         )
         wizard_b.resume()
         done = _wait_done(wizard_b)
-        assert done.startswith("4 imported"), (done, _skips_on_done(wizard_b))
+        _assert_every_record_settled_once(wizard_b, done)
     finally:
         try:
             driver_b.screenshot("teardown-archive-import-handback-device-b")
@@ -852,13 +887,24 @@ def _open_refused(wizard: ArchiveImportActions, app, zip_file: Path, reason: str
 
 
 def _refused_on_scope(wizard: ArchiveImportActions, app, reason: str) -> None:
-    """Next was refused for ``reason``, and Scope is still showing."""
+    """Next is blocked for ``reason`` — disabled, the reason painted beside it,
+    before anything is pressed — and Scope is still showing. The Scope step
+    offers only what can succeed (``archive-import.md`` § The wizard and its
+    machine, *Next, Start and the prefill offer only what can succeed*), so the
+    refusal is read off the paint, never driven (convention 11)."""
+
+    def _blocked():
+        if app.driver.is_enabled("wizard-next-button"):
+            return None
+        return app.driver.blocked_reason("wizard-next-button") == reason or None
+
     assert wait_until(
-        lambda: reason in wizard.error_text(),
+        _blocked,
         budgets.UI_SETTLE_S,
         diagnose=lambda: (
-            f"Next was not refused for {reason!r}: error {wizard.error_text()!r}, "
-            f"confirm summary {wizard.confirm_summary()!r}"
+            f"Next should stay disabled with {reason!r} beside it: "
+            f"{app.driver.diagnose('wizard-next-button', attrs=('enabled', 'reason', 'title'))}, "
+            f"error {wizard.error_text()!r}"
         ),
     )
     assert app.driver.is_visible("archive-import-scope-date-from"), "the wizard left the Scope step"
@@ -924,12 +970,10 @@ def test_the_wizard_guards_each_step_and_writes_nothing_before_start(
 
     # Step 3: a mistyped date, and a start after the end, each stop the wizard.
     wizard.set_date_from("2021-13-45")
-    wizard.next()
-    _refused_on_scope(wizard, app, "YYYY-MM-DD")
+    _refused_on_scope(wizard, app, S.archive_import.scope_date_invalid)
     wizard.set_date_from("2021-02-01")
     wizard.set_date_to("2021-01-01")
-    wizard.next()
-    _refused_on_scope(wizard, app, "after the until date")
+    _refused_on_scope(wizard, app, S.archive_import.scope_date_range_inverted)
     wizard.set_date_from("")
     wizard.set_date_to("")
 
@@ -1452,7 +1496,6 @@ def _archive_threads(conv) -> list:
 
 
 @pytest.mark.feature("import-your-social-archive")
-@pytest.mark.requires_surface("conversations-archive-rail")
 # The Archive rail lives on the real conversations session: the launch-gated
 # apps (macOS, iOS, windows, android) build one only under this marker.
 @pytest.mark.real_conversations
@@ -1521,7 +1564,6 @@ def _archive_comments_on(app, index: int) -> list[str]:
 
 
 @pytest.mark.feature("import-your-social-archive")
-@pytest.mark.requires_surface("post-archive-comments")
 def test_a_comment_on_the_owners_post_is_folded_under_it_for_the_owner_alone(
     app, request, archive_nest, tmp_path,
 ):

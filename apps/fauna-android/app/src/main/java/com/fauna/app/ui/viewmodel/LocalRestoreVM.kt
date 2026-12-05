@@ -40,9 +40,10 @@ class LocalRestoreVM @Inject constructor(
     private val _snapshots = MutableStateFlow<List<FfiSnapshotSummary>>(emptyList())
     val snapshots: StateFlow<List<FfiSnapshotSummary>> = _snapshots.asStateFlow()
 
-    /** Whether ≥1 backup destination is configured — gates `restore-source-select`. */
-    private val _hasDestinations = MutableStateFlow(false)
-    val hasDestinations: StateFlow<Boolean> = _hasDestinations.asStateFlow()
+    /** How many backup destinations are configured — what the shared
+     *  `restore_source_possibility` gates `restore-source-select` on. */
+    private val _destinationCount = MutableStateFlow(0)
+    val destinationCount: StateFlow<Int> = _destinationCount.asStateFlow()
 
     private val _progress = MutableStateFlow(RestoreProgress.IDLE)
     val progress: StateFlow<RestoreProgress> = _progress.asStateFlow()
@@ -69,8 +70,8 @@ class LocalRestoreVM @Inject constructor(
                     errorMessage.value = it.message
                     emptyList()
                 }
-            _hasDestinations.value = runCatching { api.backupDestinationsList().isNotEmpty() }
-                .getOrDefault(false)
+            _destinationCount.value = runCatching { api.backupDestinationsList().size }
+                .getOrDefault(0)
         }
     }
 

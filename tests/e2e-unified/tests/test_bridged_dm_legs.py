@@ -36,8 +36,9 @@ publishes.
 
 **The picker**, one sentence per leg: the user types the peer's human spelling
 into the Conversations recipient picker → the bridged rail's probe asks the
-nest's ``conversation.rooms.open``, which matches the leg's grammar and
-resolves the spelling to the stable id the room keys on — a Bluesky handle,
+nest's effect-free ``conversation.address.admit``, which matches the leg's
+grammar and opens nothing → on Send, ``conversation.rooms.open`` resolves the
+spelling to the stable id the room keys on — a Bluesky handle,
 ``@`` or not, through ``app.bsky.actor.getProfile`` under the account's session
 (``bluesky/dm_leg.rs::far_room_id``); a Fediverse ``@user@host`` by WebFinger
 then the actor document (``activitypub/dm_leg.rs::far_room_id``) → the user
@@ -73,7 +74,10 @@ from drivers.port_util import find_free_port
 from helpers.ap_nest import deliver_direct_note, enable_ap, start_ap_nest
 from helpers.budgets import RECEIVE_CYCLE_S, RPC_ROUNDTRIP_S
 from helpers.fake_follower import FakeFollower, assert_valid_http_signature
+from helpers.nav_tab_click import click_nav_tab
+from helpers.use_case_walk import assert_use_case_walked
 from helpers.waiting import wait_until
+from i18n.strings import S
 from tests.test_bluesky_feed_ingest import _link_through_callback
 from tests.test_bridged_conversation import _await_text, _page_error, _threads
 
@@ -263,6 +267,7 @@ def test_a_bluesky_dm_arrives_as_a_bluesky_room_and_the_reply_reaches_that_peer_
     assert any(reply in (t or "") for t in texts), texts
 
 
+@pytest.mark.use_case("message-a-bluesky-user")
 @pytest.mark.feature("atproto")
 @pytest.mark.tui
 @pytest.mark.web
@@ -280,18 +285,47 @@ def test_a_bluesky_room_started_from_the_picker_by_handle_reaches_the_resolved_p
     _signed_in_with_mail(app, request, nest, "bluesky_dm_spa_url")
     conv = app.conversations
 
-    # ── A handle the service names no one by opens nothing. ──
+    # ── A handle the service names no one by opens nothing. The probe only
+    # asks which bridge admits the spelling (`conversations.md` § *The picker
+    # tells the truth*, rule 4 (a)), so it resolves and no lookup or room
+    # follows; Send opens the room (4 (b)), and the far refusal there sends
+    # nothing, makes no room and keeps the chip, with the reason on the page.
     state = conv.resolve_recipient("@nobody.test")
-    assert state == "not-found", (
-        f"a handle getProfile refuses is no bridged address: {state!r}; "
+    assert state == "resolved", (
+        f"a spelling the leg's grammar admits resolves at the probe: {state!r}; "
         f"error: {_page_error(app)!r}"
     )
+    assert [r for r in _rooms(nest) if r["bridge_id"] == "bluesky"] == [], (
+        f"the keystroke probe opened a room: {_rooms(nest)!r}"
+    )
+    conv.accept_recipient_chip("@nobody.test")
+    app.driver.type_text("dm-text-field", _unique("never sent"))
+    app.driver.click("dm-send-button")
+    not_found = S.conversations.unified.recipient_resolve_not_found
+    wait_until(
+        lambda: not_found in _page_error(app),
+        RPC_ROUNDTRIP_S,
+        diagnose=lambda: f"a refused open said nothing on error-message: {_page_error(app)!r}",
+    )
+    assert app.driver.is_visible("recipient-picker-chip"), (
+        f"a refused open must keep the chip; error: {_page_error(app)!r}"
+    )
+    assert far.sent_snapshot() == [], far.sent_snapshot()
     conv.cancel_new_conversation()
     assert [r for r in _rooms(nest) if r["bridge_id"] == "bluesky"] == [], _rooms(nest)
 
-    # ── The user writes a handle, with its `@`, from the picker. ──
+    # ── The user writes a handle, with its `@`, from the picker — the use
+    # case `message-a-bluesky-user`, walked by gestures alone from the tab
+    # (its moments: `docs/use-cases/message-a-bluesky-user.md`). Send flushes
+    # the typed recipient without a committed chip, as a person who types the
+    # handle and presses Send does. ──
     body = _unique("a bluesky dm from the picker")
-    conv.start_new_conversation(recipient=f"@{PEER_HANDLE}", body=body)
+    d = app.driver
+    click_nav_tab(d, "conversations-tab", canary="new-conversation-button")
+    d.click("new-conversation-button")
+    conv._type_recipient(f"@{PEER_HANDLE}")
+    d.type_text("dm-text-field", body)
+    d.click("dm-send-button")
     sent = wait_until(
         far.sent_snapshot,
         RECEIVE_CYCLE_S,
@@ -313,6 +347,7 @@ def test_a_bluesky_room_started_from_the_picker_by_handle_reaches_the_resolved_p
     )
     texts = app.driver.get_texts("dm-message-text")
     assert any(body in (t or "") for t in texts), texts
+    assert_use_case_walked(app.driver, "message-a-bluesky-user")
 
 
 # ── ActivityPub ──────────────────────────────────────────────────────────

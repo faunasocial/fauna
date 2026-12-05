@@ -22,14 +22,12 @@ function fileToRoute(file: string): string | null {
     .replace(/^.*\/pages\//, '')
     .replace(/^\.\//, '')
     .replace(/\.astro$/, '');
-  // 404 is not a crawlable destination, and neither is a talk slide: every
-  // page under talks/ is noindex (a screen-sized page behind a talk, not a
-  // page to browse), and a sitemap must not advertise what robots are told
-  // not to index. The `[` guard is defensive: the site has no dynamic routes
+  // 404 is not a crawlable destination: it is noindex, and a sitemap must
+  // not advertise what robots are told not to index. The `[` guard is defensive: the site has no dynamic routes
   // today (news, the last one, was retired 2026-08-04), and a future one
   // would need its own expansion here rather than a bogus literal-bracket
   // <loc>.
-  if (rel === '404' || rel.startsWith('talks/') || rel.includes('[')) return null;
+  if (rel === '404' || rel.includes('[')) return null;
   const path = rel.replace(/(^|\/)index$/, '');
   // Fail the build rather than emit a wrong <loc>: any leftover '.' means the
   // key shape changed again and the strips above no longer cover it.

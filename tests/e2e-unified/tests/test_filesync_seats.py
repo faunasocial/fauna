@@ -578,6 +578,7 @@ def _seat_run(seat_set, nest_mode, tmp_path_factory, request, *, seed=None, seat
         )
     ],
 )
+@pytest.mark.release_digest  # the digest set's file synced
 @pytest.mark.feature("local-folder-sync")
 def test_seats_converge(seat_set, nest_mode, tmp_path_factory, request):
     """N seats of one account converge through this run's nest mode.

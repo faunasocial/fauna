@@ -3,9 +3,10 @@
 `installers/README.md` § Knowing a newer version is out: on a platform where you
 install the app yourself, you can ask the app whether a newer version is out,
 and when one is, it says so and where to get it. Every app that checks reads
-ONE endpoint — `fauna_core::version::latest_release_api_url`, the GitHub
-Releases API's `releases/latest` for `RELEASE_REPO` — and folds the answer
-through the shared `newer_release_from_latest_json`.
+ONE endpoint — `fauna_core::version::releases_api_url`, the GitHub Releases
+API's release list for `RELEASE_REPO` — and folds the answer through the
+shared `newer_release_for_app_from_list_json`, which offers only the newest
+release holding the app's own file.
 
 A walk of that promise cannot read the real feed: it needs the network, GitHub
 rate-limits anonymous reads, and "what is newest today" is not a fixture. So the
@@ -16,7 +17,9 @@ Only the ORIGIN is stubbed: the path the app requests, the JSON shape it parses
 and the semver decision are the production ones, which is what makes the walk a
 witness of the promise rather than of the stub.
 
-**What it advertises.** By default the running version (the workspace's own,
+**What it advertises.** One release, carrying every app's file the downloads
+table names (`installer/downloads.json`, `{version}` filled in), so every app
+finds its own file in it. By default the running version (the workspace's own,
 `running_tag()`), so the once-per-sign-in look every tui sign-in now makes
 (§ Knowing a newer version is out, amended 2026-10-03) finds nothing newer and
 paints nothing on any other test's Settings landing. A walk that needs "a newer
@@ -55,8 +58,22 @@ RELEASE_REPO = "faunasocial/fauna"
 #: The tag the stub feed advertises. Far above any real version on purpose.
 NEWER_TAG = "v99.0.0"
 
-#: The one path the production check requests (`latest_release_api_url`).
-LATEST_PATH = f"/repos/{RELEASE_REPO}/releases/latest"
+#: The one path the production check requests (`releases_api_url`).
+RELEASES_PATH = f"/repos/{RELEASE_REPO}/releases"
+
+
+def app_files(version: str) -> list[str]:
+    """Every app file the downloads table names, for the release `version` —
+    the files a real release carries for the apps (`fauna_core::version::AppFile`
+    holds the same table, by its own test)."""
+    table = json.loads((Path(get_repo_root()) / "installer" / "downloads.json").read_text())
+    return sorted(
+        entry["file"].replace("{version}", version)
+        for row in table["rows"]
+        for entries in row["cells"].values()
+        for entry in entries
+        if "file" in entry
+    )
 
 
 def workspace_version() -> str:
@@ -75,7 +92,7 @@ def running_tag() -> str:
 
 
 class ReleaseFeedStub:
-    """Serves ``GET /repos/<RELEASE_REPO>/releases/latest`` on a loopback port."""
+    """Serves ``GET /repos/<RELEASE_REPO>/releases`` on a loopback port."""
 
     def __init__(self, tag: str | None = None):
         self.tag = tag or running_tag()
@@ -89,17 +106,24 @@ class ReleaseFeedStub:
                 pass
 
             def do_GET(self):  # noqa: N802 (BaseHTTPRequestHandler's spelling)
-                if self.path != LATEST_PATH:
+                if self.path != RELEASES_PATH:
                     self.send_response(404)
                     self.end_headers()
                     stub.agents.append((self.path, self.headers.get("User-Agent", "")))
                     stub.requests.append(self.path)
                     return
                 body = json.dumps(
-                    {
-                        "tag_name": stub.tag,
-                        "html_url": f"https://github.com/{RELEASE_REPO}/releases/tag/{stub.tag}",
-                    }
+                    [
+                        {
+                            "tag_name": stub.tag,
+                            "html_url": f"https://github.com/{RELEASE_REPO}/releases/tag/{stub.tag}",
+                            "draft": False,
+                            "prerelease": False,
+                            "assets": [
+                                {"name": name} for name in app_files(stub.tag.lstrip("v"))
+                            ],
+                        }
+                    ]
                 ).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")

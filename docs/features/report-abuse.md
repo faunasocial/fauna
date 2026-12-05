@@ -73,7 +73,7 @@ Stamped 2026-11-07 at 6a0ded1015.
 | App | Status | Stamp |
 |---|---|---|
 | web | ✅ full | 0.1.5-dev+4d41bfdd.dirty standalone |
-| linux | ⚠ partial | 0.1.5-dev+4d41bfdd.dirty standalone |
+| linux | ✅ full | 0.1.5-dev+4d41bfdd.dirty standalone |
 | windows | ✅ full | 0.1.5-dev+4d41bfdd.dirty standalone |
 | macos | ✅ full | 0.1.5-dev+3f9f2b95 standalone |
 | ios | ⚠ partial | 0.1.5-dev+662ece79 standalone |
@@ -107,6 +107,6 @@ Stamped 2026-11-07 at 6a0ded1015.
 | 19 | nest | `tests/e2e-unified/tests/api/test_abuse_reporting.py::test_a_forwarded_report_names_no_reporter_and_its_outcome_comes_back` | nest (linux): passed, nest (macos): passed |
 | 20 | nest | `tests/e2e-unified/tests/api/test_abuse_reporting.py::test_withdrawing_a_report_deletes_its_note_and_excerpt_on_both_nests` | nest (linux): passed, nest (macos): passed |
 | 21 | nest | `tests/e2e-unified/tests/api/test_abuse_reporting.py::test_deleting_the_reporters_account_withdraws_open_reports_and_keeps_resolved_ones` | nest (linux): passed, nest (macos): passed |
-| 22 | app | `tests/e2e-unified/tests/test_abuse_reporting.py::test_a_reported_account_is_hidden_and_shown_again_on_every_own_device` | web (linux): passed, windows (windows): passed, macos (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
-| 23 | app | `tests/e2e-unified/tests/test_abuse_reporting.py::test_a_hidden_post_is_shown_again_from_its_placeholder` | web (linux): passed, windows (windows): passed, macos (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
+| 22 | app | `tests/e2e-unified/tests/test_abuse_reporting.py::test_a_reported_account_is_hidden_and_shown_again_on_every_own_device` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
+| 23 | app | `tests/e2e-unified/tests/test_abuse_reporting.py::test_a_hidden_post_is_shown_again_from_its_placeholder` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
 <!-- features-render:end -->

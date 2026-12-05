@@ -51,6 +51,11 @@ STORE_PRICED_TIER_NO_PRICE_TEST = f"{DRIVER_TEST_CLASS}/testStorePricedTierShows
 STORE_SOLD_POST_NO_PRICE_TEST = f"{DRIVER_TEST_CLASS}/testStoreSoldPostShowsNoPrice"
 STORE_NO_TIPS_NO_ZAP_SIGNER_TEST = f"{DRIVER_TEST_CLASS}/testStoreNoTipsNoZapSigner"
 STORE_NO_IN_PERSON_SHARE_TEST = f"{DRIVER_TEST_CLASS}/testStoreLeavesOutTheInPersonShare"
+#: The Local Network prompt: read the alert and tap Allow, then read the
+#: sibling's word on the phone (account-sync-plane.md § Implementation status
+#: today, the iOS local-network usage string).
+LOCAL_NETWORK_ALERT_TEST = f"{DRIVER_TEST_CLASS}/testLocalNetworkAlert"
+MUTED_WORD_TEST = f"{DRIVER_TEST_CLASS}/testMutedWordListed"
 
 #: Picks one paired device when several are present (its UDID or CoreDevice id).
 DEVICE_ENV = "E2E_IOS_DEVICE"
@@ -60,9 +65,10 @@ DEVICE_NEED = (
     "a physical iPhone paired with this machine (Developer Mode on, Settings → "
     "Developer → Enable UI Automation on), registered in the development profile "
     "`Fauna Development social.fauna.storedriver` that signs the runner, with "
-    "TestFlight installed and signed in to an Apple Account on the app's tester "
-    "group (feature-catalog.md § Implementation status today, how the iOS store "
-    "install is driven)"
+    "TestFlight installed and signed in to an Apple Account in no internal testing "
+    "group of the app, which the run joins to the external group through its public "
+    "link (feature-catalog.md § Implementation status today, how the iOS store "
+    "install is driven; installers/ios.md § The channel, *The tester round*)"
 )
 
 #: The runner reports an environment state by skipping with ``state=<word>``.
@@ -188,6 +194,9 @@ class RunnerOutcome:
     result: str  # Passed | Failed | Skipped | unknown
     messages: list[str] = field(default_factory=list)
     log_tail: str = ""
+    #: Every ``STORE-DRIVER …`` line the runner printed, from the whole log (the
+    #: tail keeps only its last few thousand characters), marker prefix cut.
+    markers: list[str] = field(default_factory=list)
 
     @property
     def state(self) -> str:
@@ -225,6 +234,21 @@ def _read_result(bundle: Path, test: str) -> tuple[str, list[str]]:
     return "unknown", []
 
 
+MARKER = "STORE-DRIVER "
+
+
+def markers_in(log: str) -> list[str]:
+    """The runner's ``STORE-DRIVER`` lines, in order, each without the prefix.
+    xcodebuild echoes a device's stdout line by line, sometimes behind a
+    timestamp, so the marker is found anywhere on its line."""
+    found = []
+    for line in log.splitlines():
+        at = line.find(MARKER)
+        if at >= 0:
+            found.append(line[at + len(MARKER):].rstrip())
+    return found
+
+
 def _redact(text: str, secrets: tuple[str, ...]) -> str:
     for secret in secrets:
         if secret:
@@ -257,9 +281,123 @@ def run_test(repo: Path, device: Device, test: str, env: dict[str, str],
                  "-resultBundlePath", str(bundle)],
                 stdout=fh, stderr=subprocess.STDOUT, env=child_env, timeout=RUN_CEILING_S,
             )
-        tail = _redact(log.read_text(errors="replace"), secrets)[-4000:]
+        full = _redact(log.read_text(errors="replace"), secrets)
+        tail = full[-4000:]
         if not bundle.exists():
             raise StoreDriverError(f"xcodebuild left no result bundle (rc={proc.returncode}):\n{tail}")
         result, messages = _read_result(bundle, test)
     return RunnerOutcome(test=test, result=result,
-                         messages=[_redact(m, secrets) for m in messages], log_tail=tail)
+                         messages=[_redact(m, secrets) for m in messages], log_tail=tail,
+                         markers=markers_in(full))
+
+
+def uninstall(device: Device) -> str | None:
+    """Delete the app from ``device``; None when it is gone, else why not.
+
+    Deleting the app is what resets iOS's Local Network record for it, so the
+    next launch of a fresh install asks again. The reinstall is TestFlight's
+    (:data:`OBTAIN_TEST`), never a developer install."""
+    proc = subprocess.run(
+        ["xcrun", "devicectl", "device", "uninstall", "app", "--device", device.identifier,
+         FAUNA_BUNDLE_ID],
+        capture_output=True, text=True, timeout=120,
+    )
+    if proc.returncode != 0:
+        return f"`devicectl device uninstall app` exited {proc.returncode}: {proc.stderr.strip()[-800:]}"
+    if is_installed(device):
+        return "`devicectl device uninstall app` succeeded, yet the device still lists the app"
+    return None
+
+
+# ── the Local Network alert ───────────────────────────────────────────────
+
+#: The first product version whose iOS build carries
+#: ``NSLocalNetworkUsageDescription``: the string landed on 2026-11-15, and the
+#: 0.1.7 train is the first iOS upload cut after it (``installers/ios.md``, the
+#: version fields: each version takes exactly one upload).
+FIRST_VERSION_WITH_STRING = (0, 1, 7)
+
+
+def _version_tuple(version: str | None) -> tuple[int, ...] | None:
+    parts = (version or "").strip().split(".")
+    if not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def build_carries_string(version: str | None) -> bool | None:
+    """Whether the installed build's product version is new enough to carry
+    the string; None when the device reported no readable version."""
+    got = _version_tuple(version)
+    if got is None:
+        return None
+    return got >= FIRST_VERSION_WITH_STRING
+
+
+def alert_reading(outcome: RunnerOutcome) -> dict:
+    """What the runner's ``local_network_alert`` lines say: the alert's title,
+    the texts it showed, and whether Allow was tapped."""
+    reading: dict = {"title": None, "texts": [], "allowed": False}
+    for m in outcome.markers:
+        if not m.startswith("local_network_alert "):
+            continue
+        key, _, value = m.removeprefix("local_network_alert ").partition("=")
+        if key == "title":
+            reading["title"] = value
+        elif key == "text":
+            reading["texts"].append(value)
+        elif key == "answered" and value == "allow":
+            reading["allowed"] = True
+    return reading
+
+
+@dataclass(frozen=True)
+class AlertVerdict:
+    kind: str  # "pass" | "fail" | "environment"
+    reason: str
+
+
+def judge_alert(outcome: RunnerOutcome, approved: str, *, sibling_in_reach: bool,
+                version: str | None) -> AlertVerdict:
+    """The host's reading of one :data:`LOCAL_NETWORK_ALERT_TEST` run.
+
+    - The alert showed the approved string and Allow was tapped: pass.
+    - It showed another text: a failure, unless the installed build predates
+      the string (then the environment, naming the build).
+    - No alert (``state=no_alert``): the environment only while the sibling was
+      NOT confirmed in reach. With a sibling signed in on the account its LAN
+      candidate is in the replica, so the leg of a freshly installed app had an
+      address to dial, and a missing alert is a failure.
+    - A runner environment state (TestFlight signed out, no account): environment.
+    - Anything else: a failure carrying the runner's own story.
+    """
+    if outcome.result == "Skipped" and outcome.state == "no_alert":
+        if sibling_in_reach:
+            return AlertVerdict("fail", (
+                "no Local Network alert, though the sibling was signed in on the account — "
+                f"the leg of a fresh install had a LAN candidate to dial: {outcome.describe()}"
+            ))
+        return AlertVerdict("environment", (
+            "no Local Network alert and no sibling confirmed on the account, so nothing proves "
+            f"the leg had a LAN address to dial: {'; '.join(outcome.messages)}"
+        ))
+    if outcome.result == "Skipped" and outcome.state in ENVIRONMENT_STATES:
+        return AlertVerdict("environment", "; ".join(outcome.messages))
+    if outcome.result != "Passed":
+        return AlertVerdict("fail", f"the alert step did not pass — {outcome.describe()}")
+    reading = alert_reading(outcome)
+    if approved not in reading["texts"]:
+        if build_carries_string(version) is False:
+            return AlertVerdict("environment", (
+                f"the installed build is version {version}, older than "
+                f"{'.'.join(map(str, FIRST_VERSION_WITH_STRING))}, the first to carry the string; "
+                f"the alert showed {reading['texts']!r}"
+            ))
+        return AlertVerdict("fail", (
+            f"the Local Network alert (title {reading['title']!r}) showed {reading['texts']!r}, "
+            f"not the approved wording {approved!r} (docs/public-texts/inventory.toml, "
+            f"apple-permission-strings); installed version {version!r}"
+        ))
+    if not reading["allowed"]:
+        return AlertVerdict("fail", f"the alert showed the string but Allow was never tapped: {outcome.describe()}")
+    return AlertVerdict("pass", f"the alert showed {approved!r} and Allow was tapped")

@@ -2844,6 +2844,7 @@ mod tests {
 
         let successor_kp = successor.generate_key_packages(1).unwrap();
         let add = commit_add_successor(&owner, &channel, &successor_kp[0]).unwrap();
+        owner.merge_pending_commit(&channel).unwrap();
         bob.process_commit(&channel, &add.commit_bytes).unwrap();
         GroupChannel::join(&successor, add.welcome).unwrap();
         assert_eq!(successor.own_leaf_identity(&channel), Some(successor_id));

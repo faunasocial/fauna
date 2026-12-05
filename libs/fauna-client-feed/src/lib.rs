@@ -36,8 +36,8 @@ pub use fauna_protocol::feed;
 /// triples.
 mod encoder;
 pub use encoder::{
-    DEFAULT_RULE_THRESHOLD, DecodedFilterRule, RuleInputKind, RuleTypeOption, can_add_rule,
-    decode_filter_rule, decode_filter_rules, encode_filter_rule, encode_filter_rules,
+    DEFAULT_RULE_THRESHOLD, DecodedFilterRule, RuleInputKind, RuleTypeOption, add_rule_possibility,
+    can_add_rule, decode_filter_rule, decode_filter_rules, encode_filter_rule, encode_filter_rules,
     rule_required_label, rule_summary_label, rule_type_options,
 };
 

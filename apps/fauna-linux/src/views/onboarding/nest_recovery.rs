@@ -40,12 +40,12 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     let content = gtk::Box::new(Orientation::Vertical, 12);
     content.set_margin_top(32);
     content.set_margin_bottom(32);
-    content.set_margin_start(48);
-    content.set_margin_end(48);
-    content.set_width_request(420);
+    content.set_margin_start(super::widgets::PAGE_SIDE_MARGIN);
+    content.set_margin_end(super::widgets::PAGE_SIDE_MARGIN);
 
     let title = Label::new(Some(strings::TITLE));
     title.add_css_class("title-1");
+    super::widgets::wrap_label(&title);
     title.add_css_class("fauna-accent");
     title.set_halign(gtk::Align::Start);
     content.append(&title);
@@ -83,6 +83,7 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     // Method buttons — disabled until a box is selected (mirrors the machine's
     // `require_selected_recovery_box` guard; the web `disabled={!selected}`).
     let cloud_btn = Button::with_label(strings::METHOD_CLOUD);
+    super::widgets::wrap_button_label(&cloud_btn);
     cloud_btn.add_css_class("suggested-action");
     cloud_btn.add_css_class("pill");
     cloud_btn.set_hexpand(true);
@@ -101,6 +102,7 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     content.append(&cloud_btn);
 
     let selfhosted_btn = Button::with_label(strings::METHOD_SELFHOSTED);
+    super::widgets::wrap_button_label(&selfhosted_btn);
     selfhosted_btn.add_css_class("pill");
     selfhosted_btn.set_hexpand(true);
     set_test_id(&selfhosted_btn, ids::RECOVER_METHOD_SELFHOSTED_BUTTON);
@@ -113,6 +115,7 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     content.append(&selfhosted_btn);
 
     let back_btn = Button::with_label(common::BACK);
+    super::widgets::wrap_button_label(&back_btn);
     back_btn.add_css_class("flat");
     back_btn.set_margin_top(4);
     set_test_id(&back_btn, ids::RECOVER_BACK_BUTTON);

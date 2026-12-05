@@ -11,7 +11,7 @@
 # Written ONLY by `just store-review` (scripts/store-review.py); never edit
 # by hand — the digest below covers every table, and the pin fails on a
 # hand edit.
-# written-by: just store-review sha256:84a797f421b9b994cd0997409de29e36146dfa7d1e59ff94c44b24c26a1878b8
+# written-by: just store-review sha256:982d43012d3965be073b259b00b0b6e31d3865c86e043e2e3109afa274ff014f
 
 [[submission]]
 store = "play"
@@ -77,4 +77,4 @@ flavour = "store-no-payments"
 state = "built"
 since = 2026-11-12
 read = 2026-11-12
-note = "Built from the public v0.1.6 tag with the storeNoPayments recipe, signed with the upload key and checked: 0.1.6/106, strip check and no-payments scan passed; AAB 168977199 bytes (its SHA-256 in installers/android.md). Not uploaded yet: the owner uploads it in the Play Console (hand upload chosen for 0.1.6)."
+note = "Built from the public v0.1.6 tag with the storeNoPayments recipe, signed with the upload key and checked: 0.1.6/106, strip check and no-payments scan passed. Rebuilt 2026-11-23 the same way after the fleet's disk ladder reclaimed the first file: AAB 168975731 bytes (its SHA-256 in installers/android.md). Not uploaded yet: the owner uploads it in the Play Console (hand upload chosen for 0.1.6)."

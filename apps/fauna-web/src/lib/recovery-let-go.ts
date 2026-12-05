@@ -3,8 +3,9 @@
 // `fleet-scope-reclamation.md`
 // § *Fleet-scope reclamation*, clause (3)(j)). The read, the copy and the act are shared Rust
 // (`fauna_account_plane::generation_let_go`), reached through the wasm door
-// `fauna-wasm/src/generation_let_go.rs`; this module holds only the two gates
-// and the answer's wording, so the page and its test read one copy — tui's
+// `fauna-wasm/src/generation_let_go.rs`; this module holds only the render gate
+// and the answer's wording (the button's arming is the shared
+// `let_go_possibility`, read over wasm as `recoveryLetGoPossibility`), so the page and its test read one copy — tui's
 // `let_go_elements` and its `Outcome::RecoveryLetGoDone` fold.
 
 import type { LocalizedText } from './i18n/localized.ts';
@@ -31,13 +32,6 @@ export interface LetGoOutcome {
  *  projection has a line — never re-derived from the id list. */
 export function letGoRenders(dead: DeadGenerations | null): boolean {
   return dead?.unreadable_status != null;
-}
-
-/** The button arms on the confirm word alone (exact, case-sensitive — the word
- *  is shared Rust's constant, never localized), and holds while busy. The act
- *  re-checks the word when it fires. */
-export function letGoArmed(confirm: string, word: string | null, busy: boolean): boolean {
-  return !busy && word !== null && confirm === word;
 }
 
 /** The sentence a settled let-go leaves on `error-message`: the retired count,

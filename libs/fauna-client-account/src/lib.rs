@@ -29,6 +29,46 @@ pub use fauna_protocol::account;
 
 pub mod sessions;
 pub mod sessions_view;
+
+use fauna_core::possibility::Possibility;
+
+/// Whether the admin entry points — the `admin-tab` sidebar row, the Bridges
+/// page's hosted-plugin section — are offered to this person
+/// (`docs/goal/ui/README.md` § Offer only what is possible, rules 2 and 6;
+/// `admin.md` § Shell). `is_admin` is the `fauna.account.am_i_admin` gate's
+/// answer, read once post-auth and `false` until it answers or on any error:
+/// a role this person lacks is absent, never a disabled control. The nest
+/// re-refuses every admin kind whatever this says.
+pub fn admin_entry_possibility(is_admin: bool) -> Possibility {
+    if is_admin {
+        Possibility::Possible
+    } else {
+        Possibility::Absent
+    }
+}
+/// What `settings-delete-confirm-field` must equal before
+/// `settings-delete-account-button` goes live (`settings.md` item 14). A gate
+/// condition, not copy: the placeholder naming it
+/// (`settings.delete_confirm_placeholder`) is translated, the word never is —
+/// an app that localized the wrong one would silently disarm the account's
+/// most destructive act. One constant for all seven apps.
+pub const DELETE_CONFIRM_WORD: &str = "DELETE";
+
+/// `settings-delete-account-button`'s answer (`docs/goal/ui/README.md`
+/// § Offer only what is possible, rules 4 and 6): possible once the confirm
+/// field holds exactly [`DELETE_CONFIRM_WORD`], else blocked with the prompt
+/// that names the word. Every app paints the button from it and its delete
+/// action asks it again before `fauna.account.delete` is sent.
+pub fn delete_account_possibility(confirm_word: &str) -> Possibility {
+    if confirm_word == DELETE_CONFIRM_WORD {
+        Possibility::Possible
+    } else {
+        Possibility::blocked(fauna_core::localized::LocalizedText::key(
+            "settings.delete_confirm_placeholder",
+        ))
+    }
+}
+
 pub use sessions::{SessionsAct, SessionsClient, SessionsError, SessionsPass};
 
 /// Typed `fauna.account.*` / `fauna.quota.get` / `fauna.profile.handle.change`
@@ -310,6 +350,12 @@ mod tests {
     }
 
     #[test]
+    fn the_admin_entry_is_absent_for_a_non_admin() {
+        assert_eq!(admin_entry_possibility(true), Possibility::Possible);
+        assert_eq!(admin_entry_possibility(false), Possibility::Absent);
+    }
+
+    #[test]
     fn get_composes_kind_and_payload() {
         let (rec, c) = client();
         block_on(c.get()).expect("infallible mock");
@@ -360,6 +406,19 @@ mod tests {
             fauna_protocol::decode_strict(&payload).expect("decodes");
         assert_eq!(req.tier, "personal");
         assert_eq!(req.invite_code, "INVITE2026");
+    }
+
+    #[test]
+    fn delete_possibility_arms_on_the_exact_word_only() {
+        assert!(delete_account_possibility(DELETE_CONFIRM_WORD).is_possible());
+        for typed in ["", "delete", "DELETE ", " DELETE", "DELET"] {
+            let answer = delete_account_possibility(typed);
+            assert_eq!(
+                answer.reason().map(|r| r.key.as_str()),
+                Some("settings.delete_confirm_placeholder"),
+                "{typed:?} must not arm the delete"
+            );
+        }
     }
 
     #[test]

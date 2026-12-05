@@ -30,11 +30,17 @@ import com.fauna.app.core.E2eProviderOverride
 import com.fauna.app.core.OnboardingHost
 import com.fauna.app.core.SessionAccount
 import com.fauna.app.core.UrlOpener
+import com.fauna.app.ui.components.DisabledControlReasonText
 import com.fauna.app.ui.components.rememberCopyToClipboard
+import com.fauna.app.ui.util.blockedReason
+import com.fauna.app.ui.util.askForm
+import com.fauna.app.ui.util.isPossible
+import com.fauna.app.ui.util.isShown
 import com.fauna.app.ui.util.localized
 import com.fauna.app.ui.util.resolveLocalized
 import com.fauna.app.ui.util.resolveLocalizedNested
 import com.fauna.ffi.onboarding.FieldMetaPlain
+import uniffi.fauna_core.Possibility
 import com.fauna.ffi.onboarding.FieldTypePlain
 import com.fauna.ffi.onboarding.LeftoverKind
 import com.fauna.ffi.onboarding.ManagedServerRow
@@ -47,6 +53,10 @@ import com.fauna.ffi.onboarding.retireStepStatus
 import com.fauna.ffi.provisioning.StepStatus
 import com.fauna.ffi.retireHeldInputs
 import dagger.hilt.android.lifecycle.HiltViewModel
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.URI
+import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -58,10 +68,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 import social.fauna.generated.Capability
 import social.fauna.generated.Ids
 import social.fauna.generated.PROVIDERS
-import java.net.Inet4Address
-import java.net.InetAddress
-import java.net.URI
-import javax.inject.Inject
+import com.fauna.app.ui.controls.Button
+import com.fauna.app.ui.controls.FilledTonalButton
+import com.fauna.app.ui.controls.OutlinedButton
+import com.fauna.app.ui.controls.OutlinedTextField
 
 /** Which surface opened the page (`nest-retirement.md` § Layout & flow). */
 enum class RetireEntry { Launch, Admin }
@@ -258,9 +268,10 @@ class NestRetireVM @Inject constructor(
 
     fun confirm() = runOp { it.confirm() }
 
-    fun retry() = runOp { it.retry() }
+    // Each asks its shared answer first (the machine refuses the same way).
+    fun retry() = runOp { if (it.retryPossibility() is Possibility.Possible) it.retry() }
 
-    fun forceServer() = runOp { it.forceServer() }
+    fun forceServer() = runOp { if (it.forceServerPossibility() is Possibility.Possible) it.forceServer() }
 
     /**
      * Back, as tui settled it: from credentials — and from a run stopped on a
@@ -421,6 +432,7 @@ private fun CredentialsState(
         Spacer(Modifier.height(8.dp))
         val fields: List<FieldMetaPlain> = remember(tick) { m.visibleFields() }
         val hostedFields = fields.filter { it.fieldType == FieldTypePlain.HOSTED_AUTH }
+        val verifyAnswer = remember(tick) { m.verifyPossibility() }
         CredentialsForm(
             fields = fields,
             creds = vm.creds,
@@ -428,19 +440,22 @@ private fun CredentialsState(
             enabled = !listing,
             onChange = { id, v -> vm.setCred(id, v) },
             hostedAuthLabels = hostedFields.associate { it.id to m.hostedAuthButtonText(it.id) },
-            hostedAuthEnabled = hostedFields.associate { it.id to m.hostedAuthCanBegin(it.id) },
+            hostedAuth = hostedFields.associate { it.id to m.hostedAuthPossibility(it.id) },
             onHostedAuthClick = { fieldId -> vm.hostedAuth(fieldId) { url -> UrlOpener.open(ctx, url) } },
         )
         Spacer(Modifier.height(8.dp))
         Button(
             onClick = { vm.verify() },
-            enabled = m.canVerify() && !listing,
+            // The machine's answer alone decides, the listing in flight
+            // included (it answers blocked "checking" then).
+            enabled = verifyAnswer.isPossible,
             modifier = Modifier.testTag(Ids.VPS_VERIFY_BUTTON),
         ) {
             if (listing) {
                 CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
             } else Text(stringResource(R.string.provisioning_verify_credentials))
         }
+        DisabledControlReasonText(localized(verifyAnswer.blockedReason))
     }
     BackButton(onBack)
 }
@@ -687,15 +702,42 @@ private fun StepRows(m: NestRetireMachine, snap: RetireSnapshot) {
 @Composable
 private fun RunningState(vm: NestRetireVM, m: NestRetireMachine, snap: RetireSnapshot, onBack: () -> Unit) {
     StepRows(m, snap)
-    val failed = snap.steps.any { it.state is StepState.Failed }
-    if (failed) {
+    // The three controls paint from the machine's own answers
+    // (`NestRetireMachine::{retry,force_server,back}_possibility`); the run's
+    // failed-step and force-offer state is never re-read here.
+    RetireRunControls(
+        retry = askForm { m.retryPossibility() },
+        forceServer = askForm { m.forceServerPossibility() },
+        back = askForm { m.backPossibility() },
+        onRetry = { vm.retry() },
+        onForceServer = { vm.forceServer() },
+        onBack = onBack,
+    )
+}
+
+/**
+ * The running state's Retry, Delete-the-server-anyway and Back, each painted
+ * from its shared answer (absent → not composed) and refusing at the press when
+ * its answer is not possible. Plain data in, so a test seeds the answers.
+ */
+@Composable
+internal fun RetireRunControls(
+    retry: Possibility,
+    forceServer: Possibility,
+    back: Possibility,
+    onRetry: () -> Unit,
+    onForceServer: () -> Unit,
+    onBack: () -> Unit,
+) {
+    if (retry.isShown) {
         Spacer(Modifier.height(8.dp))
         Button(
-            onClick = { vm.retry() },
+            onClick = { if (retry.isPossible) onRetry() },
+            enabled = retry.isPossible,
             modifier = Modifier.fillMaxWidth().testTag(Ids.RETIRE_RETRY_BUTTON),
         ) { Text(stringResource(R.string.onboarding_retire_retry_button)) }
     }
-    if (snap.forceServerOffered) {
+    if (forceServer.isShown) {
         // The dangling-record warning, repeated where the choice is made.
         Spacer(Modifier.height(8.dp))
         Text(
@@ -705,13 +747,21 @@ private fun RunningState(vm: NestRetireVM, m: NestRetireMachine, snap: RetireSna
             color = MaterialTheme.colorScheme.error,
         )
         OutlinedButton(
-            onClick = { vm.forceServer() },
+            onClick = { if (forceServer.isPossible) onForceServer() },
+            enabled = forceServer.isPossible,
             modifier = Modifier.fillMaxWidth().testTag(Ids.RETIRE_FORCE_SERVER_BUTTON),
         ) { Text(stringResource(R.string.onboarding_retire_force_server_button)) }
     }
     // Leaving is offered only once the run has stopped on a failure — never
-    // while a step is still in flight.
-    if (failed) BackButton(onBack)
+    // while a step is still in flight (the shared back answer).
+    if (back.isShown) {
+        Spacer(Modifier.height(16.dp))
+        OutlinedButton(
+            onClick = { if (back.isPossible) onBack() },
+            enabled = back.isPossible,
+            modifier = Modifier.fillMaxWidth().testTag(Ids.RETIRE_BACK_BUTTON),
+        ) { Text(stringResource(R.string.common_back)) }
+    }
 }
 
 @Composable

@@ -115,6 +115,30 @@ extension BridgeLinkResponse {
     }
 }
 
+extension BridgeLinkResponse {
+    /// The OAuth page this reply asks the app to open, only when it is
+    /// `https://` — the shared `link_reply_safe_redirect_url`, the one check
+    /// every app opens the nest's (untrusted) `redirect_url` through
+    /// (`bridges.md` § Link modes). Nil when the reply carries no URL or an
+    /// unsafe one.
+    var safeRedirectUrl: URL? {
+        let reply = FfiLinkReply(linked: linked, identity: nil, redirectUrl: redirectUrl)
+        return linkReplySafeRedirectUrl(reply: reply).flatMap { URL(string: $0) }
+    }
+
+    /// Open a link reply's OAuth page when it is safe. Returns the refusal text
+    /// (`bridges.unsafe_redirect`) when the reply carries a URL that is
+    /// refused — nothing is opened then — and nil otherwise (opened, or no URL).
+    /// The one seam both apple sites (`BridgeManagerVM.link`,
+    /// `AccountSettingsVM.linkBluesky`) go through, macos and ios alike.
+    func openRedirect(using opener: (URL) -> Void = { OpenURL.open($0) }) -> String? {
+        guard redirectUrl != nil else { return nil }
+        guard let url = safeRedirectUrl else { return L.bridges.unsafeRedirect }
+        opener(url)
+        return nil
+    }
+}
+
 extension BridgeFollow {
     init(ffi: FfiBridgeFollow) {
         self.init(id: ffi.id, petname: ffi.petname,

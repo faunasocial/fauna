@@ -23,6 +23,6 @@
 # own. The publish gate's `secret_scan` entry for the new 40-hex run is landed by
 # `just release-verified` in the same act, so a pin advance never reds the merge.
 
-commit = "5f525618c1dd972aa45653c59aaa08b18dfd30e7"
-nest_image = "ghcr.io/faunasocial/nest:sha-5f525618c1dd972aa45653c59aaa08b18dfd30e7"
-released = "2026-10-21"
+commit = "828ee7a7c3610957ea544f5e8c332e1f19556a92"
+nest_image = "ghcr.io/faunasocial/nest:sha-828ee7a7c3610957ea544f5e8c332e1f19556a92"
+released = "2026-11-22"

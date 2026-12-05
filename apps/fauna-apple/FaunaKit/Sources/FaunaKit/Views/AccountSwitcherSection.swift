@@ -84,6 +84,7 @@ public struct AccountSwitcherSection: View {
                     onAddAccount()
                 }
                 .accessibilityIdentifier(Ids.accountAddButton)
+                .settingsSearchTarget(Ids.accountAddButton)
                 .automationActivate(Ids.accountAddButton) { onAddAccount() }
 
                 if let error = vm.error {
@@ -189,6 +190,7 @@ public struct AccountSwitcherSection: View {
         .padding(.vertical, 6)
         // Make the whole row the hit target, not just the label.
         .contentShape(Rectangle())
+        .faunaActsOnClick()
         .onTapGesture { activate(entry, isActive: isActive) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(Ids.accountSwitcherItem)

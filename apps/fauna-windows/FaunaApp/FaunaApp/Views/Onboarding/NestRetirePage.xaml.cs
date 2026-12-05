@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Fauna.Generated;
+using FaunaApp.Core.Helpers;
 using FaunaApp.Core.Logs;
 using FaunaApp.Core.Services;
 using FaunaApp.Core.ViewModels;
@@ -66,7 +67,7 @@ public sealed partial class NestRetirePage : Page
     private string _leftover = "";
 
     /// <summary>The two step rows' painted parts, built once (DNS = 0, Server = 1).</summary>
-    private readonly List<(TextBlock Glyph, TextBlock Label, TextBlock Note, TextBlock Error)> _stepRows = new();
+    private readonly List<(TextBlock Glyph, ProgressRing Spinner, TextBlock Label, TextBlock Note, TextBlock Error)> _stepRows = new();
 
     public NestRetirePage()
     {
@@ -74,7 +75,7 @@ public sealed partial class NestRetirePage : Page
         CredsForm.SetField = (id, value) => _vm.SetCred(id, value);
         CredsForm.GetField = id => _vm.GetCred(id);
         CredsForm.HostedAuthLabel = HostedAuthLabel;
-        CredsForm.HostedAuthEnabled = id => _vm.Machine?.HostedAuthCanBegin(id) ?? false;
+        CredsForm.HostedAuthAnswer = _vm.HostedAuthAnswer;
         CredsForm.HostedAuthRun = (id, openUrl) => _vm.HostedAuthRun(id, openUrl);
         BuildProviderRow();
         BuildStepRows();
@@ -185,8 +186,17 @@ public sealed partial class NestRetirePage : Page
     {
         for (var i = 0; i < 2; i++)
         {
-            var glyph = new TextBlock { Width = 20 };
+            var glyph = new TextBlock();
             glyph.SetValue(AutomationProperties.AutomationIdProperty, "provisioning-step-checkbox");
+            // The checkbox slot: the status glyph, or while the step runs the
+            // platform's indeterminate spinner over it (onboarding-provisioning.md
+            // § 6, as NestProvisioningView paints it); the glyph keeps the slot's
+            // id and text either way, so drivers read the same.
+            var spinner = new ProgressRing { Width = 16, Height = 16, HorizontalAlignment = HorizontalAlignment.Left, Visibility = Visibility.Collapsed, IsActive = false };
+            spinner.SetValue(AutomationProperties.AccessibilityViewProperty, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
+            var slot = new Grid { Width = 20 };
+            slot.Children.Add(glyph);
+            slot.Children.Add(spinner);
             var label = new TextBlock();
             label.SetValue(AutomationProperties.AutomationIdProperty, "provisioning-step-label");
             var note = new TextBlock { Opacity = 0.7, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
@@ -204,10 +214,10 @@ public sealed partial class NestRetirePage : Page
             var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 2, 0, 2) };
             row.SetValue(AutomationProperties.AutomationIdProperty, "provisioning-step-row");
             row.SetValue(AutomationProperties.NameProperty, " ");
-            row.Children.Add(glyph);
+            row.Children.Add(slot);
             row.Children.Add(text);
             StepsPanel.Children.Add(row);
-            _stepRows.Add((glyph, label, note, error));
+            _stepRows.Add((glyph, spinner, label, note, error));
         }
     }
 
@@ -294,7 +304,10 @@ public sealed partial class NestRetirePage : Page
         }
         CredsForm.IsEnabled = !listing;
         CredsForm.RefreshHostedAuthButtons();
-        VerifyButton.IsEnabled = m.CanVerify() && !listing;
+        // The machine's answer alone decides, its phase check included (no
+        // app-side listing test beside it — ui/README.md § Offer only what is
+        // possible, rule 6).
+        VerifyButton.ApplyPossibility(PossibilityPaint.Of(_vm.VerifyAnswer), VerifyReasonText);
         Show(ListingRing, listing);
         ListingRing.IsActive = listing;
     }
@@ -438,9 +451,17 @@ public sealed partial class NestRetirePage : Page
         {
             var step = steps[i];
             var state = step.state;
-            var (glyph, label, note, error) = _stepRows[i];
-            var g = ValueFormat.ProvisioningStatusGlyph(FaunaOnboardingMachineMethods.RetireStepStatus(state));
+            var (glyph, spinner, label, note, error) = _stepRows[i];
+            var status = FaunaOnboardingMachineMethods.RetireStepStatus(state);
+            var g = ValueFormat.ProvisioningStatusGlyph(status);
             if (glyph.Text != g) glyph.Text = g;
+            var running = status is uniffi.fauna_provisioning.StepStatus.Running;
+            if (spinner.IsActive != running)
+            {
+                spinner.IsActive = running;
+                spinner.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
+                glyph.Opacity = running ? 0.0 : 1.0;
+            }
             var l = S.Resolve(m.StepLabel(step.step));
             if (label.Text != l) label.Text = l;
             var n = m.StepNote(state) is { } stepNote ? S.Resolve(stepNote) : null;

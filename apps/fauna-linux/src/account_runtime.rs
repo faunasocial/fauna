@@ -223,6 +223,12 @@ pub fn install(
                     // runtime (`account-runtime.md` § Multi-instance
                     // concurrency → *A runtime's own pump is a source of the
                     // notice too*).
+                    // The store-ready edge first: a read an open page made
+                    // before the store came up was refused not-ready and
+                    // reads again now (`DataMessage::AccountStoreReady`).
+                    store_change_tx.send(crate::app::UiMessage::Data(
+                        crate::app::DataMessage::AccountStoreReady,
+                    ));
                     if let Some(handle) = HOST.handle() {
                         tokio::spawn(crate::store_surfaces::watch(handle, store_change_tx));
                     }

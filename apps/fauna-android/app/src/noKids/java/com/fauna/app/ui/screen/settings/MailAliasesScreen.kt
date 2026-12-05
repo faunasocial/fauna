@@ -25,7 +25,13 @@ import com.fauna.app.ui.components.DisabledControlReasonText
 import com.fauna.app.ui.components.rememberCopyToClipboard
 import com.fauna.app.ui.components.rememberTwoClickArm
 import com.fauna.app.ui.navigation.LocalAppMessages
+import com.fauna.app.ui.util.faunaFormGate
 import com.fauna.app.ui.util.faunaGate
+import com.fauna.app.ui.util.askForm
+import com.fauna.app.ui.util.blockedReason
+import com.fauna.app.ui.util.isPossible
+import com.fauna.app.ui.util.isShown
+import com.fauna.app.ui.util.localized
 import com.fauna.app.ui.util.resolveLocalized
 import com.fauna.app.ui.util.stringResourceFmt
 import com.fauna.app.ui.viewmodel.MailAliasesVM
@@ -39,7 +45,19 @@ import uniffi.fauna_client_mail_settings.aliasExpiryLabel
 import uniffi.fauna_client_mail_settings.aliasHitsLabel
 import uniffi.fauna_client_mail_settings.aliasIsExtendable
 import uniffi.fauna_client_mail_settings.aliasKindBadge
+import uniffi.fauna_client_mail_settings.mailAliasRowControlsPossibility
+import uniffi.fauna_client_mail_settings.mailAliasesCreatePossibility
+import uniffi.fauna_client_mail_settings.mailAliasesSubmitPossibility
+import uniffi.fauna_core.Possibility
+import uniffi.fauna_core.ReadState
+import com.fauna.ffi.readPossibility
 import social.fauna.generated.Ids
+import com.fauna.app.ui.controls.AssistChip
+import com.fauna.app.ui.controls.Button
+import com.fauna.app.ui.controls.FilterChip
+import com.fauna.app.ui.controls.OutlinedButton
+import com.fauna.app.ui.controls.OutlinedTextField
+import com.fauna.app.ui.controls.TextButton
 
 /**
  * The per-account `mail-aliases` page (`mail-aliases.md`): list, create, edit,
@@ -69,7 +87,18 @@ fun MailAliasesScreen(
 
     MailAliasesContent(
         aliases = snapshot.aliases,
-        defaultDomain = snapshot.defaultDomain,
+        // Every create path's shared answer
+        // (`MailAliasesSnapshot::create_possibility`): blocked waiting before
+        // the first read (`Possibility::once_read(false)`, rule 5), then the
+        // snapshot's own. FFI lives here, off the testable Content.
+        createAnswer = if (hydrated) mailAliasesCreatePossibility(snapshot) else readPossibility(ReadState.PENDING),
+        submitAnswer = { editing, kind, pattern ->
+            if (hydrated) {
+                mailAliasesSubmitPossibility(snapshot, editing, kind, pattern)
+            } else {
+                readPossibility(ReadState.PENDING)
+            }
+        },
         hydrated = hydrated,
         working = snapshot.status == AliasesStatus.WORKING,
         lastImportResult = snapshot.lastImportResult,
@@ -135,7 +164,22 @@ private fun formatLastHitDate(epochMs: Long): String =
 @Composable
 fun MailAliasesContent(
     aliases: List<AliasView>,
-    defaultDomain: String?,
+    // Whether a new alias can be created now — add, import and the disposable
+    // mint all create on the default domain, so this one shared answer
+    // (`MailAliasesSnapshot::create_possibility`, `ui/README.md` § Offer only
+    // what is possible, rule 6) paints all three; never re-derived here.
+    createAnswer: Possibility,
+    // The add/edit sheet submit's answer — the shared
+    // `MailAliasesSnapshot::submit_possibility(editing, kind, pattern)` (FFI
+    // `mailAliasesSubmitPossibility`): the create answer for a create, then
+    // `mail_aliases.pattern_required` while an exact or wildcard pattern is
+    // empty (a create or an edit); an edit needs no domain. The sheet passes its
+    // kind and typed pattern and keeps no empty-pattern check of its own.
+    submitAnswer: (editing: Boolean, kind: AliasKind, pattern: String) -> Possibility,
+    // Each row's control set — the shared `mail_alias_row_controls_possibility`
+    // (absent on the canonical row). Fails open off the native path.
+    rowControls: (AliasView) -> Possibility =
+        { view -> askForm { mailAliasRowControlsPossibility(view) } },
     // Loading-vs-resolved-empty (`ui/README.md` rule 5). Defaults true so
     // existing/other-purpose call sites keep rendering the resolved state.
     hydrated: Boolean = true,
@@ -184,7 +228,7 @@ fun MailAliasesContent(
     // prior import can't be mistaken for the outcome of a fresh paste; any
     // other dispatch also clears the underlying snapshot field server-side.
     var importResultDismissed by remember { mutableStateOf(false) }
-    val canAdd = defaultDomain != null && !working
+    val canAdd = createAnswer.isPossible && !working
     val copyToClipboard = rememberCopyToClipboard()
     LaunchedEffect(lastMintedAddress) { lastMintedAddress?.let(copyToClipboard) }
 
@@ -222,33 +266,30 @@ fun MailAliasesContent(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
-            if (defaultDomain == null) {
-                Text(
-                    stringResource(R.string.mail_aliases_no_default_domain),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
-
             // Of these three, only Generate dispatches. Add and Import merely
             // REVEAL their sheets (arming is local), so they stay live with no
             // nest — and they are the live siblings that stop a blanket grey
             // from passing this page's test.
-            val generateGate = faunaGate(
-                "fauna.bridges.generate_disposable_alias",
-                enabled = canAdd,
+            // The create answer's reason (no default domain yet; waiting
+            // before the first read) wins over the offline gate's, so the one
+            // line under the row explains all three (rule 2).
+            val generateGate = faunaFormGate(
+                createAnswer,
+                faunaGate("fauna.bridges.generate_disposable_alias", enabled = canAdd),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = { sheet = SheetMode.Add },
                     enabled = canAdd,
-                    modifier = Modifier.testTag(Ids.MAIL_ALIASES_ADD_BUTTON),
+                    modifier = Modifier.testTag(Ids.MAIL_ALIASES_ADD_BUTTON)
+                        .settingsSearchTarget(Ids.MAIL_ALIASES_ADD_BUTTON, enabled = canAdd),
                 ) { Text(stringResource(R.string.mail_aliases_add_button)) }
                 OutlinedButton(
                     onClick = onGenerateDisposable,
                     enabled = generateGate.enabled,
                     modifier = Modifier
                         .testTag(Ids.MAIL_ALIASES_GENERATE_DISPOSABLE_BUTTON)
+                        .settingsSearchTarget(Ids.MAIL_ALIASES_GENERATE_DISPOSABLE_BUTTON, enabled = generateGate.enabled)
                         // `copied` rides the stateDescription, this app's one
                         // string-attribute carrier (`AutomationSemantics.attrValue`).
                         .then(
@@ -262,7 +303,8 @@ fun MailAliasesContent(
                 OutlinedButton(
                     onClick = { importResultDismissed = true; sheet = SheetMode.Import },
                     enabled = canAdd,
-                    modifier = Modifier.testTag(Ids.MAIL_ALIASES_IMPORT_BUTTON),
+                    modifier = Modifier.testTag(Ids.MAIL_ALIASES_IMPORT_BUTTON)
+                        .settingsSearchTarget(Ids.MAIL_ALIASES_IMPORT_BUTTON, enabled = canAdd),
                 ) { Text(stringResource(R.string.mail_aliases_import_button)) }
             }
             DisabledControlReasonText(generateGate.reason)
@@ -278,6 +320,7 @@ fun MailAliasesContent(
             when (val mode = sheet) {
                 is SheetMode.Add -> AliasSheet(
                     editing = null,
+                    submitAnswer = submitAnswer,
                     kindLabel = kindLabel,
                     parseCount = parseCount,
                     parseCountI64 = parseCountI64,
@@ -292,6 +335,7 @@ fun MailAliasesContent(
                 )
                 is SheetMode.Edit -> AliasSheet(
                     editing = mode.alias,
+                    submitAnswer = submitAnswer,
                     kindLabel = kindLabel,
                     parseCount = parseCount,
                     parseCountI64 = parseCountI64,
@@ -303,6 +347,7 @@ fun MailAliasesContent(
                     onCancel = { sheet = SheetMode.Closed },
                 )
                 SheetMode.Import -> ImportSheet(
+                    createAnswer = createAnswer,
                     lastImportResult = if (importResultDismissed) null else lastImportResult,
                     onSubmit = { lines -> importResultDismissed = false; onImport(lines) },
                     onCancel = { sheet = SheetMode.Closed },
@@ -331,6 +376,7 @@ fun MailAliasesContent(
                 aliases.forEach { alias ->
                     AliasRow(
                         alias = alias,
+                        controls = rowControls(alias),
                         working = working,
                         kindLabel = kindLabel,
                         hitsLabel = hitsLabel,
@@ -360,6 +406,8 @@ fun MailAliasesContent(
 @Composable
 private fun AliasSheet(
     editing: AliasView?,
+    // The submit's shared answer over (editing, kind, pattern).
+    submitAnswer: (Boolean, AliasKind, String) -> Possibility,
     kindLabel: (AliasKind) -> String,
     parseCount: (String) -> UInt?,
     parseCountI64: (String) -> Long?,
@@ -489,16 +537,22 @@ private fun AliasSheet(
             // `put_spam_model` on the moderation queue, where the collapse IS
             // correct and recorded as such: there both branches answer one
             // gesture, not three.)
-            val submitGate = faunaGate(
-                when {
-                    editing != null -> "fauna.bridges.update_account_alias"
-                    isDisposable -> "fauna.bridges.generate_disposable_alias"
-                    else -> "fauna.bridges.create_account_alias"
-                },
+            val draftAnswer = submitAnswer(editing != null, kind, pattern)
+            val submitGate = faunaFormGate(
+                draftAnswer,
+                faunaGate(
+                    when {
+                        editing != null -> "fauna.bridges.update_account_alias"
+                        isDisposable -> "fauna.bridges.generate_disposable_alias"
+                        else -> "fauna.bridges.create_account_alias"
+                    },
+                    enabled = draftAnswer.isPossible,
+                ),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
+                if (submitGate.shown) Button(
                     onClick = {
+                        if (!draftAnswer.isPossible) return@Button
                         val spamVal = parseCount(spam)
                         val rateVal = parseCountI64(rate)
                         when {
@@ -532,6 +586,8 @@ private fun AliasSheet(
  */
 @Composable
 private fun ImportSheet(
+    // The page's create answer: an import creates exact aliases too.
+    createAnswer: Possibility,
     lastImportResult: ImportResultView?,
     onSubmit: (List<String>) -> Unit,
     onCancel: () -> Unit,
@@ -561,7 +617,10 @@ private fun ImportSheet(
                 modifier = Modifier.fillMaxWidth().testTag(Ids.MAIL_ALIASES_IMPORT_TEXTAREA),
             )
             // The textarea and cancel are buffer and escape; only Import commits.
-            val importGate = faunaGate("fauna.bridges.import_account_aliases")
+            val importGate = faunaFormGate(
+                createAnswer,
+                faunaGate("fauna.bridges.import_account_aliases", enabled = createAnswer.isPossible),
+            )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = { onSubmit(text.split("\n")) },
@@ -621,6 +680,10 @@ private fun importResultText(r: ImportResultView): String {
 @Composable
 private fun AliasRow(
     alias: AliasView,
+    // The row's control set, the shared `mail_alias_row_controls_possibility`:
+    // absent → the read-only row (the primary-address marker in place of the
+    // toggle, edit, revoke and delete); blocked → shown disabled with its reason.
+    controls: Possibility,
     working: Boolean,
     kindLabel: (AliasKind) -> String,
     hitsLabel: (AliasView) -> String,
@@ -657,10 +720,10 @@ private fun AliasRow(
                 // (`common.md` § Two-click confirm). Omitted on the canonical
                 // row (read-only). Arm and confirm are the same control, so it
                 // declares the destructive kind outright.
-                if (!alias.isCanonical) {
+                if (controls.isShown) {
                     TextButton(
-                        onClick = { deleteArm.press(onDelete) },
-                        enabled = deleteGate.enabled,
+                        onClick = { if (controls.isPossible) deleteArm.press(onDelete) },
+                        enabled = deleteGate.enabled && controls.isPossible,
                         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                         modifier = Modifier.testTag(Ids.MAIL_ALIASES_LIST_ITEM_OVERFLOW_MENU),
                     ) {
@@ -719,7 +782,7 @@ private fun AliasRow(
             val activeGate = faunaGate(
                 if (alias.disabled) "fauna.bridges.enable_account_alias"
                 else "fauna.bridges.revoke_account_alias",
-                enabled = !working,
+                enabled = !working && controls.isPossible,
             )
             // The dedicated revoke button answers the toggle's OFF direction —
             // the same nest-side operation, per tui's own note — so it declares
@@ -728,10 +791,10 @@ private fun AliasRow(
             // connected or not.
             val revokeGate = faunaGate(
                 "fauna.bridges.revoke_account_alias",
-                enabled = !working && !alias.disabled,
+                enabled = !working && !alias.disabled && controls.isPossible,
             )
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (alias.isCanonical) {
+                if (!controls.isShown) {
                     // Read-only marker in place of the mutating controls.
                     Text(
                         stringResource(R.string.mail_aliases_primary_address_badge),
@@ -757,8 +820,8 @@ private fun AliasRow(
                     // Edit REVEALS the sheet, so it stays live — this row's live
                     // sibling beside the dead toggle and revoke.
                     OutlinedButton(
-                        onClick = onEdit,
-                        enabled = !working,
+                        onClick = { if (controls.isPossible) onEdit() },
+                        enabled = !working && controls.isPossible,
                         modifier = Modifier.testTag(Ids.MAIL_ALIASES_LIST_ITEM_EDIT_BUTTON),
                     ) { Text(stringResource(R.string.mail_aliases_edit)) }
                     // Two-click confirm (`common.md`); the toggle's OFF flip
@@ -789,10 +852,12 @@ private fun AliasRow(
                 }
             }
             if (audit != null) AuditHistory(audit)
-            if (!alias.isCanonical) {
+            if (controls.isShown) {
                 // One reason for the row's mutating controls — they are disabled
                 // by the same verdict, and identical lines under one row would be noise.
-                DisabledControlReasonText(activeGate.reason ?: revokeGate.reason ?: deleteGate.reason)
+                DisabledControlReasonText(
+                    localized(controls.blockedReason) ?: activeGate.reason ?: revokeGate.reason ?: deleteGate.reason,
+                )
             }
         }
     }

@@ -35,6 +35,8 @@ import pytest
 from clients.ws_rpc_admin_client import WsRpcAdminClient
 from conftest import MAIL_PRIMARY_DOMAIN
 from helpers.mail_aliases import default_alias_domain
+from helpers.mail_client_ui import turn_mail_on
+from helpers.use_case_walk import assert_use_case_walked, setup_gestures
 
 # Implemented on all 7 apps now; the action class is platform-agnostic and
 # every app drives the same gestures through the shared MailAliasesMachine.
@@ -82,6 +84,7 @@ def _delete_all(client):
 @pytest.mark.feature("mail-aliases")
 def test_mail_aliases_page_reachable(logged_in_app):
     """Navigate to the mail-aliases page and confirm the add-button shows."""
+    turn_mail_on(logged_in_app)
     logged_in_app.mail_aliases.navigate()
     assert logged_in_app.mail_aliases.is_page_visible(), (
         "mail-aliases-add-button should be visible after navigating to the "
@@ -104,6 +107,7 @@ def test_mail_aliases_generate_disposable_renders_row(logged_in_app, test_user, 
         _seed_exact(api, handle)
         try:
             app = logged_in_app
+            turn_mail_on(app)
             app.mail_aliases.navigate()
             assert app.mail_aliases.is_page_visible()
 
@@ -124,6 +128,7 @@ def test_mail_aliases_generate_disposable_renders_row(logged_in_app, test_user, 
             _delete_all(api)
 
 
+@pytest.mark.use_case("add-another-address-to-my-mailbox")
 @pytest.mark.feature("mail-aliases")
 def test_mail_aliases_add_exact_via_sheet(logged_in_app, test_user, nest_instance):
     """Add an exact alias through the add-sheet; it appears in the list + nest.
@@ -146,10 +151,19 @@ def test_mail_aliases_add_exact_via_sheet(logged_in_app, test_user, nest_instanc
         _seed_exact(api, handle)
         try:
             app = logged_in_app
-            app.mail_aliases.navigate()
+            turn_mail_on(app)
+            # The use case (docs/use-cases/add-another-address-to-my-mailbox.md)
+            # starts where a signed-in user does, the feed, and reaches the page
+            # by its clicks.
+            app.feed.navigate()
+            app.settings.open_rail_row_by_click(
+                "settings-nav-row[mail-aliases]", "mail-aliases-add-button"
+            )
             assert app.mail_aliases.is_page_visible()
-            # Re-list the seeded alias into the snapshot (sets default_domain).
-            app.mail_aliases.refresh_via_generate()
+            # Re-list the seeded alias into the snapshot (sets default_domain):
+            # the test's own world, not a step of the use case.
+            with setup_gestures(app.driver):
+                app.mail_aliases.refresh_via_generate()
             assert app.mail_aliases.wait_for_pattern(f"{handle}@{DOMAIN}")
 
             app.mail_aliases.add_exact(new_local, label="Shopping")
@@ -166,6 +180,7 @@ def test_mail_aliases_add_exact_via_sheet(logged_in_app, test_user, nest_instanc
             )
             assert row is not None, "new exact alias should exist on the nest"
             assert row["label"] == "Shopping"
+            assert_use_case_walked(app.driver, "add-another-address-to-my-mailbox")
         finally:
             _delete_all(api)
 
@@ -185,6 +200,7 @@ def test_mail_aliases_revoke_then_delete(logged_in_app, test_user, nest_instance
         _seed_exact(api, handle)
         try:
             app = logged_in_app
+            turn_mail_on(app)
             app.mail_aliases.navigate()
             assert app.mail_aliases.is_page_visible()
             app.mail_aliases.refresh_via_generate()
@@ -288,8 +304,7 @@ def test_mail_aliases_revoke_and_delete_by_address_with_canonical_row_present(
             },
         )
 
-        app.mail_settings.navigate()
-        app.mail_settings.ensure_mail_enabled()
+        turn_mail_on(app)
 
         app.mail_aliases.navigate()
         assert app.mail_aliases.is_page_visible()

@@ -1,11 +1,13 @@
 import SwiftUI
 import FaunaKit
 
-/// Unified conversations page (iOS). The mobile-collapsed counterpart of macOS's
-/// two-pane `MacConversationsView`: a single `NavigationStack` whose list pushes
-/// a thread-detail screen (`ConversationDetailView`) and whose
-/// `new-conversation-button` pushes a new-thread compose screen
-/// (`NewThreadComposeView`) — no two-pane split, no modal.
+/// Unified conversations page (iOS), shaped by layout class through FaunaKit's
+/// `ByClassSplit`, as macOS's `MacConversationsView` is. In compact (every
+/// iPhone) a single `NavigationStack` whose list pushes a thread-detail screen
+/// (`ConversationDetailView`) and whose `new-conversation-button` pushes a
+/// new-thread compose screen (`NewThreadComposeView`); in medium and wider (an
+/// iPad) the list beside a detail column showing the same two screens off the
+/// shared selection. No modal at any class.
 ///
 /// Renders entirely off `ConversationsVM` (a thin `@Observable` observer over
 /// `fauna-conversations`'s `ConversationsManager`); no client state machine, no
@@ -73,108 +75,37 @@ struct ConversationsListView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $path) {
-            VStack(spacing: 0) {
-                ScrollView {
-                    // Eager `ScrollView { VStack }`, NOT a lazy `List { Section }` (rule 6 —
-                    // apple-e2e-automation.md § Registration rules): an iOS `List` lazily
-                    // realizes AND POOLS its rows, so a thread filtered out by
-                    // `conversation-search-box` (`test_search_filters_thread_list`, which
-                    // narrows the `conversation-item` count as the query narrows) can
-                    // linger on-screen past its real removal — the same delete-zombie class
-                    // rule 6 fixed for iOS Events. Cost: rows lose `.listRowSeparator`/List
-                    // inset styling (accepted rule-6 production-UI tradeoff).
-                    VStack(spacing: 0) {
-                        // `conversation-search-box` lives at the top of the scroll content
-                        // so XCUITest can hit it (ui.yaml conversations `notes.ios`); it's a
-                        // child of the `conversation-list-item` component.
-                        TextField(L.conversations.list.searchPlaceholder, text: vm.searchBinding)
-                            .textFieldStyle(.roundedBorder)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .accessibilityIdentifier(Ids.conversationSearchBox)
-                            // Drives the manager's set_search_query (mirrors macOS). Env-gated no-op.
-                            .automationField(Ids.conversationSearchBox, text: vm.searchBinding)
-                            .padding(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-
-                        // The standing community-room invitations, atop the list.
-                        RoomInvitationsSection()
-
-                        ForEach(Array(vm.rows.enumerated()), id: \.element.id) { index, row in
-                            NavigationLink(value: Route.thread(row.id)) {
-                                ConversationListRow(model: row)
-                            }
-                            .accessibilityElement(children: .contain)
-                            .accessibilityIdentifier(Ids.conversationItem)
-                            // Indexed row actuation — drives the same NavigationStack
-                            // push the NavigationLink tap performs (the iOS analogue of
-                            // macOS's `selectRow`); reads the row label. Env-gated no-op.
-                            .automationActivate(Ids.conversationItem, value: { row.label }) {
-                                path.append(.thread(row.id))
-                            }
-                            // Scoped container (rule 5): `dm-unread-indicator` is 0-or-1
-                            // per row and read by `scope="conversation-item[N]"`. Without
-                            // a real subtree path the flat heuristic answers a scoped
-                            // count with the GLOBAL one, so every row reads unread while
-                            // any is (feed-item / device-card precedent).
-                            .automationScope(Ids.conversationItem, index: index)
-                            Divider()
+        // One pane in compact — iOS's own push stack, the list the root and an
+        // open thread or the new-thread compose pushed over it — and list +
+        // detail side by side in medium and wider, an iPad window
+        // (`ByClassSplit`, ui/README.md § Navigation model → *Page shape per
+        // class*). The selection is the shared `ConversationsVM`'s, so it
+        // survives a class change (`classChanged`).
+        ByClassSplit {
+            listPane
+        } detail: {
+            wideDetail
+                .accessibilityElement(children: .contain)
+        } compact: {
+            NavigationStack(path: $path) {
+                listPane
+                    .navigationDestination(for: Route.self) { route in
+                        switch route {
+                        case let .thread(id):
+                            ConversationDetailView(threadId: id)
+                        case .newThread:
+                            NewThreadComposeView(onCancel: {
+                                var txn = Transaction()
+                                txn.disablesAnimations = true
+                                withTransaction(txn) {
+                                    path.removeAll { $0.isNewThread }
+                                }
+                            })
                         }
                     }
-                }
-
-                // Always-present page-level error element (Rule 2).
-                ErrorBanner(message: vm.pageError)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 6)
-            }
-            .pageTitle(L.conversations.list.title)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        vm.startNewConversation()
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                    }
-                    .accessibilityIdentifier(Ids.newConversationButton)
-                    // Only activates the shared compose state — `presentComposerIfNeeded`
-                    // (below) is the SOLE pusher of `.newThread`, reacting to that state
-                    // exactly as the `startDirectMessage` seed-path already does (the iOS
-                    // analogue of macOS's `vm.startNewConversation()`).
-                    .automationActivate(Ids.newConversationButton) {
-                        vm.startNewConversation()
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        vm.cycleSort()
-                    } label: {
-                        Image(systemName: "arrow.up.arrow.down")
-                    }
-                    .accessibilityIdentifier(Ids.conversationSort)
-                    // Cycle-button pattern (AutomationRegistry.swift): one entry
-                    // actuates AND reads the current order (mirrors macOS).
-                    // Env-gated no-op in production.
-                    .automationActivate(Ids.conversationSort, value: { ConversationsUI.sortLabel(vm.snapshot.sort) }) {
-                        vm.cycleSort()
-                    }
-                }
-            }
-            .navigationDestination(for: Route.self) { route in
-                switch route {
-                case let .thread(id):
-                    ConversationDetailView(threadId: id)
-                case .newThread:
-                    NewThreadComposeView(onCancel: {
-                        var txn = Transaction()
-                        txn.disablesAnimations = true
-                        withTransaction(txn) {
-                            path.removeAll { $0.isNewThread }
-                        }
-                    })
-                }
             }
         }
+        .onChange(of: FaunaLayout.shared.layoutClass) { _, now in classChanged(to: now) }
         // Mirror macOS's reactive detail-pane mount (`if vm.newThreadCompose != nil
         // { MacNewThreadComposeView() }`): whenever the shared compose state goes
         // active, ensure the new-thread screen is on the stack. This IS the `+`
@@ -269,15 +200,16 @@ struct ConversationsListView: View {
             // it. Left standing, a thread popped on the way back from another tab
             // is re-pushed by `presentSelection` in the same pass, and SwiftUI builds
             // a second instance of the screen that UIKit never hosts, whose `.sheet`
-            // can then never present.
-            if vm.selectedThreadId != nil { vm.clearSelection() }
+            // can then never present. Wider, the list never left the screen, so
+            // the selection stays (ui/README.md § Navigation model, qualification 3).
+            if isPushStack, vm.selectedThreadId != nil { vm.clearSelection() }
         }
         // The test agent's `nav_back` (the back gesture): pop the top screen, as the
         // nav-bar back does — for a `.newThread` composer that fires its
         // `.onDisappear` → `deactivateNewConversation`, keeping the draft.
         // No-animation, like every other push/pop on this `path`.
         .onChange(of: appState.navBackGeneration) {
-            guard appState.selectedTab == "conversations", !path.isEmpty else { return }
+            guard appState.selectedTab == "conversations", isPushStack, !path.isEmpty else { return }
             var txn = Transaction()
             txn.disablesAnimations = true
             withTransaction(txn) {
@@ -301,6 +233,178 @@ struct ConversationsListView: View {
         // outgoing account's and is itself dropped by the shell's teardown.
         .onChange(of: SessionKey(client)) {
             path.removeAll()
+        }
+    }
+
+    /// The thread list — the push stack's root in compact, the leading column
+    /// wider.
+    private var listPane: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                // Eager `ScrollView { VStack }`, NOT a lazy `List { Section }` (rule 6 —
+                // apple-e2e-automation.md § Registration rules): an iOS `List` lazily
+                // realizes AND POOLS its rows, so a thread filtered out by
+                // `conversation-search-box` (`test_search_filters_thread_list`, which
+                // narrows the `conversation-item` count as the query narrows) can
+                // linger on-screen past its real removal — the same delete-zombie class
+                // rule 6 fixed for iOS Events. Cost: rows lose `.listRowSeparator`/List
+                // inset styling (accepted rule-6 production-UI tradeoff).
+                VStack(spacing: 0) {
+                    // `conversation-search-box` lives at the top of the scroll content
+                    // so XCUITest can hit it (ui.yaml conversations `notes.ios`); it's a
+                    // child of the `conversation-list-item` component.
+                    TextField(L.conversations.list.searchPlaceholder, text: vm.searchBinding)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .accessibilityIdentifier(Ids.conversationSearchBox)
+                        // Drives the manager's set_search_query (mirrors macOS). Env-gated no-op.
+                        .automationField(Ids.conversationSearchBox, text: vm.searchBinding)
+                        .padding(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+
+                    // The standing community-room invitations, atop the list.
+                    RoomInvitationsSection()
+
+                    // Empty state, chrome with no id — painted only once the
+                    // room list has loaded (`ConversationsVM.showsEmptyState`).
+                    if vm.showsEmptyState {
+                        Text(L.conversations.list.noConversations)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 24)
+                    }
+
+                    ForEach(Array(vm.rows.enumerated()), id: \.element.id) { index, row in
+                        rowLink(row)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier(Ids.conversationItem)
+                        // Indexed row actuation — the same open a tap performs
+                        // (the iOS analogue of macOS's `selectRow`); reads the
+                        // row label. Env-gated no-op.
+                        .automationActivate(Ids.conversationItem, value: { row.label }) {
+                            open(row.id)
+                        }
+                        // Scoped container (rule 5): `dm-unread-indicator` is 0-or-1
+                        // per row and read by `scope="conversation-item[N]"`. Without
+                        // a real subtree path the flat heuristic answers a scoped
+                        // count with the GLOBAL one, so every row reads unread while
+                        // any is (feed-item / device-card precedent).
+                        .automationScope(Ids.conversationItem, index: index)
+                        Divider()
+                    }
+                }
+            }
+
+            // Always-present page-level error element (Rule 2).
+            ErrorBanner(message: vm.pageError)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
+        }
+        .pageTitle(L.conversations.list.title)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    vm.startNewConversation()
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                }
+                .accessibilityIdentifier(Ids.newConversationButton)
+                // Only activates the shared compose state — `presentComposerIfNeeded`
+                // (below) is the SOLE pusher of `.newThread`, reacting to that state
+                // exactly as the `startDirectMessage` seed-path already does (the iOS
+                // analogue of macOS's `vm.startNewConversation()`).
+                .automationActivate(Ids.newConversationButton) {
+                    vm.startNewConversation()
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    vm.cycleSort()
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                }
+                .accessibilityIdentifier(Ids.conversationSort)
+                // Cycle-button pattern (AutomationRegistry.swift): one entry
+                // actuates AND reads the current order (mirrors macOS).
+                // Env-gated no-op in production.
+                .automationActivate(Ids.conversationSort, value: { ConversationsUI.sortLabel(vm.snapshot.sort) }) {
+                    vm.cycleSort()
+                }
+            }
+        }
+    }
+
+    /// The window is compact: this page is a push stack over `path`.
+    private var isPushStack: Bool {
+        PageShape.of(FaunaLayout.shared.layoutClass) == .pushStack
+    }
+
+    /// A row of the list: in compact a link that pushes the thread; wider a
+    /// button that selects it, the detail column following the selection.
+    @ViewBuilder
+    private func rowLink(_ row: ConversationRowModel) -> some View {
+        if isPushStack {
+            NavigationLink(value: Route.thread(row.id)) {
+                ConversationListRow(model: row)
+            }
+        } else {
+            Button { open(row.id) } label: {
+                ConversationListRow(model: row)
+                    .background(vm.selectedThreadId == row.id ? Color.accentColor.opacity(0.15) : .clear)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    /// Open a thread, as a tap on its row does: pushed in compact, selected
+    /// into the detail column wider.
+    private func open(_ id: ThreadId) {
+        if isPushStack {
+            path.append(.thread(id))
+        } else {
+            vm.selectThread(id)
+        }
+    }
+
+    /// The detail column in medium and wider: the new-thread compose, else the
+    /// open thread, else a hint — the same three states macOS's detail pane
+    /// paints. The detail never closes the selection when it leaves: wider,
+    /// only a choice in the list (or a nav to the list in compact) does.
+    @ViewBuilder
+    private var wideDetail: some View {
+        if vm.newThreadCompose != nil {
+            NewThreadComposeView(onCancel: {})
+        } else if let id = vm.selectedThreadId {
+            ConversationDetailView(threadId: id, closesOnLeave: false)
+                .id(id)
+        } else {
+            ContentUnavailableView(
+                L.conversations.list.title,
+                systemImage: "bubble.left.and.bubble.right",
+                description: Text(L.conversations.list.selectConversation)
+            )
+        }
+    }
+
+    /// The window crossed a class. The selection is the shared VM's, so it
+    /// survives; the compact push stack is rebuilt from it — narrowing a
+    /// window with a thread open gives that thread with back, widening gives
+    /// list + that thread (ui/README.md § Navigation model → *The selection
+    /// survives a class change*).
+    private func classChanged(to now: LayoutClass) {
+        var txn = Transaction()
+        txn.disablesAnimations = true
+        withTransaction(txn) {
+            if PageShape.of(now) == .pushStack {
+                if vm.newThreadCompose != nil {
+                    path = [.newThread(UUID())]
+                } else if let id = vm.selectedThreadId {
+                    path = [.thread(id)]
+                } else {
+                    path = []
+                }
+            } else {
+                path = []
+            }
         }
     }
 

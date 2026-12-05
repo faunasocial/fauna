@@ -1,0 +1,35 @@
+=== dependency ===
+Fauna {version}: a security fix, based on {base_version}
+
+Fauna {version} is Fauna {base_version} with only the changes that fix one security issue.
+
+What it fixes: {advisory_ids} in {package}, updated from {old_version} to {new_version}.
+
+What this version ships, and how to update:
+{shipped}
+
+{unchanged_line}
+
+=== dependency-no-fix ===
+Fauna {version}: a security fix, based on {base_version}
+
+Fauna {version} is Fauna {base_version} with only the changes that fix one security issue.
+
+What it fixes: {advisory_ids} in {package}, which has no fixed version. {what_was_changed}
+
+What this version ships, and how to update:
+{shipped}
+
+{unchanged_line}
+
+=== own-code ===
+Fauna {version}: a security fix, based on {base_version}
+
+Fauna {version} is Fauna {base_version} with only the changes that fix one security issue.
+
+What it fixes: in {component}, {what_could_be_done}
+
+What this version ships, and how to update:
+{shipped}
+
+{unchanged_line}

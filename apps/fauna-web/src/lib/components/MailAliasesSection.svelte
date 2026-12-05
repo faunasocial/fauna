@@ -27,7 +27,12 @@
     aliasIsExtendable,
     parseCount,
     parseCountI64,
+    readPossibility,
+    mailUsableUnbuilt,
+    mailAliasRowControlsPossibility,
   } from '#lib/wasm';
+  import { blockedReason, paintAnswer, refusal } from '#lib/mail-affordances';
+  import type { Possibility } from '#lib/possibility';
   import { resolveLocalized } from '#lib/i18n/localized';
   import { localTimestamp } from '#lib/value-format';
   import { onMount } from 'svelte';
@@ -137,7 +142,68 @@
   let armedRevoke = $state<string | null>(null);
   let armedDelete = $state<string | null>(null);
 
-  const hasDomain = $derived(snap?.default_domain != null);
+  // Add, import and the disposable mint all create on the default domain, so
+  // they paint from ONE shared answer — `MailAliasesSnapshot::create_possibility`
+  // over the machine's LIVE snapshot (`mail-settings.md` § Errors & edge cases,
+  // *The in-page predicates*; `ui/README.md` § Offer only what is possible,
+  // rules 2 and 6), never an app-side domain test. Before the first snapshot
+  // the answer is blocked, waiting (`Possibility::once_read(false)`, rule 5) —
+  // `null` only while the wasm core itself is still loading.
+  let unread = $state<Possibility | null>(null);
+  const createAnswer = $derived.by(() =>
+    snap && machine ? (machine.createPossibility() as Possibility) : unread,
+  );
+  const create = $derived(paintAnswer(createAnswer));
+
+  // A gesture whose machine is missing refuses with the shared unbuilt reason
+  // on the page's `error-message`, never silently (rule 7).
+  function refuseUnbuilt(): void {
+    error = resolveLocalized(blockedReason(mailUsableUnbuilt()));
+  }
+
+  // The create gestures ask the same answer again at the press (rule 6).
+  function createRefused(): boolean {
+    if (!machine) {
+      refuseUnbuilt();
+      return true;
+    }
+    const verdict = refusal(machine.createPossibility() as Possibility);
+    if (verdict.refused && verdict.reason) error = resolveLocalized(verdict.reason);
+    return verdict.refused;
+  }
+
+  // `mail-aliases-add-sheet-submit-button` paints from, and the press asks,
+  // the shared `MailAliasesSnapshot::submit_possibility(editing, kind,
+  // pattern)`: the create gate on a create, then a typed pattern for an exact
+  // or wildcard alias, an edit included (`mail_aliases.pattern_required`). The
+  // sheet's kind is the picker's, mapped to the shared `AliasKind` name.
+  function submitAnswer(): Possibility | null {
+    if (!machine) return null;
+    const kind = pickedKind === 'wildcard' ? 'Wildcard' : pickedKind === 'disposable' ? 'Disposable' : 'Exact';
+    return machine.submitPossibility(editingId != null, kind, patternInput) as Possibility;
+  }
+  const submitPaint = $derived.by(() => {
+    void snap;
+    return paintAnswer(submitAnswer());
+  });
+
+  // A row's mutating controls (`mail-aliases-list-item-disabled-toggle`,
+  // `-edit-button`, `-revoke-button`, `-overflow-menu`) paint from the shared
+  // `AliasView::row_controls_possibility` (absent on the canonical row); each
+  // of the four actions asks it again at the press.
+  const rowAnswer = (v: AliasView): Possibility | null => {
+    try {
+      return mailAliasRowControlsPossibility(v);
+    } catch {
+      return null;
+    }
+  };
+  const rowPaint = (v: AliasView) => paintAnswer(rowAnswer(v));
+  function rowRefused(v: AliasView): boolean {
+    const verdict = refusal(rowAnswer(v));
+    if (verdict.refused && verdict.reason) error = resolveLocalized(verdict.reason);
+    return verdict.refused;
+  }
 
   // The open history when it is row `v`'s own, else null.
   function auditFor(v: AliasView): AliasAuditView | null {
@@ -167,6 +233,7 @@
     if (!id?.secretHex) return;
     try {
       await ensureWasm();
+      unread = readPossibility('pending');
       machine = await mailAliasesMachine(id.secretHex);
       await machine.hydrate();
       applySnapshot();
@@ -215,6 +282,7 @@
   }
 
   function openAdd(): void {
+    if (createRefused()) return;
     editingId = null;
     pickedKind = 'exact';
     patternInput = '';
@@ -228,6 +296,7 @@
   }
 
   function openEdit(v: AliasView): void {
+    if (rowRefused(v)) return;
     editingId = v.alias_id_hex;
     pickedKind = v.kind === 'Wildcard' ? 'wildcard' : 'exact';
     patternInput = v.pattern;
@@ -255,7 +324,15 @@
   );
 
   async function submitSheet(): Promise<void> {
-    if (!machine) return;
+    if (!machine) {
+      refuseUnbuilt();
+      return;
+    }
+    const submitVerdict = refusal(submitAnswer());
+    if (submitVerdict.refused) {
+      if (submitVerdict.reason) error = resolveLocalized(submitVerdict.reason);
+      return;
+    }
     const pattern = patternInput.trim();
     const label = labelInput.trim();
     // Shared validators (value-formatting.md § Mail-knob validation): spam
@@ -289,6 +366,7 @@
   }
 
   function openImport(): void {
+    if (createRefused()) return;
     importText = '';
     error = '';
     importResultDismissed = true;
@@ -300,7 +378,10 @@
   }
 
   async function submitImport(): Promise<void> {
-    if (!machine) return;
+    if (!machine) {
+      refuseUnbuilt();
+      return;
+    }
     const lines = importText.split('\n');
     error = '';
     try {
@@ -332,7 +413,10 @@
   // Dispatch a fire-and-render action (generate / revoke / delete), then
   // re-render from the resulting snapshot.
   async function dispatch(action: unknown): Promise<void> {
-    if (!machine) return;
+    if (!machine) {
+      refuseUnbuilt();
+      return;
+    }
     try {
       await machine.dispatch(action);
       applySnapshot();
@@ -345,11 +429,13 @@
   // One-click disposable mint with the per-user defaults; the nest derives
   // <handle>+<domain> from the actor's canonical exact alias server-side.
   async function generateDisposable(): Promise<void> {
+    if (createRefused()) return;
     await dispatch({ GenerateDisposable: { ttl_days: null, uses: null, label: '' } });
   }
 
   // Two-click confirm: first click arms (auto-disarms after 4s), second fires.
   function onRevoke(v: AliasView): void {
+    if (rowRefused(v)) return;
     const aliasId = v.alias_id_hex;
     if (armedRevoke === aliasId) {
       armedRevoke = null;
@@ -361,6 +447,7 @@
   }
 
   function onDelete(v: AliasView): void {
+    if (rowRefused(v)) return;
     const aliasId = v.alias_id_hex;
     if (armedDelete === aliasId) {
       armedDelete = null;
@@ -376,6 +463,7 @@
   // `fauna.bridges.enable_account_alias` (mail-aliases.md § Disable: "the user
   // can re-enable later"; disable is no longer a one-way trap).
   function onActiveToggle(v: AliasView): void {
+    if (rowRefused(v)) return;
     if (v.disabled) dispatch({ Enable: { alias_id_hex: v.alias_id_hex } });
     else dispatch({ Revoke: { alias_id_hex: v.alias_id_hex } });
   }
@@ -390,19 +478,19 @@
   <p class="muted small">{t.mail_aliases.description}</p>
 
   <div class="actions">
-    <button class="btn" data-testid={IDS.MAIL_ALIASES_ADD_BUTTON} disabled={!hasDomain} onclick={openAdd}>
+    <button class="btn" data-testid={IDS.MAIL_ALIASES_ADD_BUTTON} disabled={create.disabled} onclick={openAdd}>
       {t.mail_aliases.add_button}
     </button>
-    <button class="btn" data-testid={IDS.MAIL_ALIASES_GENERATE_DISPOSABLE_BUTTON} disabled={!hasDomain} data-copied={mintedAddress || undefined} onclick={generateDisposable}>
+    <button class="btn" data-testid={IDS.MAIL_ALIASES_GENERATE_DISPOSABLE_BUTTON} disabled={create.disabled} data-copied={mintedAddress || undefined} onclick={generateDisposable}>
       {t.mail_aliases.generate_button}
     </button>
-    <button class="btn" data-testid={IDS.MAIL_ALIASES_IMPORT_BUTTON} disabled={!hasDomain} onclick={openImport}>
+    <button class="btn" data-testid={IDS.MAIL_ALIASES_IMPORT_BUTTON} disabled={create.disabled} onclick={openImport}>
       {t.mail_aliases.import_button}
     </button>
   </div>
 
-  {#if !hasDomain}
-    <p class="muted small">{t.mail_aliases.no_default_domain}</p>
+  {#if create.reason}
+    <p class="muted small">{resolveLocalized(create.reason)}</p>
   {/if}
   {#if mintedToast}
     <p class="muted small minted">{mintedToast}</p>
@@ -467,13 +555,21 @@
       {/if}
 
       <div class="form-actions">
-        <button class="btn primary" data-testid={IDS.MAIL_ALIASES_ADD_SHEET_SUBMIT_BUTTON} onclick={submitSheet}>
+        <button
+          class="btn primary"
+          data-testid={IDS.MAIL_ALIASES_ADD_SHEET_SUBMIT_BUTTON}
+          disabled={submitPaint.disabled}
+          onclick={submitSheet}
+        >
           {t.mail_aliases.submit}
         </button>
         <button class="btn" data-testid={IDS.MAIL_ALIASES_ADD_SHEET_CANCEL_BUTTON} onclick={cancelSheet}>
           {t.mail_aliases.cancel}
         </button>
       </div>
+      {#if submitPaint.reason}
+        <p class="muted small">{resolveLocalized(submitPaint.reason)}</p>
+      {/if}
     </div>
   {/if}
 
@@ -527,7 +623,7 @@
             {t.mail_aliases.extend}
           </button>
         {/if}
-        {#if v.is_canonical}
+        {#if !rowPaint(v).shown}
           <!-- The canonical <handle>@<domain> primary is read-only: the nest
                rejects disabling / editing / revoking / deleting it
                (canonical_alias_protected), so the mutating controls are omitted
@@ -544,22 +640,25 @@
               type="checkbox"
               data-testid={IDS.MAIL_ALIASES_LIST_ITEM_DISABLED_TOGGLE}
               checked={!v.disabled}
+              disabled={rowPaint(v).disabled}
               onchange={() => onActiveToggle(v)}
             />
           </label>
-          <button class="btn small" data-testid={IDS.MAIL_ALIASES_LIST_ITEM_EDIT_BUTTON} onclick={() => openEdit(v)}>
+          <button class="btn small" data-testid={IDS.MAIL_ALIASES_LIST_ITEM_EDIT_BUTTON} disabled={rowPaint(v).disabled} onclick={() => openEdit(v)}>
             {t.mail_aliases.edit}
           </button>
           <button
             class="btn small"
             class:danger={armedRevoke === v.alias_id_hex}
             data-testid={IDS.MAIL_ALIASES_LIST_ITEM_REVOKE_BUTTON}
+            disabled={rowPaint(v).disabled}
             onclick={() => onRevoke(v)}
           >{armedRevoke === v.alias_id_hex ? t.common.confirm_q : t.mail_aliases.revoke}</button>
           <button
             class="btn small danger"
             class:armed={armedDelete === v.alias_id_hex}
             data-testid={IDS.MAIL_ALIASES_LIST_ITEM_OVERFLOW_MENU}
+            disabled={rowPaint(v).disabled}
             onclick={() => onDelete(v)}
           >{armedDelete === v.alias_id_hex ? t.common.confirm_q : t.mail_aliases.delete}</button>
         {/if}

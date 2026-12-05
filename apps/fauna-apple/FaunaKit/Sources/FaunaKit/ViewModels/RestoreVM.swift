@@ -40,9 +40,9 @@ public final class RestoreVM {
     /// § Restore from backup destination) — web's `restoreKindTicked`, android's
     /// `LocalRestoreSection` shape.
     public var kindTicked: [Bool] = RestoreKind.all.map { _ in true }
-    /// Whether ≥1 backup destination is configured — gates `restore-source-select`
-    /// enabled/disabled (the only wired effect of the decorative source picker).
-    public private(set) var hasDestinations = false
+    /// How many backup destinations are configured — what
+    /// `restore-source-select`'s shared answer reads (`sourcePossibility`).
+    public private(set) var destinationCount: UInt32 = 0
     /// `restore-progress` state.
     public private(set) var progress: RestoreProgress = .idle
     /// `restore-warning`: the last restore's reply said `config_present == false`
@@ -95,7 +95,7 @@ public final class RestoreVM {
         progress = .idle
         configAbsent = false
         guard let api, await reloadSnapshots() else { return }
-        hasDestinations = !((try? await api.listBackupDestinations()) ?? []).isEmpty
+        destinationCount = UInt32(((try? await api.listBackupDestinations()) ?? []).count)
         await loadHistory()
     }
 
@@ -143,12 +143,36 @@ public final class RestoreVM {
 
     // MARK: - Local restore action
 
-    /// The `restore-confirm-button` enabled predicate: a snapshot is selected, its
-    /// kind's box is ticked, the typed text exactly equals its id, and no restore
-    /// is in flight. Mirrors linux `recompute_enabled` / android `confirmEnabled`.
-    public var confirmEnabled: Bool {
-        guard let id = selectedSnapshotId, !confirmText.isEmpty else { return false }
-        return confirmText == String(id) && selectedKindTicked && progress != .running
+    /// The selected snapshot's id as the shared answers take it (`nil` = there
+    /// is none to restore).
+    private var selectedIdText: String? { selectedSnapshotId.map { String($0) } }
+
+    /// `restore-source-select`: a configured destination to pick, the reason
+    /// naming where one is added (`restore_source_possibility`).
+    public var sourcePossibility: Possibility {
+        restoreSourcePossibility(destinationCount: destinationCount)
+    }
+
+    /// `restore-snapshot-select`: a snapshot to pick
+    /// (`restore_snapshot_select_possibility`).
+    public var snapshotSelectPossibility: Possibility {
+        restoreSnapshotSelectPossibility(snapshotCount: UInt32(snapshots.count))
+    }
+
+    /// `restore-kind-checkbox` and `restore-confirm-input`: they wait for a
+    /// snapshot to exist (`restore_inputs_possibility`; `ui/backups.md`
+    /// § Errors & edge cases → *What the page offers*).
+    public var inputsPossibility: Possibility {
+        restoreInputsPossibility(snapshotId: selectedIdText, kindTicked: selectedKindTicked)
+    }
+
+    /// `restore-confirm-button`: a selected snapshot whose kind is ticked, its
+    /// id re-typed, and no restore in flight (`restore_possibility`). The
+    /// button paints from it and `restore()` asks it again.
+    public var confirmPossibility: Possibility {
+        restorePossibility(
+            running: progress == .running, snapshotId: selectedIdText,
+            kindTicked: selectedKindTicked, typed: confirmText)
     }
 
     /// Whether the picked snapshot's kind box is ticked; a kind with no box is not
@@ -165,6 +189,7 @@ public final class RestoreVM {
     /// per-kind loop), then refresh history so the new row surfaces. On failure the
     /// progress falls back to idle and the error surfaces in `error-message`.
     public func restore() async {
+        if refusePress(confirmPossibility, errorMessage: &errorMessage) { return }
         guard let api, let id = selectedSnapshotId else { return }
         let confirmId = confirmText
         progress = .running

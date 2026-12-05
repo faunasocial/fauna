@@ -56,6 +56,7 @@ public struct IdentityExportSection: View {
 
             Button(toggleLabel) { toggleQr() }
                 .accessibilityIdentifier(Ids.identityExportShowQrButton)
+                .settingsSearchTarget(Ids.identityExportShowQrButton)
                 // ONE toggle whose label flips show_qr ↔ hide_qr (never a second
                 // button); `value` backs the driver's label read, and the closure fires
                 // the same `toggleQr()` the Button does.

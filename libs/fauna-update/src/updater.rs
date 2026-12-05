@@ -28,9 +28,15 @@ fn status_for(current: &Version, latest: Option<LatestRelease>) -> UpdateStatus 
         Some(latest) if latest.version > *current => UpdateStatus::Available {
             version: latest.version.to_string(),
             release_url: latest.release_url,
+            newest_for: latest.newest_for,
         },
-        latest => UpdateStatus::UpToDate {
-            newest: latest.map(|l| l.version.to_string()),
+        Some(latest) => UpdateStatus::UpToDate {
+            newest: Some(latest.version.to_string()),
+            newest_for: latest.newest_for,
+        },
+        None => UpdateStatus::UpToDate {
+            newest: None,
+            newest_for: Default::default(),
         },
     }
 }
@@ -50,7 +56,12 @@ pub async fn apply(config: &UpdateConfig) -> Result<UpdateStatus> {
     .await?
     {
         Some(info) => info,
-        None => return Ok(UpdateStatus::UpToDate { newest: None }),
+        None => {
+            return Ok(UpdateStatus::UpToDate {
+                newest: None,
+                newest_for: Default::default(),
+            });
+        }
     };
 
     tracing::info!(version = %info.version, "downloading update");
@@ -156,6 +167,7 @@ pub fn spawn_update_loop(
                 Ok(UpdateStatus::Available {
                     ref version,
                     ref release_url,
+                    ref newest_for,
                 }) => {
                     tracing::warn!(
                         version = %version,
@@ -194,6 +206,7 @@ pub fn spawn_update_loop(
                         let _ = tx.send(Some(UpdateStatus::Available {
                             version: version.clone(),
                             release_url: release_url.clone(),
+                            newest_for: newest_for.clone(),
                         }));
                     }
                 }
@@ -223,6 +236,7 @@ mod tests {
         Some(LatestRelease {
             version: Version::parse(version).unwrap(),
             release_url: format!("https://example.com/v{version}"),
+            newest_for: [("tui-linux".to_owned(), version.to_owned())].into(),
         })
     }
 
@@ -245,6 +259,17 @@ mod tests {
             Some("0.2.0")
         );
         assert_eq!(status_for(&current, None).newest_release(), None);
+        // Each app's newest release rides on both arms.
+        for status in [
+            status_for(&current, latest("0.2.0")),
+            status_for(&ahead, latest("0.2.0")),
+        ] {
+            let newest_for = status.newest_release_for().unwrap();
+            assert_eq!(
+                newest_for.get("tui-linux").map(String::as_str),
+                Some("0.2.0")
+            );
+        }
     }
 
     #[test]

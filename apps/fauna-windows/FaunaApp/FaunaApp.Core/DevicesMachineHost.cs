@@ -39,6 +39,18 @@ namespace FaunaApp.Core;
 /// </summary>
 internal static class DevicesMachineHost
 {
+    /// <summary><c>folder-add-button</c>'s answer (<c>docs/goal/ui/README.md</c>
+    /// § Offer only what is possible, rules 2, 5 and 7; tui's
+    /// <c>folder_add_possibility</c>): the wizard opens through this host's
+    /// machine (<c>DevicesMachine::open_wizard</c>, <c>ui/folders.md</c>), so the
+    /// machine's build is the read the button waits on, and the shared read answer
+    /// (<c>read_possibility</c>) over that build's state paints it: blocked with the
+    /// still-loading reason while the page is building the machine, with the
+    /// load-failed reason when the build failed, and possible once the page holds
+    /// it. A press that slips through says the same reason.</summary>
+    internal static Helpers.PossibilityPaint FolderAddPaint(uniffi.fauna_core.ReadState machineBuild)
+        => Helpers.PossibilityPaint.Of(FaunaFfiMethods.ReadPossibility(machineBuild));
+
     private static readonly SemaphoreSlim Gate = new(1, 1);
 
     private static DevicesMachine? _current;

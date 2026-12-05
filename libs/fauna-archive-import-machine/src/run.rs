@@ -270,13 +270,22 @@ impl ArchiveImportMachine {
                 "confirm the import first".into(),
             ));
         }
+        // The answer the Start button paints from, asked again.
+        let answer = self
+            .inner
+            .lock()
+            .expect("snapshot mutex")
+            .start_possibility();
+        if let Some(reason) = answer.reason() {
+            return Err(crate::machine::refusal(reason.clone()));
+        }
         // The marker's `raw_file_name` is derived from `archive_path` while
         // the raw upload sends `self.source`, so the two must name the same
         // archive: a path change forgets the source (`machine::set_archive_path`),
         // which is exactly what makes refusing here sufficient.
         if self.source.lock().expect("source mutex").is_none() {
             return Err(ArchiveImportDispatchError::InvalidState(
-                "open the archive first".into(),
+                crate::machine::archive_needed_sentence(),
             ));
         }
         let summary = self
@@ -285,7 +294,7 @@ impl ArchiveImportMachine {
             .expect("summary mutex")
             .clone()
             .ok_or_else(|| {
-                ArchiveImportDispatchError::InvalidState("open the archive first".into())
+                ArchiveImportDispatchError::InvalidState(crate::machine::archive_needed_sentence())
             })?;
         let (archive_path, scope, total) = {
             let snap = self.inner.lock().expect("snapshot mutex");
@@ -446,7 +455,7 @@ impl ArchiveImportMachine {
             .expect("source mutex")
             .clone()
             .ok_or_else(|| {
-                ArchiveImportDispatchError::InvalidState("open the archive first".into())
+                ArchiveImportDispatchError::InvalidState(crate::machine::archive_needed_sentence())
             })?;
 
         // Phase: the raw zip — ground truth, kept forever (§ Storage).
@@ -824,6 +833,9 @@ impl ArchiveImportMachine {
             {
                 Some(source) => *self.source.lock().expect("source mutex") = Some(source),
                 None => {
+                    // The Progress step's door opens: the page paints the
+                    // path field beside Resume while this is set.
+                    self.inner.lock().expect("snapshot mutex").archive_wanted = true;
                     return Err(ArchiveImportDispatchError::InvalidState(
                         "open the archive again to resume".into(),
                     ));
@@ -832,6 +844,7 @@ impl ArchiveImportMachine {
         }
         *self.stop.lock().expect("stop mutex") = StopRequest::None;
         let mut snap = self.inner.lock().expect("snapshot mutex");
+        snap.archive_wanted = false;
         snap.step = ArchiveImportStep::Progress;
         snap.folder_name = Some(folder);
         snap.run_state = Some(RunState::Running);
@@ -2334,6 +2347,10 @@ mod tests {
             .await
             .expect_err("nothing was opened");
         assert!(err.to_string().contains("open the archive again"), "{err}");
+        assert!(
+            m2.snapshot().archive_wanted,
+            "a refused hand-back leaves the door open for the right archive"
+        );
 
         // The right zip still resumes.
         let m3 = machine_over(nest.clone(), fixture_zip("facebook-json"));
@@ -2387,17 +2404,35 @@ mod tests {
         let m2 = machine_over(nest.clone(), fixture_zip("facebook-json"));
         m2.hydrate().await.unwrap();
         assert!(m2.snapshot().resume_available);
+        assert!(
+            !m2.snapshot().archive_wanted,
+            "nothing asked for the archive before Resume tried the folder"
+        );
         let err = m2
             .dispatch(Act::Resume)
             .await
             .expect_err("no raw copy to read");
         assert!(err.to_string().contains("open the archive again"), "{err}");
+        // The Progress step's door: the snapshot says the archive is wanted,
+        // so the page paints the path field + open button beside Resume.
+        let s = m2.snapshot();
+        assert!(s.archive_wanted, "Resume's refusal asks for the archive");
+        assert_eq!(s.step, ArchiveImportStep::Progress);
         m2.dispatch(Act::SetArchivePath {
             value: ARCHIVE_PATH.into(),
         })
         .await
         .unwrap();
+        assert_eq!(
+            m2.snapshot().step,
+            ArchiveImportStep::Progress,
+            "typing the path on the Progress step stays there"
+        );
         m2.dispatch(Act::OpenArchive).await.unwrap();
+        let s = m2.snapshot();
+        assert!(!s.archive_wanted, "the handed-back archive closes the door");
+        assert_eq!(s.step, ArchiveImportStep::Progress);
+        assert_eq!(s.run_state, Some(RunState::Paused));
         m2.dispatch(Act::Resume).await.unwrap();
         m2.run_import().await.unwrap();
         assert_eq!(nest.read_state(&folder).phase, ImportPhase::Finished);

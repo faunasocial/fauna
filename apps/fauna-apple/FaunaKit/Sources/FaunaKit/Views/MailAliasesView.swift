@@ -111,43 +111,36 @@ public struct MailAliasesView: View {
                 beginAdd()
             }
             .accessibilityIdentifier(Ids.mailAliasesAddButton)
-            .automationActivate(
-                Ids.mailAliasesAddButton,
-                isEnabled: { vm.defaultDomain != nil }
-            ) { beginAdd() }
-            .disabled(vm.defaultDomain == nil)
+            .settingsSearchTarget(Ids.mailAliasesAddButton)
+            .automationActivate(Ids.mailAliasesAddButton) { beginAdd() }
+            .faunaPossible(vm.createAnswer)
             // Bulk paste-import (the recipient-whitelist import path — a user
             // migrating a ~100-address allowlist pastes it in one shot).
             // Domain-gated exactly like add/generate (linux `mail_aliases.rs:695`).
             Button(L.mailAliases.importButton) {
-                showingImportSheet = true
+                beginImport()
             }
             .accessibilityIdentifier(Ids.mailAliasesImportButton)
-            .automationActivate(
-                Ids.mailAliasesImportButton,
-                isEnabled: { vm.defaultDomain != nil }
-            ) { showingImportSheet = true }
-            .disabled(vm.defaultDomain == nil)
+            .settingsSearchTarget(Ids.mailAliasesImportButton)
+            .automationActivate(Ids.mailAliasesImportButton) { beginImport() }
+            .faunaPossible(vm.createAnswer)
             Button(L.mailAliases.generateButton) {
                 generateDisposable()
             }
             .accessibilityIdentifier(Ids.mailAliasesGenerateDisposableButton)
+            .settingsSearchTarget(Ids.mailAliasesGenerateDisposableButton)
             .automationActivate(
                 Ids.mailAliasesGenerateDisposableButton,
-                isEnabled: { vm.defaultDomain != nil },
                 attributes: { ["copied": copiedMintedAddress ?? ""] }
             ) { generateDisposable() }
-            .disabled(vm.defaultDomain == nil)
+            .faunaPossible(vm.createAnswer)
             // The page's one header control that COMMITS: add and import above
             // only open a sheet (arming is local), while Generate mints the
             // alias on the spot. `MailAliasesAction::GenerateDisposable` →
             // `MailAliasesNest::generate_disposable_alias`.
             .faunaGate("fauna.bridges.generate_disposable_alias")
-            if vm.defaultDomain == nil {
-                Text(L.mailAliases.noDefaultDomain)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            // The shared answer's reason, once for the three header paths.
+            FaunaPossibilityReason(vm.createAnswer)
             // The full handle-bearing disposable address is shown once at mint so
             // the user can copy it (the list row only carries the `-temp-` tag).
             if let minted = vm.snapshot?.lastMintedAddress {
@@ -213,11 +206,14 @@ public struct MailAliasesView: View {
                     .automationActivate(Ids.mailAliasesListItemExtendButton) { extendAlias(alias) }
                     .faunaGate("fauna.bridges.update_account_alias")
             }
-            if alias.isCanonical {
-                // The canonical `<handle>@<domain>` row is the user's primary
-                // mailbox + AUTH-login identity; the nest rejects disabling,
-                // renaming, or deleting it (`canonical_alias_protected`). Render
-                // it read-only — no toggle/edit/revoke/delete, marked as the
+            // The row's controls answer — the shared
+            // `mail_alias_row_controls_possibility`, never `isCanonical` read here.
+            let controls = vm.rowControlsAnswer(alias)
+            if !controls.isShown {
+                // Absent on the canonical `<handle>@<domain>` row — the user's
+                // primary mailbox + AUTH-login identity; the nest rejects
+                // disabling, renaming, or deleting it (`canonical_alias_protected`).
+                // Render it read-only — no toggle/edit/revoke/delete, marked as the
                 // primary address — so the protection is visible rather than
                 // surfacing only as an error on attempt (`mail-aliases.md`
                 // § Aliases UX). The per-row control IDs simply don't appear on
@@ -264,6 +260,7 @@ public struct MailAliasesView: View {
                 .faunaGate(alias.disabled
                            ? "fauna.bridges.enable_account_alias"
                            : "fauna.bridges.revoke_account_alias")
+                .faunaPossible(controls)
                 HStack {
                     Button(L.mailAliases.edit) {
                         beginEdit(alias)
@@ -272,6 +269,7 @@ public struct MailAliasesView: View {
                     .automationActivate(Ids.mailAliasesListItemEditButton) {
                         beginEdit(alias)
                     }
+                    .faunaPossible(controls)
                     Button(L.mailAliases.revoke, role: .destructive) {
                         revokeAlias(alias)
                     }
@@ -280,6 +278,7 @@ public struct MailAliasesView: View {
                         revokeAlias(alias)
                     }
                     .faunaGate("fauna.bridges.revoke_account_alias")
+                    .faunaPossible(controls)
                     // Destructive delete: two-click inline arm-then-confirm (no
                     // modal, no dropdown — the e2e clicks this same id twice).
                     // A SwiftUI Menu can't satisfy that contract (its inner item
@@ -305,6 +304,7 @@ public struct MailAliasesView: View {
                     // control that issues Delete is this one, and arming a
                     // confirm that cannot fire is worse than not arming it.
                     .faunaGate("fauna.bridges.delete_account_alias")
+                    .faunaPossible(controls)
                     auditToggle(alias)
                 }
                 .controlSize(.small)
@@ -383,24 +383,34 @@ public struct MailAliasesView: View {
     /// Open the add-sheet (new alias). Shared by the header add `Button` and its
     /// `.automationActivate` so the two never diverge.
     private func beginAdd() {
+        // Each header path's press asks what the paint asked (rule 7).
+        if refusePress(vm.createAnswer, errorMessage: &vm.errorMessage) { return }
         sheetMode = .add
+    }
+
+    private func beginImport() {
+        if refusePress(vm.createAnswer, errorMessage: &vm.errorMessage) { return }
+        showingImportSheet = true
     }
 
     /// Mint a disposable alias. Shared by the generate `Button` and its
     /// `.automationActivate`.
     private func generateDisposable() {
+        if refusePress(vm.createAnswer, errorMessage: &vm.errorMessage) { return }
         Task { await vm.dispatch(.generateDisposable(ttlDays: nil, uses: nil, label: "")) }
     }
 
     /// Open the add-sheet pre-populated for `alias` (edit). Shared by the row's
     /// edit `Button` and its `.automationActivate`.
     private func beginEdit(_ alias: AliasView) {
+        if refusePress(vm.rowControlsAnswer(alias), errorMessage: &vm.errorMessage) { return }
         sheetMode = .edit(alias)
     }
 
     /// Flip the row's two-way "Active" switch. Shared by the `Toggle`'s setter and
     /// its `.automationActivate`: active ⇒ Enable, inactive ⇒ Revoke (soft-off).
     private func setAliasActive(_ alias: AliasView, active: Bool) {
+        if refusePress(vm.rowControlsAnswer(alias), errorMessage: &vm.errorMessage) { return }
         Task {
             await vm.dispatch(active
                 ? .enable(aliasIdHex: alias.aliasIdHex)
@@ -411,6 +421,7 @@ public struct MailAliasesView: View {
     /// Soft-revoke `alias`. Shared by the row's revoke `Button` and its
     /// `.automationActivate`.
     private func revokeAlias(_ alias: AliasView) {
+        if refusePress(vm.rowControlsAnswer(alias), errorMessage: &vm.errorMessage) { return }
         Task { await vm.dispatch(.revoke(aliasIdHex: alias.aliasIdHex)) }
     }
 
@@ -426,6 +437,7 @@ public struct MailAliasesView: View {
     /// same id arm then dispatch Delete (mirrors linux `wire_two_click`). Reads
     /// `armedDeleteId` live.
     private func tapDelete(_ alias: AliasView) {
+        if refusePress(vm.rowControlsAnswer(alias), errorMessage: &vm.errorMessage) { return }
         tapArmedDelete(alias.aliasIdHex, armed: $armedDeleteId) {
             await vm.dispatch(.delete(aliasIdHex: alias.aliasIdHex))
         }
@@ -463,6 +475,15 @@ public struct MailAliasesView: View {
 /// steps Exact → Wildcard → Disposable, carried as its `kind` attr.
 private enum AliasKindChoice: String, CaseIterable {
     case exact, wildcard, disposable
+
+    /// The alias kind this choice submits — what the shared submit answer reads.
+    var aliasKind: AliasKind {
+        switch self {
+        case .exact: return .exact
+        case .wildcard: return .wildcard
+        case .disposable: return .disposable
+        }
+    }
 
     var label: String {
         switch self {
@@ -563,12 +584,14 @@ struct MailAliasAddSheet: View {
                 Button(submitting ? "…" : (isEditing ? L.common.save : L.mailAliases.submit)) {
                     Task { await submit() }
                 }
-                .disabled(!canSubmit)
                 .accessibilityIdentifier(Ids.mailAliasesAddSheetSubmitButton)
-                .automationActivate(
-                    Ids.mailAliasesAddSheetSubmitButton,
-                    isEnabled: { canSubmit }
-                ) { Task { await submit() } }
+                .automationActivate(Ids.mailAliasesAddSheetSubmitButton) { Task { await submit() } }
+                // Outside the automation registration, so the registry reads the
+                // enabled-ness the paint shows: the shared submit answer over the
+                // draft (domain gate, typed pattern), plus the sheet's own
+                // in-flight state beside it.
+                .disabled(submitting)
+                .faunaPossible(submitAnswer)
                 // The sheet's one commit, and the page's second state-dependent
                 // gesture: `submit()` branches on exactly this `editing != nil`,
                 // so the declaration reads the same discriminant rather than
@@ -598,13 +621,20 @@ struct MailAliasAddSheet: View {
         }
     }
 
-    /// A disposable address is minted, so its pattern is not required.
-    private var canSubmit: Bool {
-        guard !submitting else { return false }
-        return kind == .disposable || !pattern.trimmingCharacters(in: .whitespaces).isEmpty
+    /// `mail-aliases-add-sheet-submit-button`'s answer — the shared submit
+    /// answer over the sheet's kind and typed pattern. The paint and
+    /// `submit()` both ask it.
+    private var submitAnswer: Possibility {
+        vm.submitAnswer(editing: isEditing, kind: kind.aliasKind, pattern: pattern)
     }
 
     private func submit() async {
+        // Rule 7: the press asks the shared answer the paint asked.
+        if let refusal = submitAnswer.refusal {
+            error = refusal.isEmpty ? nil : refusal
+            return
+        }
+        guard !submitting else { return }
         submitting = true
         defer { submitting = false }
         if kind == .disposable && !isEditing {

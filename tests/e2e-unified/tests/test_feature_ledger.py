@@ -1285,6 +1285,43 @@ def test_the_ledgers_own_output_is_not_dirt(tmp_path):
     assert fl.tree_dirt(repo) == ["?? docs/features/feed-read.md"]
 
 
+def _write_part_one_record(repo):
+    """What a candidate run's part 1 leaves in the checkout: the ledger files and
+    every other record file `RUN_RECORD_PATHS` names (the release gate's publish
+    entries, where this tree carries the gate)."""
+    ledger = repo / fl.LEDGER_REL
+    ledger.mkdir(parents=True)
+    for name in ("nest.json", "tui.json", "releases.json"):
+        (ledger / name).write_text("{}\n", encoding="utf-8")
+    for rel in fl.RUN_RECORD_PATHS[1:]:
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("x\n", encoding="utf-8")
+
+
+def test_a_candidate_runs_own_record_is_not_dirt(tmp_path):
+    """The candidate run is two invocations (release-table.md § Release-candidate
+    run): part 1 writes its record, then part 2 re-verifies the clean tree. On 0.1.7
+    part 1's publish-gate entries made part 2 refuse "not clean" every time. Those
+    files are the run's own record, exempt with the ledger (`RUN_RECORD_PATHS`); a
+    neighbouring file in the same directory is still dirt."""
+    repo = _git_repo(tmp_path)
+    _write_part_one_record(repo)
+    assert fl.tree_dirt(repo) == []
+    neighbour = Path(fl.RUN_RECORD_PATHS[-1]).parent / "neighbour-row-6095.txt"
+    (repo / neighbour).write_text("", encoding="utf-8")
+    assert fl.tree_dirt(repo) == [f"?? {neighbour.as_posix()}"]
+
+
+def test_part_two_of_a_candidate_run_passes_the_tree_check_after_part_one(tmp_path):
+    """Past the tree check the gate reaches `docker inspect`, whose failure is the
+    proof the tree passed."""
+    repo = _git_repo(tmp_path)
+    _write_part_one_record(repo)
+    refusal = fl.release_candidate_refusal_for_image(
+        "fauna-nest-test:no-such-image-row-6095", repo=repo)
+    assert refusal and "docker inspect" in refusal and "not clean" not in refusal, refusal
+
+
 def test_a_tree_git_cannot_read_is_unknown(tmp_path):
     assert fl.tree_dirt(tmp_path / "not-a-repo") is None
 
@@ -1444,8 +1481,9 @@ def _built_from(monkeypatch, build_commit: str):
 
 
 def test_a_public_build_paired_by_its_sync_point_is_a_candidate(tmp_path, monkeypatch):
-    repo = _git_repo(tmp_path)
-    head = fl.head_commit(repo)
+    # The version's commit must be main-derived (the candidate precondition's last
+    # check), so the fixture's one commit is also its `origin/main`.
+    repo, head = _repo_with_origin_main(tmp_path)
     clone, public = _public_clone(tmp_path, head[:10])
     _built_from(monkeypatch, public)
     assert fl.release_candidate_verdict_for_image(
@@ -1485,7 +1523,7 @@ def test_a_build_commit_the_public_clone_lacks_is_refused(tmp_path, monkeypatch)
 
 
 def test_a_private_build_of_head_records_no_public_commit(tmp_path, monkeypatch):
-    repo = _git_repo(tmp_path)
+    repo, _head = _repo_with_origin_main(tmp_path)
     _built_from(monkeypatch, fl.head_commit(repo))
     assert fl.release_candidate_verdict_for_image(
         "ghcr.io/faunasocial/nest:sha-x", repo=repo,
@@ -2542,3 +2580,151 @@ def test_a_kids_run_writes_its_own_file_keyed_on_its_parents_platform(tmp_path, 
     data = json.loads((tmp_path / "android-kids.json").read_text(encoding="utf-8"))
     platforms = set(data["features"]["feed-read"]["tests"]["t.py::a"])
     assert platforms == {"linux"} and platforms <= fc.COLUMN_PLATFORMS["android"]
+
+
+# ── the candidate reading (release-table.md § Release-candidate run, part (a)) ─
+def test_a_candidate_reading_stamps_the_version_with_the_reading_and_its_commit():
+    """`<version>+reading.<short commit> docker` (feature-ledger.md § The ledger, the stamp
+    grammar): the version's own (no `-dev`), told apart from the digest set's bare stamp."""
+    got = fl.stamp("0.1.8", "8213688bbc99", "docker", release_candidate=False, reading=True)
+    assert got == "0.1.8+reading.8213688b docker"
+    assert got != fl.stamp("0.1.8", "8213688bbc99", "docker", release_candidate=True)
+    assert "-dev" not in got and got.endswith(" docker")
+
+
+@pytest.mark.parametrize("kw, why", [
+    (dict(release_candidate=True), "never both"),
+    (dict(release_candidate=False, dirty=True), "dirty"),
+])
+def test_a_candidate_reading_stamp_is_never_dirty_nor_the_digest_set(kw, why):
+    with pytest.raises(ValueError, match=why):
+        fl.stamp("0.1.8", "8213688bbc99", "docker", reading=True, **kw)
+
+
+def test_a_candidate_reading_is_only_in_docker_mode():
+    with pytest.raises(ValueError, match="docker"):
+        fl.stamp("0.1.8", "8213688bbc99", "standalone", release_candidate=False, reading=True)
+
+
+def test_a_candidate_reading_names_a_commit():
+    with pytest.raises(ValueError, match="one commit"):
+        fl.reading_stamp("0.1.8", "")
+
+
+def test_the_reading_gate_refuses_what_the_candidate_gate_refuses():
+    """The same preconditions, re-verified (`candidate_reading_refusal` reads
+    `release_candidate_check`): a standalone run, or a docker run naming no image."""
+    assert "docker" in fl.candidate_reading_refusal(_Mode("standalone"))
+    assert "names no image" in fl.candidate_reading_refusal(_Mode("docker"))
+
+
+def test_the_reading_gate_refuses_a_correction_tree(monkeypatch):
+    """A correction tree's version commit is not HEAD, the commit the reading's stamp names."""
+    monkeypatch.setattr(fl, "release_candidate_check", lambda mode, **kw: fl.CandidateCheck(
+        None, None, "a" * 40, ["b" * 40]))
+    assert "correction tree" in fl.candidate_reading_refusal(_Mode("docker"))
+    monkeypatch.setattr(fl, "release_candidate_check", lambda mode, **kw: fl.CandidateCheck(
+        None, None, "a" * 40, []))
+    assert fl.candidate_reading_refusal(_Mode("docker")) is None
+
+
+def test_a_candidate_reading_writes_no_release_table_row(monkeypatch, capsys):
+    """The reading records its cells and nothing else: `release_gate.record_candidate` is
+    never reached (release-table.md § Release-candidate run, part (a))."""
+    conftest = _run_context(monkeypatch, "tests/test_feed.py::test_x", base=RUN_COMMIT)
+    monkeypatch.setitem(conftest._feature_run, "reading", True)
+    monkeypatch.setitem(conftest._feature_run, "candidate", False)
+    monkeypatch.setitem(conftest._feature_run, "stamp", "0.1.2+reading.ffffffff docker")
+    monkeypatch.setattr(fl, "write", lambda: [Path("tui.json")])
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+    # The release gate module is not in every checkout: skip without it.
+    release_gate = pytest.importorskip("release_gate")
+
+    def never(**kw):
+        raise AssertionError("a reading wrote a release-table row")
+
+    monkeypatch.setattr(release_gate, "record_candidate", never)
+    conftest._write_feature_ledger(None)
+    out = capsys.readouterr().out
+    assert "release table: not written — a candidate reading" in out, out
+
+
+def test_both_candidate_parts_take_the_release_candidate_lane():
+    import conftest
+
+    class _Cfg:
+        def __init__(self, **opts):
+            self.opts = opts
+
+        def getoption(self, name):
+            if name not in self.opts:
+                raise ValueError(name)
+            return self.opts[name]
+
+    class _Session:
+        def __init__(self, **opts):
+            self.config = _Cfg(**opts)
+
+    reading = _Session(release_candidate=False, candidate_reading=True, long_run=None)
+    assert conftest._is_release_candidate(reading)
+    assert conftest._long_run_warrant(reading) == "candidate-reading"
+    digest = _Session(release_candidate=True, candidate_reading=False, long_run=None)
+    assert conftest._long_run_warrant(digest) == "release-candidate"
+    assert not conftest._is_release_candidate(
+        _Session(release_candidate=False, candidate_reading=False))
+
+
+# ── the retry alone (release-attempt.md § The release attempt, *A failed test is retried
+# alone before it is a red*) ────────────────────────────────────────────────────────────
+def _first_failed(ledger, outcome="failed", stamp="0.1.2-dev+abcdef12 standalone"):
+    _record("tui", "feed-read", "t.py::a", outcome=outcome, stamp=stamp)
+    fl.write(ledger, surfaces=SURFACES)
+    fl._records.clear()
+
+
+def _retry_slot(ledger):
+    data = json.loads((ledger / "tui.json").read_text(encoding="utf-8"))
+    return data["features"]["feed-read"]["tests"]["t.py::a"][fl.host_platform()]
+
+
+def test_a_retry_that_passes_over_a_red_of_its_stamp_is_written_a_flake(tmp_path, monkeypatch):
+    _first_failed(tmp_path)
+    monkeypatch.setenv(fl.RETRY_ENV, "/logs/reading.log")
+    monkeypatch.setenv(fl.RETRY_LOG_ENV, "/logs/retry/001.log")
+    _record("tui", "feed-read", "t.py::a", outcome="passed")
+    fl.write(tmp_path, surfaces=SURFACES)
+    rec = _retry_slot(tmp_path)
+    assert rec["outcome"] == "passed", "a flake is never a red of the reading"
+    assert rec["flake"] == {"first": "failed", "first_log": "/logs/reading.log",
+                            "retry_log": "/logs/retry/001.log"}
+    assert "retried" not in rec
+
+
+def test_a_retry_that_fails_again_stays_one_red_carrying_both_logs(tmp_path, monkeypatch):
+    _first_failed(tmp_path, outcome="error")
+    monkeypatch.setenv(fl.RETRY_ENV, "/logs/reading.log")
+    monkeypatch.setenv(fl.RETRY_LOG_ENV, "/logs/retry/001.log")
+    _record("tui", "feed-read", "t.py::a", outcome="failed")
+    fl.write(tmp_path, surfaces=SURFACES)
+    rec = _retry_slot(tmp_path)
+    assert rec["outcome"] == "failed"
+    assert rec["retried"] == {"first": "error", "first_log": "/logs/reading.log",
+                              "retry_log": "/logs/retry/001.log"}
+    assert "flake" not in rec
+
+
+def test_a_retry_over_another_stamps_red_marks_nothing(tmp_path, monkeypatch):
+    _first_failed(tmp_path, stamp="0.1.1-dev+00000000 standalone")
+    monkeypatch.setenv(fl.RETRY_ENV, "")
+    _record("tui", "feed-read", "t.py::a", outcome="passed")
+    fl.write(tmp_path, surfaces=SURFACES)
+    rec = _retry_slot(tmp_path)
+    assert rec["outcome"] == "passed" and "flake" not in rec and "retried" not in rec
+
+
+def test_a_run_that_is_no_retry_marks_nothing_over_a_red(tmp_path, monkeypatch):
+    _first_failed(tmp_path)
+    monkeypatch.delenv(fl.RETRY_ENV, raising=False)
+    _record("tui", "feed-read", "t.py::a", outcome="passed")
+    fl.write(tmp_path, surfaces=SURFACES)
+    assert "flake" not in _retry_slot(tmp_path)

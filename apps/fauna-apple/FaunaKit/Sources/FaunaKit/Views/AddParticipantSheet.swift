@@ -51,7 +51,8 @@ public struct AddParticipantSheet: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 360)
+        // Capped by the window (docs/goal/ui/README.md § Navigation model → *Floors — width and height*).
+        .faunaSheetWidth(360)
     }
 
     /// The confirm, gated only on the arm that actually reaches the nest.

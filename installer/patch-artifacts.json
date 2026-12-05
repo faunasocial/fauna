@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "kind": "train",
+  "version": "0.1.7",
+  "versions": {
+    "image": "0.1.7",
+    "linux-packages": "0.1.7",
+    "darwin-servers": "0.1.7",
+    "windows-msi": "0.1.6",
+    "windows-store": "0.1.6",
+    "android-app": "0.1.7",
+    "macos-app": "0.1.7",
+    "ios-app": "0.1.7"
+  }
+}

@@ -169,6 +169,7 @@ public struct AccountSettingsView: View {
                             set: { vm.setICloudBackup($0) }
                         ))
                         .accessibilityIdentifier(Ids.settingsIcloudBackupToggle)
+                        .settingsSearchTarget(Ids.settingsIcloudBackupToggle)
                         .automationActivate(
                             Ids.settingsIcloudBackupToggle,
                             value: { vm.iCloudBackupEnabled ? "on" : "off" }
@@ -193,6 +194,7 @@ public struct AccountSettingsView: View {
                                 .autocorrectionDisabled()
                                 #endif
                                 .accessibilityIdentifier(Ids.newHandle)
+                                .settingsSearchTarget(Ids.newHandle, textField: true)
                                 .automationField(Ids.newHandle, text: $vm.newHandle)
                             Button(L.common.change) {
                                 Task { await vm.changeHandle(session: session) }
@@ -226,6 +228,8 @@ public struct AccountSettingsView: View {
                         Button(L.settings.accountPage.exportMyData) {
                             Task { await exportAndPresent() }
                         }
+                        // Inside `.disabled`, so the target's enabled read sees it.
+                        .settingsSearchTarget(Ids.settingsExportDataButton)
                         .disabled(vm.exporting)
                         .accessibilityIdentifier(Ids.settingsExportDataButton)
                         .automationActivate(Ids.settingsExportDataButton,
@@ -276,9 +280,8 @@ public struct AccountSettingsView: View {
                         TextField(L.settings.deleteConfirmPlaceholder, text: $deleteConfirmText)
                             .textFieldStyle(.roundedBorder)
                             #if os(iOS)
-                            // The gate compares against a literal, so an autocapitalized
-                            // "Delete" would never arm the button and the user would have
-                            // no way to see why.
+                            // The shared gate wants the word exactly, so an autocapitalized
+                            // "Delete" would never arm the button.
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             #endif
@@ -287,10 +290,13 @@ public struct AccountSettingsView: View {
                         Button(L.settings.accountPage.deleteAccount, role: .destructive) {
                             confirmDeleteAccount()
                         }
-                        .disabled(!deleteArmed)
                         .accessibilityIdentifier(Ids.settingsDeleteAccountButton)
-                        .automationActivate(Ids.settingsDeleteAccountButton,
-                                            isEnabled: { deleteArmed }) { confirmDeleteAccount() }
+                        .settingsSearchTarget(Ids.settingsDeleteAccountButton)
+                        .automationActivate(Ids.settingsDeleteAccountButton) { confirmDeleteAccount() }
+                        // Outside the automation registration, so the registry reads
+                        // the enabled-ness the paint shows.
+                        .disabled(vm.deletingAccount)
+                        .faunaPossible(deleteAnswer)
                         // Rule 1 — the COMMIT gates, not the buffer. This button IS the
                         // commit now (there is no opener left to arm), so it declares;
                         // the field beside it is buffer and stays typeable with no nest,
@@ -343,17 +349,15 @@ public struct AccountSettingsView: View {
         }
     }
 
-    /// Whether the delete button is armed: the confirm field reads the exact
-    /// literal, and no deletion is already in flight.
-    ///
-    /// `"DELETE"` is deliberately **not** localized and deliberately not lifted
-    /// into shared Rust — every app spells the same literal at its own call site
-    /// (tui `settings/account.rs:283`, windows `SettingsAccountPage.xaml.cs:257`,
-    /// web's `deleteConfirmText !== 'DELETE'`), and `apps/fauna-tui/src/settings/
-    /// recovery.rs` records the ruling: the *prompt* is translated, the word the
-    /// user types is not, or the gate would differ per locale.
-    private var deleteArmed: Bool {
-        deleteConfirmText == "DELETE" && !vm.deletingAccount
+    /// `settings-delete-account-button`'s answer — the shared
+    /// `account_delete_possibility` over what the confirm field holds:
+    /// possible once it holds the never-localized word, else blocked with the
+    /// prompt naming it (`ui/README.md` § Offer only what is possible, rules 4
+    /// and 6). The paint and `confirmDeleteAccount` both ask it; no app
+    /// compares the word itself. A deletion in flight is app state, kept
+    /// beside it (`.disabled(vm.deletingAccount)`).
+    private var deleteAnswer: Possibility {
+        accountDeletePossibility(confirmWord: deleteConfirmText)
     }
 
     /// Commit the deletion. `fauna.account.delete` only SCHEDULES a 14-day
@@ -364,6 +368,8 @@ public struct AccountSettingsView: View {
     /// cancel button the way back. Clearing the confirm field on success
     /// disarms the button so a lingering "DELETE" can't re-submit.
     private func confirmDeleteAccount() {
+        guard !vm.deletingAccount else { return }
+        if refusePress(deleteAnswer, errorMessage: &vm.deleteAccountError) { return }
         Task {
             if await vm.deleteAccount() {
                 deleteConfirmText = ""

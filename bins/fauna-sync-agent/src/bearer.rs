@@ -54,6 +54,11 @@ pub struct CapabilitySlot {
     /// model → *A rejected credential asks at once*, *A refused bearer stays
     /// replaced*).
     refused_replaced: StdMutex<Option<Zeroizing<String>>>,
+    /// The bearer the renewal loop last minted and wrote into the slot. While
+    /// the slot still holds it, an app's pushed bearer that expires earlier
+    /// never displaces it (`sync-agent-credentials.md` § Credential model →
+    /// *A refused bearer stays replaced*, its newer-mint sentence).
+    self_minted: StdMutex<Option<Zeroizing<String>>>,
 }
 
 /// What a reader reported to the renewal loop ([`CapabilitySlot`]).
@@ -82,7 +87,28 @@ impl CapabilitySlot {
             reported: Notify::new(),
             answered: watch::channel(0).0,
             refused_replaced: StdMutex::new(None),
+            self_minted: StdMutex::new(None),
         })
+    }
+
+    /// The renewal loop wrote `minted`, a bearer it minted itself, into the
+    /// slot. Written under the slot's write lock, with the bearer.
+    pub(crate) fn note_self_minted(&self, minted: &str) {
+        *self
+            .self_minted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(Zeroizing::new(minted.to_owned()));
+    }
+
+    /// Whether `token` is the bearer the renewal loop last minted itself
+    /// ([`Self::note_self_minted`]).
+    pub(crate) fn is_self_minted(&self, token: &str) -> bool {
+        self.self_minted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_deref()
+            .is_some_and(|minted| minted.as_str() == token)
     }
 
     /// The renewal loop replaced `refused`, a bearer a reader's rejection

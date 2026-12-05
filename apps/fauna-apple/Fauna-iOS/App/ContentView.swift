@@ -5,11 +5,12 @@ struct ContentView: View {
     @Environment(AppState.self) private var appState
     let onboardingVM: OnboardingVM
 
-    /// The Fauna Kids refusal of an account that is not supervised; always
-    /// `false` outside the kids target, so the other builds never reach the gate.
+    /// Whether the Fauna Kids gate replaces the shell: anything but eligible
+    /// (ineligible shows the refusal, unknown the bare frame); always `false`
+    /// outside the kids target, so the other builds never reach the gate.
     private var kidsIneligible: Bool {
         #if FAUNA_KIDS
-        appState.familyStatus.kidsEligible == false
+        appState.familyStatus.kidsEligibility != .eligible
         #else
         false
         #endif
@@ -138,14 +139,16 @@ struct ContentView: View {
                 onUseDifferentNest: { appState.onUseDifferentNest?() },
                 loadRecoverableBoxes: { await RecoverableBoxes.loadForServedAccount() },
                 onRecover: { appState.onRecoverFromLaunch?($0) },
-                onRetire: retireFromLaunch)
+                onRetire: retireFromLaunch,
+                onSwitchAccount: { try await appState.onSwitchAccount?($0, $1) })
         } else if appState.isOnboarding {
             WelcomeView(vm: onboardingVM)
         } else if kidsIneligible {
             // The Fauna Kids build refuses an account that is not supervised
             // (`account-age-band.md` § The account age band, kids-app bullet,
             // item (3)): one explanatory surface with a sign-out replaces the
-            // whole shell. The verdict is the shared `kidsAppEligible`, re-read
+            // whole shell unless the shared three-way `kidsAppEligibility` says
+            // eligible (unknown shows the frame without the message), re-read
             // with every family status read (`MainTabView`'s refreshes), so a
             // graduated account lands here at its next read. Android twin:
             // `KidsIneligibleScreen`.
@@ -165,15 +168,49 @@ struct ContentView: View {
     }
 }
 
+extension ContentView {
+    /// The launch surface `body` shows for `appState`, by the name
+    /// `fauna_e2e_agent::ROOT_SURFACE_KEY`'s journal carries: the
+    /// `fauna_e2e_contract::ROOT_SURFACE_*` names, or the surface's ui.yaml page
+    /// (macOS's `ContentView.rootSurfaceName`, android's `rootSurfaceName`, tui's
+    /// `LaunchSurface::root_surface_name`). The append wizard's sheet covers the
+    /// shell, so it reads as the wizard. Kept beside `body` and in its order: a
+    /// new branch there is named here.
+    @MainActor
+    static func rootSurfaceName(_ appState: AppState) -> String {
+        if appState.isAddingAccount { return "wizard" }
+        if appState.identityChanged != nil { return "launch_identity_changed" }
+        if appState.accountIndexRefusal != nil { return "launch_account_index_unreadable" }
+        if appState.accountLocked != nil { return "launch_account_locked" }
+        if appState.signInRefusedMessage != nil { return "launch_sign_in_refused" }
+        if appState.needsUpdateMessage != nil { return "launch_needs_update" }
+        if appState.launchPending { return "launch_progress" }
+        #if !FAUNA_KIDS
+        if appState.retiring != nil { return "nest_retire" }
+        #endif
+        if appState.launchRetryError != nil { return "launch_retry" }
+        if appState.isOnboarding { return "wizard" }
+        #if FAUNA_KIDS
+        if appState.familyStatus.kidsEligibility != .eligible { return "kids_ineligible" }
+        #endif
+        return "app"
+    }
+}
+
 #if FAUNA_KIDS
 /// Mounts FaunaKit's `KidsIneligibleView` with the iOS sign-out re-root, the
 /// same one Settings → Account runs (`SettingsView`'s `onAccountReset`).
 private struct KidsIneligibleGate: View {
     @Environment(AppState.self) private var appState
+    @Environment(FaunaClient.self) private var client: FaunaClient?
     @State private var watchManager = IOSWatchConnectivityManager()
 
     var body: some View {
-        KidsIneligibleView(session: appState.session) {
+        KidsIneligibleView(
+            session: appState.session,
+            showMessage: appState.familyStatus.kidsEligibility == .ineligible,
+            readFailed: appState.familyStatus.kidsReadFailedWhileUnknown
+        ) {
             appState.onSignOut?()
             watchManager.sendSignOut()
             appState.isOnboarding = true
@@ -183,6 +220,17 @@ private struct KidsIneligibleGate: View {
             Task { @MainActor in await appState.familyStatus.refresh(api: nil) }
         }
         .task { watchManager.activate() }
+        // `MainTabView`'s own seed and family read are NOT mounted while this gate
+        // stands, so the gate drives the answer it is waiting on: seed from the
+        // account's persisted snapshot, then read — an unknown answer would
+        // otherwise never resolve. Once eligible, `MainTabView` takes over.
+        .task(id: SessionKey(client)) {
+            seedSupervisionSnapshot(
+                api: client?.api, familyStatus: appState.familyStatus,
+                contentPolicy: appState.contentPolicy, screenTime: appState.screenTime)
+            await appState.familyStatus.refresh(api: client?.api)
+        }
+        .onReconnect { await appState.familyStatus.refresh(api: client?.api) }
     }
 }
 #endif
@@ -214,12 +262,20 @@ private struct GlobalChrome: ViewModifier {
     #endif
 
     func body(content: Content) -> some View {
-        content
+        // The chrome is laid out FOR REAL above the content — a
+        // `VStack { strip; content }` — never a `.safeAreaInset(edge: .top)`:
+        // an inset on the shell never reaches the tab stacks' navigation
+        // bars, whose inline titles then drew under `connection-status`
+        // (`test_apple_chrome_occlusion.py` measured the strip over
+        // `page-heading`). Laid out this way, a banner appearing later
+        // resizes the content's frame, so every stack re-lays out against it.
+        VStack(spacing: 0) {
+            chromeStrip
+            content
             // The ward's full-screen screen-time lock (family-safety.md §
-            // Screen time) — covers the content only, applied BEFORE the
-            // safeAreaInset top chrome below so the supervised-indicator
-            // there stays tappable. Never mounted on the Family page itself
-            // (the only route apple's More-stack Family page has): a locked
+            // Screen time) — covers the content only, never the strip above,
+            // so the supervised-indicator there stays tappable. Never mounted
+            // on the Family page itself (the only route apple's More-stack Family page has): a locked
             // ward must always be able to read who supervises them and what
             // the policy is. Lives at this GlobalChrome level (not
             // `MainTabView` alone) for the same reason the banners above do —
@@ -231,48 +287,55 @@ private struct GlobalChrome: ViewModifier {
                     ScreenTimeLockOverlay(message: message)
                 }
             }
-            .safeAreaInset(edge: .top) {
-            VStack(spacing: 0) {
-                // Highest-severity global chrome — deliberately above every
-                // other banner (critical-alerts.md § Severity bar).
-                #if !FAUNA_KIDS
-                CriticalAlertsBanner(host: criticalAlertsHost)
-                #endif
-                // The off-box-recovery custody warning rides just above the connection bar —
-                // shown only when the launch glue couldn't confirm custody;
-                // tap-to-dismiss.
-                RecoveryCustodyBanner(session: appState.session)
-                ConnectionStatusBar(client: client)
-                // The one-line changed-rules notice (nest-rules.md § Acceptance
-                // at joining, and a change of rules): names the nest; a tap opens
-                // Settings → Status, whose rules surface clears it.
-                NestRulesChangedNotice(nestRules: appState.region.nestRules) {
-                    appState.inAdmin = false
-                    appState.selectedTab = "more"
-                    appState.moreSelectedView = "settings"
-                    appState.selectedSettingsPage = .status
-                }
-                // The global `supervised-indicator` (family-safety.md § App
-                // surface — permanent, non-dismissable chrome on every page for
-                // a supervised account). Tapping it opens the Family page in the
-                // More stack, the same destination the gated in-Settings
-                // `family-tab` entry reaches. Mirrors the macOS placement.
-                SupervisedIndicatorBar(store: appState.familyStatus) {
-                    // Leaving admin is part of the navigation: the Family page
-                    // lives in the More stack, which the admin shell replaces,
-                    // so without this the tap would appear to do nothing.
-                    // A no-op when the tab shell is already showing.
-                    appState.inAdmin = false
-                    appState.selectedTab = "more"
-                    appState.moreSelectedView = "family"
-                }
-                // The shared report sheet + its acknowledgement
-                // (moderation.md § User-initiated reporting): ONE host over
-                // every page — and over the admin shell too, since this chrome
-                // survives it — so a report filed from a card the
-                // reporter-side hide then replaces still paints `report-status`.
-                ReportHost()
+        }
+    }
+
+    @ViewBuilder
+    private var chromeStrip: some View {
+        VStack(spacing: 0) {
+            // Highest-severity global chrome — deliberately above every
+            // other banner (critical-alerts.md § Severity bar).
+            #if !FAUNA_KIDS
+            CriticalAlertsBanner(host: criticalAlertsHost)
+            #endif
+            // The off-box-recovery custody warning rides just above the connection bar —
+            // shown only when the launch glue couldn't confirm custody;
+            // tap-to-dismiss.
+            RecoveryCustodyBanner(session: appState.session)
+            // A post-claim serving-enablement step the nest refused for good,
+            // said on the page the person is on (onboarding.md § 3b); tap-to-
+            // dismiss.
+            ServingEnablementRefusalBanner(session: appState.session)
+            ConnectionStatusBar(client: client)
+            // The one-line changed-rules notice (nest-rules.md § Acceptance
+            // at joining, and a change of rules): names the nest; a tap opens
+            // Settings → Status, whose rules surface clears it.
+            NestRulesChangedNotice(nestRules: appState.region.nestRules) {
+                appState.inAdmin = false
+                appState.selectedTab = "more"
+                appState.moreSelectedView = "settings"
+                appState.selectedSettingsPage = .status
             }
+            // The global `supervised-indicator` (family-safety.md § App
+            // surface — permanent, non-dismissable chrome on every page for
+            // a supervised account). Tapping it opens the Family page in the
+            // More stack, the same destination the gated in-Settings
+            // `family-tab` entry reaches. Mirrors the macOS placement.
+            SupervisedIndicatorBar(store: appState.familyStatus) {
+                // Leaving admin is part of the navigation: the Family page
+                // lives in the More stack, which the admin shell replaces,
+                // so without this the tap would appear to do nothing.
+                // A no-op when the tab shell is already showing.
+                appState.inAdmin = false
+                appState.selectedTab = "more"
+                appState.moreSelectedView = "family"
+            }
+            // The shared report sheet + its acknowledgement
+            // (moderation.md § User-initiated reporting): ONE host over
+            // every page — and over the admin shell too, since this chrome
+            // survives it — so a report filed from a card the
+            // reporter-side hide then replaces still paints `report-status`.
+            ReportHost()
         }
     }
 }
@@ -280,6 +343,10 @@ private struct GlobalChrome: ViewModifier {
 struct MainTabView: View {
     @Environment(AppState.self) private var appState
     @Environment(FaunaClient.self) private var client: FaunaClient?
+    /// FaunaKit's one observer of the window (`FaunaLayout`): the class picks
+    /// the navigation shape (docs/goal/ui/README.md § Navigation model) — an
+    /// iPhone answers compact, an iPad window medium and wider.
+    @Environment(FaunaLayout.self) private var layout
     // No `CriticalAlertsHost` here — the critical-alerts banner moved out with
     // the rest of the global chrome (see `GlobalChrome`).
     #if !FAUNA_KIDS
@@ -287,27 +354,29 @@ struct MainTabView: View {
     @FocusState private var searchFieldFocused: Bool
     #endif
 
+    /// Every destination of a wider class's rail or sidebar: the bar's
+    /// primaries, then the More hub's catalogue — the same shared FaunaKit
+    /// lists compact paints, so a selection keeps its destination across a
+    /// class change.
+    #if FAUNA_KIDS
+    private static let wideItems = MoreHubItem.primary(includeFeed: false)
+        + MoreHubItem.catalogue(includeBridges: false)
+    #else
+    private static let wideItems = MoreHubItem.primary() + MoreHubItem.catalogue()
+    #endif
+
     var body: some View {
-        @Bindable var appState = appState
-        TabView(selection: $appState.selectedTab) {
-            // Unified conversations tab — 1:1 chats, MLS group threads, and
-            // email-shaped threads all live here (no separate Groups tab).
-            ConversationsListView(reloadToken: appState.navGeneration)
-                .tabItem { Label(L.conversations.list.title, systemImage: "bubble.left.and.bubble.right") }
-                .tag("conversations")
-            #if !FAUNA_KIDS
-            FeedListView()
-                .tabItem { Label(L.common.feed, systemImage: "antenna.radiowaves.left.and.right") }
-                .tag("feed")
-            #endif
-            ContactsView()
-                .tabItem { Label(L.common.contacts, systemImage: "person.2") }
-                .tag("contacts")
-            MoreView()
-                .tabItem { Label(L.common.more, systemImage: "ellipsis") }
-                .tag("more")
-        }
+        navigationShell
         .accessibilityIdentifier(Ids.mainTabView)
+        // Widening a window that shows the hub's root list lands on the
+        // primary view: wider classes carry the hub's destinations in the
+        // sidebar and have no hub (tui's widening rule, the same one).
+        .onChange(of: layout.layoutClass, initial: true) { _, newClass in
+            leaveHubRootIfWide(newClass)
+        }
+        .onChange(of: appState.moreSelectedView) { _, _ in
+            leaveHubRootIfWide(layout.layoutClass)
+        }
         // A `dm-message-withheld-badge` tap opens the Moderation page (a More entry);
         // the queue reads itself and opens the appeal draft (`PendingAppealStore`).
         .onReceive(NotificationCenter.default.publisher(for: .faunaOpenModerationAppeal)) { _ in
@@ -319,27 +388,16 @@ struct MainTabView: View {
         // is_visible("main-tab-view") to confirm "logged in / on the main UI"
         // (iOS-only; desktop checks feed visibility instead).
         .automationValue(Ids.mainTabView, text: { "" })
-        // The tab-bar items, `{page}-tab` as on every other app's page nav (the
-        // macOS sidebar rows included): registered here on the tab view, which is
-        // on screen whenever the bar is, so a registry walk sees all four whichever
-        // tab is showing. Each performs the selection a tap on the bar performs.
-        // Tests may still jump straight to a page via the state protocol
-        // (applyNavPatch); these serve a journey that walks the page nav.
-        .automationActivate(Ids.conversationsTab) { appState.selectedTab = "conversations" }
-        #if !FAUNA_KIDS
-        .automationActivate(Ids.feedTab) { appState.selectedTab = "feed" }
-        #endif
-        .automationActivate(Ids.contactsTab) { appState.selectedTab = "contacts" }
-        .automationActivate(Ids.moreTab) { appState.selectedTab = "more" }
         // Each tab's NavigationStack lays out its large title against the safe
         // area present when it FIRST appears; MainTabView appears before the
         // authed-launch task can set `recoveryCustodyWarning`, so the banner
-        // below grows the top safeAreaInset asynchronously and the already-laid-
-        // out large titles never re-measure against it — the title renders
-        // overlapped by the banner instead of below it (found + screenshot-
-        // verified 2026-07-20). Re-keying on the banner's presence forces every
-        // tab's NavigationStack to redo that initial layout pass on the (rare,
-        // typically once-per-session) transition.
+        // appears in `GlobalChrome`'s strip asynchronously (found + screenshot-
+        // verified 2026-07-20, when the strip was still a top safeAreaInset and
+        // the already-laid-out large titles never re-measured against it). The
+        // strip is real layout now, so the shell's frame shrinks with it; the
+        // re-key on the banner's presence is kept so every tab's NavigationStack
+        // also redoes its initial layout pass on that (rare, typically
+        // once-per-session) transition.
         .id(appState.session.recoveryCustodyWarning != nil)
         #if !FAUNA_KIDS
         .safeAreaInset(edge: .top) {
@@ -379,6 +437,10 @@ struct MainTabView: View {
                     }
                     .accessibilityIdentifier(Ids.searchSubmitButton)
                     .automationActivate(Ids.searchSubmitButton) { Task { await searchVM.search() } }
+                    // The shared `query_possibility` (`search.md` § Errors &
+                    // edge cases): a blank query is disabled with its reason as
+                    // the hint; `search()` asks it again on the keyboard submit.
+                    .faunaPossible(searchVM.queryPossibility)
 
                     Button(L.common.cancel) { cancelSearch() }
                     .accessibilityIdentifier(Ids.searchCancelButton)
@@ -406,7 +468,7 @@ struct MainTabView: View {
             }
         }
         .overlay {
-            if searchVM.hasSearched {
+            if searchVM.showsResults {
                 SearchResultsView(vm: searchVM)
                     .background(.background)
             }
@@ -494,6 +556,135 @@ struct MainTabView: View {
         .onPushNotification { await refreshUnreadNotificationCount() }
     }
 
+    /// The navigation shape by class (docs/goal/ui/README.md § Navigation
+    /// model → *Navigation shape per class*): compact paints the bottom bar
+    /// Conversations / Feed / Contacts / More and the More hub; medium a
+    /// narrow icon rail, expanded and large the labelled sidebar, each carrying
+    /// every destination beside the page. Both read and write the same
+    /// `selectedTab` / `moreSelectedView`, so the selection survives an iPad
+    /// split-screen resize that crosses a class.
+    @ViewBuilder
+    private var navigationShell: some View {
+        if layout.layoutClass == .compact {
+            tabShell
+        } else {
+            sidebarShell
+        }
+    }
+
+    private var tabShell: some View {
+        @Bindable var appState = appState
+        return TabView(selection: $appState.selectedTab) {
+            // Unified conversations tab — 1:1 chats, MLS group threads, and
+            // email-shaped threads all live here (no separate Groups tab).
+            ConversationsListView(reloadToken: appState.navGeneration)
+                .faunaPageOverflow()
+                .compactBarHidden(layout.hidesCompactBar)
+                .tabItem { Label(L.conversations.list.title, systemImage: "bubble.left.and.bubble.right") }
+                .tag("conversations")
+            #if !FAUNA_KIDS
+            FeedListView()
+                .faunaPageOverflow()
+                .compactBarHidden(layout.hidesCompactBar)
+                .tabItem { Label(L.common.feed, systemImage: "antenna.radiowaves.left.and.right") }
+                .tag("feed")
+            #endif
+            ContactsView()
+                .faunaPageOverflow()
+                .compactBarHidden(layout.hidesCompactBar)
+                .tabItem { Label(L.common.contacts, systemImage: "person.2") }
+                .tag("contacts")
+            MoreView()
+                .faunaPageOverflow()
+                .compactBarHidden(layout.hidesCompactBar)
+                .tabItem { Label(L.common.more, systemImage: "ellipsis") }
+                .tag("more")
+        }
+        // The tab-bar items, `{page}-tab` as on every other app's page nav (the
+        // macOS sidebar rows included): registered here on the tab view, which is
+        // on screen whenever the bar is, so a registry walk sees all four whichever
+        // tab is showing. Each performs the selection a tap on the bar performs.
+        // Each publishes `state` on for the tab in force (off for the rest), the
+        // one-of-N current-choice signal every app's page nav carries: re-choosing
+        // the tab in force changes nothing by design and reads as such.
+        // Tests may still jump straight to a page via the state protocol
+        // (applyNavPatch); these serve a journey that walks the page nav. The
+        // wider classes register the same `{page}-tab` ids on their sidebar rows
+        // (`FaunaNavSidebar`), and have no `more-tab`.
+        .automationActivate(
+            Ids.conversationsTab,
+            attributes: { ["state": appState.selectedTab == "conversations" ? "on" : "off"] }
+        ) { appState.selectedTab = "conversations" }
+        #if !FAUNA_KIDS
+        .automationActivate(
+            Ids.feedTab,
+            attributes: { ["state": appState.selectedTab == "feed" ? "on" : "off"] }
+        ) { appState.selectedTab = "feed" }
+        #endif
+        .automationActivate(
+            Ids.contactsTab,
+            attributes: { ["state": appState.selectedTab == "contacts" ? "on" : "off"] }
+        ) { appState.selectedTab = "contacts" }
+        .automationActivate(
+            Ids.moreTab,
+            attributes: { ["state": appState.selectedTab == "more" ? "on" : "off"] }
+        ) { appState.selectedTab = "more" }
+    }
+
+    /// Medium and wider: the shared FaunaKit rail or sidebar beside the page.
+    private var sidebarShell: some View {
+        HStack(spacing: 0) {
+            FaunaNavSidebar(
+                items: Self.wideItems,
+                selection: appState.selectedTab == "more" ? appState.moreSelectedView : appState.selectedTab,
+                rail: layout.layoutClass == .medium
+            ) { openWide($0) }
+            Divider()
+            widePage
+                .faunaPageOverflow()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var widePage: some View {
+        switch appState.selectedTab {
+        case "conversations":
+            ConversationsListView(reloadToken: appState.navGeneration)
+        #if !FAUNA_KIDS
+        case "feed":
+            FeedListView()
+        #endif
+        case "contacts":
+            ContactsView()
+        default:
+            MoreView()
+        }
+    }
+
+    /// A sidebar row: a primary selects its tab; any other destination is the
+    /// More stack's, opened the way the hub's row opens it.
+    private func openWide(_ item: MoreHubItem) {
+        if MoreHubItem.primary().contains(where: { $0.id == item.id }) {
+            appState.selectedTab = item.id
+        } else {
+            MoreView.open(item, in: appState)
+            appState.selectedTab = "more"
+        }
+    }
+
+    /// The hub's root list is compact's alone: a wider window showing it
+    /// shows the primary view instead.
+    private func leaveHubRootIfWide(_ layoutClass: LayoutClass) {
+        guard layoutClass != .compact, appState.selectedTab == "more",
+              appState.moreSelectedView == nil else { return }
+        #if FAUNA_KIDS
+        appState.selectedTab = "conversations"
+        #else
+        appState.selectedTab = "feed"
+        #endif
+    }
+
     /// The in-flight clause: a read still suspended when the session changes
     /// returns for the OUTGOING client and must not land on the incoming one.
     private func refreshUnreadNotificationCount() async {
@@ -547,53 +738,21 @@ struct MainTabView: View {
 /// Falls back to a menu list when no sub-view is selected.
 struct MoreView: View {
     @Environment(AppState.self) private var appState
+    @Environment(FaunaLayout.self) private var layout
     @Environment(ConversationsVM.self) private var conversationsVM
 
-    private struct MoreItem: Identifiable {
-        let id: String       // canonical view name (matches state protocol)
-        let label: String
-        let icon: String
-    }
-
-    // `devices` (roster) + `files` (folder list) are no longer "More" entries —
-    // they moved into the Settings shell (Settings → Devices + Settings → Folders)
-    // at the 2026-06-28 sync/folder UI unification (settings.md § Navigation model
-    // — Mobile). `media` is the content plane (the file browser); photo-library
-    // backup config moved to Settings → Folders (media.md § Apple photo-backup
-    // reframe).
-    // Labels reuse the same canonical keys the macOS sidebar renders for these
-    // nav concepts (`Fauna-macOS/App/AppState.swift` `SidebarItem.label`) —
-    // one key per nav concept across all seven apps (priorities #1/#3).
+    // The More hub's catalogue and its root list are shared FaunaKit
+    // (`MoreHubItem.catalogue` / `MoreHubList`), the same ones macos paints in a
+    // compact window (docs/goal/ui/README.md § Navigation model). `devices` and
+    // `files` are Settings sub-pages (settings.md § Navigation model — Mobile).
     // The Bridges row is not in the Fauna Kids build: every bridge is excised
     // (account-age-band.md § The account age band, the kids-app bullet, D-K5),
-    // and its destination already is — the row alone would open nothing. A
-    // collection literal takes no `#if`, so the list is built in two halves.
-    private static let items: [MoreItem] = itemsBeforeBridges + bridgesItem + itemsAfterBridges
-
-    private static let itemsBeforeBridges: [MoreItem] = [
-        .init(id: "profile", label: L.profile.title, icon: "person.text.rectangle"),
-        .init(id: "events", label: L.events.title, icon: "calendar"),
-        .init(id: "media", label: L.media.title, icon: "photo.on.rectangle"),
-        .init(id: "backups", label: L.backups.title, icon: "externaldrive"),
-    ]
-
+    // and its destination already is — the row alone would open nothing.
     #if FAUNA_KIDS
-    private static let bridgesItem: [MoreItem] = []
+    private static let items = MoreHubItem.catalogue(includeBridges: false)
     #else
-    private static let bridgesItem: [MoreItem] = [
-        .init(id: "bridges", label: L.common.bridges, icon: "network"),
-    ]
+    private static let items = MoreHubItem.catalogue()
     #endif
-
-    private static let itemsAfterBridges: [MoreItem] = [
-        .init(id: "notifications", label: L.common.notifications, icon: "bell"),
-        // Standalone Moderation queue — the macOS-sidebar `moderation` peer (same
-        // `shield.checkered` glyph + `moderation-tab` id), here as a More entry
-        // exactly as bridges/notifications map macOS-sidebar → iOS-More
-        // (moderation.md § Architectural rules 1; priorities #1/#3).
-        .init(id: "moderation", label: L.common.moderation, icon: "shield.checkered"),
-        .init(id: "settings", label: L.common.settings, icon: "gearshape"),
-    ]
 
     /// The stack's path while Settings is its content — derived from
     /// `selectedSettingsPage`: empty on the Settings root (the page list),
@@ -684,35 +843,30 @@ struct MoreView: View {
             if let selected = appState.moreSelectedView {
                 moreDestination(selected)
                     .toolbar {
-                        ToolbarItem(placement: .navigationBarLeading) {
-                            Button { exitMoreSubview() } label: {
-                                Label(L.common.back, systemImage: "chevron.left")
+                        // The back to the hub is compact's: a wider class has
+                        // no hub, its sidebar carries every destination.
+                        if layout.layoutClass == .compact {
+                            ToolbarItem(placement: .navigationBarLeading) {
+                                MoreBackButton { exitMoreSubview() }
                             }
-                            .accessibilityIdentifier(Ids.moreBackButton)
-                            .automationActivate(Ids.moreBackButton) { exitMoreSubview() }
                         }
                     }
             } else {
-                List(Self.items) { item in
-                    Button {
-                        open(item)
-                    } label: {
-                        Label(item.label, systemImage: item.icon)
-                    }
-                    .accessibilityIdentifier("\(item.id)-tab")
-                    // Registered with the in-process driver (an identifier alone is
-                    // invisible to it), so a gesture-bound test reaches
-                    // `settings-tab` etc. through `more-tab` the way a human does.
-                    .automationActivate("\(item.id)-tab") { open(item) }
-                }
-                .navigationTitle(L.common.more)
-                .accessibilityIdentifier(Ids.moreView)
+                MoreHubList(items: Self.items) { open($0) }
+                    .navigationTitle(L.common.more)
+                    .faunaShortWindowHeader()
             }
         }
     }
 
     /// Open a More-list row (shared by its `Button` and its `automationActivate`).
-    private func open(_ item: MoreItem) {
+    private func open(_ item: MoreHubItem) {
+        Self.open(item, in: appState)
+    }
+
+    /// Open a More destination — from the hub's row, or from a wider class's
+    /// sidebar row (`MainTabView.openWide`), the one meaning for both.
+    static func open(_ item: MoreHubItem, in appState: AppState) {
         // Entering Settings starts at the root list, not a stale
         // sub-page from a previous visit.
         if item.id == "settings" { appState.selectedSettingsPage = nil }
@@ -737,29 +891,8 @@ struct MoreView: View {
     @ViewBuilder
     private func moreDestination(_ viewId: String) -> some View {
         switch viewId {
-        case "profile": ProfileView(
-                session: appState.session,
-                actorId: appState.profileActorId,
-                homeNestUrl: appState.profileHome,
-                onStartDm: { actorIdHex in
-                    // Seed the new-thread composer (shared FaunaKit) then switch to
-                    // the Conversations tab (mirrors linux start_dm).
-                    conversationsVM.startDirectMessage(actorIdHex: actorIdHex)
-                    appState.selectedTab = "conversations"
-                },
-                postCardAppState: appState,
-                onOpenFeed: { appState.selectedTab = "feed" },
-                onNavigateToPersonalization: {
-                    // Settings lives under the "more" tab on iOS (the feed
-                    // card's own jump, `FeedListView`). The Fauna Kids build has
-                    // no personalization page — and no Posts tab to jump from.
-                    #if !FAUNA_KIDS
-                    appState.selectedSettingsPage = .personalization
-                    appState.moreSelectedView = "settings"
-                    appState.selectedTab = "more"
-                    #endif
-                }
-            )
+        case "profile": ProfilePane(actorId: appState.profileActorId,
+                                    homeNestUrl: appState.profileHome)
         // `reloadToken` (the Media/Devices idiom): a nav patch targeting events
         // must show the events PAGE — the token bump pops any pushed event
         // detail, which no other signal reaches (the page's `NavigationStack`
@@ -789,5 +922,21 @@ struct MoreView: View {
                                       pageAppeared: settingsPageAppeared)
         default: Text("Unknown: \(viewId)")
         }
+    }
+}
+
+private extension View {
+    /// The short-window rule for the compact bottom bar (docs/goal/ui/README.md
+    /// § Navigation model → *Floors — width and height*): hidden while a text
+    /// input holds the focus in a short window (`FaunaLayout.hidesCompactBar`).
+    /// `.tabBar` is unavailable on macOS, where the release store-safe check
+    /// compiles this target as a host library: there the modifier is inert.
+    @ViewBuilder
+    func compactBarHidden(_ hidden: Bool) -> some View {
+        #if os(iOS)
+        toolbar(hidden ? .hidden : .automatic, for: .tabBar)
+        #else
+        self
+        #endif
     }
 }

@@ -156,8 +156,13 @@ def _root_target_dir() -> Path:
     """The root `target/` dir — where `windows-mail-bridge-build` /
     `windows-seal-helper-build` stage the Go exes BESIDE `fauna_ffi.dll` +
     `libunwind.dll`. The MDA + seal-helper must run from here so Windows'
-    image-directory DLL search resolves the FFI dll."""
-    return _repo_root() / "target"
+    image-directory DLL search resolves the FFI dll. A hosted runner's run
+    builds nothing: its `target/` is the hand-over's, which carries the seal
+    helper beside its two DLLs (`windows_installer.HANDOVER_ENV`)."""
+    from helpers.windows_installer import handover_dir
+
+    handed = handover_dir()
+    return Path(handed) / "target" if handed else _repo_root() / "target"
 
 
 def mda_bridge_exe() -> Path:
@@ -182,6 +187,12 @@ def seal_helper_exe() -> Path:
         return exe
     exe = _root_target_dir() / "seal-helper-testonly.exe"
     if not exe.exists():
+        from helpers.windows_installer import handover_dir
+
+        if handover_dir():
+            # A hosted run was handed what its tests read; a missing file is the
+            # hand-over's fault, never an unbuilt binary to skip past.
+            pytest.fail(f"the hand-over carries no {exe.name} under {exe.parent}")
         pytest.skip(
             "seal-helper-testonly.exe not built — run `just windows-seal-helper-build` "
             "(stages fauna_ffi.dll + libunwind.dll beside it in target/)"

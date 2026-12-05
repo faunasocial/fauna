@@ -107,6 +107,21 @@ struct Ctx {
     /// A restore from a custodian nest is in flight — the submit stays
     /// disabled until it answers.
     restore_running: Cell<bool>,
+    /// The open trust mint form and its picks (`ui/nests.md` § Errors & edge
+    /// cases): the rows rebuild on every snapshot, so the form's state lives
+    /// here — it closes only once its mint went through, and a refused or
+    /// failed mint re-renders it open with what was picked.
+    mint_open: RefCell<Option<MintDraft>>,
+}
+
+/// One nest's open mint form: the scope, holder and duration selects'
+/// positions (scope 0 is the placeholder).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MintDraft {
+    nest_id: String,
+    scope: u32,
+    holder: u32,
+    duration: u32,
 }
 
 /// The page-level restore block's widgets — tui's `push_custody_restore`.
@@ -308,6 +323,7 @@ fn wire_machine(widgets: Widgets) -> impl Fn() + 'static {
         custody_rows: RefCell::new(Vec::new()),
         escrow_holders: RefCell::new(Vec::new()),
         restore_running: Cell::new(false),
+        mint_open: RefCell::new(None),
     });
 
     // Hydrate on mount: list the owner's pairings + the home nest's trust facet.
@@ -345,6 +361,25 @@ fn wire_machine(widgets: Widgets) -> impl Fn() + 'static {
         ctx.w.cancel_button.clone().connect_clicked(move |_| {
             ctx.w.form_group.set_visible(false);
         });
+    }
+
+    // `nests-add-submit-button` paints from the shared
+    // `link_input_possibility` as the draft is typed (`ui/nests.md` § Errors &
+    // edge cases): a blank draft leaves it insensitive with the reason.
+    {
+        let submit = ctx.w.submit_button.clone();
+        let paint = move |text: &str| {
+            crate::form_gate::paint_submit(
+                &submit,
+                &fauna_client_pair::link_input_possibility(text),
+                None,
+            );
+        };
+        paint(&ctx.w.add_input.text());
+        ctx.w
+            .add_input
+            .clone()
+            .connect_changed(move |e| paint(&e.text()));
     }
 
     // Submit (button or Enter in the entry) → Link.
@@ -479,11 +514,21 @@ fn wire_restore(ctx: &Rc<Ctx>) {
     }
 }
 
-/// The submit is live once an address is typed and no restore is running.
+/// The shared answer the restore submit paints from and asks again at the
+/// press: `custody_restore_submit_possibility` over the typed address
+/// (blocked on a blank one, `nests.custody_restore_address_required`).
+fn restore_submit_answer(address: &str) -> fauna_core::possibility::Possibility {
+    fauna_client_pair::custody_restore_submit_possibility(address)
+}
+
+/// Paint the submit from the shared answer; it additionally stays insensitive
+/// while a restore is in flight (a run's own state, not a possibility).
 fn sync_restore_submit(ctx: &Rc<Ctx>) {
     let r = &ctx.w.restore;
-    r.submit
-        .set_sensitive(!r.input.text().trim().is_empty() && !ctx.restore_running.get());
+    crate::possible::paint(&r.submit, None, restore_submit_answer(&r.input.text()));
+    if ctx.restore_running.get() {
+        r.submit.set_sensitive(false);
+    }
 }
 
 /// The restore gesture — both entries (the typed address and a custodian
@@ -496,7 +541,11 @@ fn sync_restore_submit(ctx: &Rc<Ctx>) {
 fn restore_from_custodian(ctx: &Rc<Ctx>, url: String) {
     use fauna_sync_engine::account_runtime::AccountStoreAccess as _;
     let url = url.trim().to_string();
-    if url.is_empty() || ctx.restore_running.get() {
+    // The press asks the answer the submit was painted from, and refuses with
+    // its reason on `error-message`.
+    if crate::form_gate::refuse(&restore_submit_answer(&url), &ctx.w.error_label)
+        || ctx.restore_running.get()
+    {
         return;
     }
     ctx.restore_running.set(true);
@@ -550,6 +599,14 @@ fn restore_from_custodian(ctx: &Rc<Ctx>, url: String) {
 /// success; the form closes only when no error came back.
 fn submit_link(ctx: &Rc<Ctx>) {
     let raw = ctx.w.add_input.text().trim().to_string();
+    // The submit asks the answer its button was painted from, and refuses
+    // with the same reason on `error-message`.
+    if crate::form_gate::refuse(
+        &fauna_client_pair::link_input_possibility(&raw),
+        &ctx.w.error_label,
+    ) {
+        return;
+    }
     let action = match fauna_client_pair::classify_link_input(&raw) {
         fauna_client_pair::LinkInput::NestUrl { nest_url } => LinkedNestsAction::LinkBoth {
             other_nest_url: nest_url,
@@ -615,6 +672,18 @@ fn hydrate_and_render(ctx: &Rc<Ctx>) {
 /// `fauna_client_custody::run_custody_act`), then re-hydrate so the row drops.
 /// An error lands on the page's `error-message`, never a silent drop.
 fn revoke_custody_nest(ctx: &Rc<Ctx>, grant_id: Vec<u8>, holder: Option<[u8; 32]>) {
+    // The act asks the answer the row's button was painted from first.
+    let answer = ctx
+        .custody_rows
+        .borrow()
+        .iter()
+        .find(|c| c.grant_id == grant_id)
+        .map_or(fauna_core::possibility::Possibility::Absent, |c| {
+            c.revoke_possibility()
+        });
+    if crate::form_gate::refuse(&answer, &ctx.w.error_label) {
+        return;
+    }
     let nest = Arc::clone(ctx.client.nest_rpc());
     let secret = ctx.client.secret_bytes();
     let store = crate::account_runtime::handle();
@@ -686,18 +755,34 @@ fn render(ctx: &Rc<Ctx>, snap: &LinkedNestsSnapshot) {
         if let Some(old) = block.take() {
             w.forward_container.remove(&old);
         }
-        let queue = snap.forward_queue.as_ref().filter(|q| q.queued > 0);
+        // The block is painted while the shared answer shows the actions
+        // (`ForwardQueueStatus::actions_possibility`, absent with nothing
+        // queued); the retry and discard ask it again at the press.
+        let queue = snap
+            .forward_queue
+            .as_ref()
+            .filter(|q| q.actions_possibility().is_shown());
         if let Some(queue) = queue {
             let (b, retry, discard) = build_forward_queue(queue);
+            let answer = queue.actions_possibility();
+            crate::possible::paint(&retry, None, answer.clone());
+            crate::possible::paint(&discard, None, answer.clone());
             {
                 let ctx = Rc::clone(ctx);
+                let answer = answer.clone();
                 retry.connect_clicked(move |_| {
+                    if crate::form_gate::refuse(&answer, &ctx.w.error_label) {
+                        return;
+                    }
                     dispatch_and_render(&ctx, LinkedNestsAction::RetryForwards, false);
                 });
             }
             {
                 let ctx = Rc::clone(ctx);
                 discard.connect_clicked(move |_| {
+                    if crate::form_gate::refuse(&answer, &ctx.w.error_label) {
+                        return;
+                    }
                     dispatch_and_render(&ctx, LinkedNestsAction::DiscardForwards, false);
                 });
             }
@@ -825,10 +910,11 @@ fn build_custody_nest_item(
         .halign(gtk::Align::Start)
         .css_classes(["destructive-action"])
         .build();
-    // A pending ceremony has minted nothing to revoke yet.
-    revoke.set_sensitive(!row.pending);
     set_test_id(&revoke, ids::NEST_TRUST_CUSTODY_REVOKE_BUTTON);
     crate::offline_gate::declare_wire_kind(&revoke, "fauna.capabilities.revoke");
+    // Painted from the shared answer (blocked while the ceremony is pending,
+    // `devices.custody_revoke_pending`); `revoke_custody_nest` asks it again.
+    crate::possible::paint(&revoke, None, row.revoke_possibility());
     {
         let grant_id = row.grant_id.clone();
         let holder = row.custodian_key;
@@ -973,18 +1059,21 @@ fn build_nest_item(
         let expiry_lbl = field_label("nests-item-expiry", expiry);
         expiry_lbl.add_css_class("caption");
         item.append(&expiry_lbl);
+    }
 
-        let unlink_btn = gtk::Button::builder()
-            .label(S::UNLINK)
-            .halign(gtk::Align::Start)
-            .css_classes(["destructive-action"])
-            .build();
-        set_test_id(&unlink_btn, ids::NESTS_ITEM_UNLINK_BUTTON);
-        crate::offline_gate::declare_wire_kind(&unlink_btn, "fauna.pair.revoke");
+    // `nests-item-unlink-button` paints from the shared
+    // `LinkedNestRow::unlink_possibility` (absent on the home row) and the
+    // press asks it again.
+    let unlink = row.unlink_possibility();
+    if unlink.is_shown() {
+        let unlink_btn = build_unlink_button(&unlink);
         {
             let ctx = Rc::clone(ctx);
             let nest_id = row.nest_id.clone();
             unlink_btn.connect_clicked(move |_| {
+                if crate::form_gate::refuse(&unlink, &ctx.w.error_label) {
+                    return;
+                }
                 dispatch_and_render(
                     &ctx,
                     LinkedNestsAction::Unlink {
@@ -1000,6 +1089,22 @@ fn build_nest_item(
     // --- trust facet: per-row Now/History lens (nests.md § Trust facet) ---
     item.append(&build_trust_facet(ctx, row, restore_outcome));
     item
+}
+
+/// `nests-item-unlink-button`, painted from the shared
+/// `LinkedNestRow::unlink_possibility` (absent on the home row: not shown at
+/// all; possible on a pairing row). The caller wires the press, which asks the
+/// same answer first.
+fn build_unlink_button(answer: &fauna_core::possibility::Possibility) -> gtk::Button {
+    let unlink_btn = gtk::Button::builder()
+        .label(S::UNLINK)
+        .halign(gtk::Align::Start)
+        .css_classes(["destructive-action"])
+        .build();
+    set_test_id(&unlink_btn, ids::NESTS_ITEM_UNLINK_BUTTON);
+    crate::offline_gate::declare_wire_kind(&unlink_btn, "fauna.pair.revoke");
+    crate::possible::paint(&unlink_btn, None, answer.clone());
+    unlink_btn
 }
 
 /// Whether the nest row `nest_id` (hex) is among the recorded escrow holders.
@@ -1157,11 +1262,15 @@ fn build_trust_facet(
             // only when the shared option catalog is non-empty (an empty
             // catalog means nothing derivable or no discoverable holder —
             // never a picker that can only error).
-            if row.is_home {
-                facet.append(&build_blessed_toggle(ctx, row));
+            // Both paint from the row's shared answers (absent: a pairing
+            // row has no blessing; an empty mint catalog offers no picker).
+            let blessed = row.blessed_possibility();
+            if blessed.is_shown() {
+                facet.append(&build_blessed_toggle(ctx, row, blessed));
             }
-            if !row.mint_options.is_empty() {
-                facet.append(&build_mint_flow(ctx, row));
+            let mint = row.mint_possibility();
+            if mint.is_shown() {
+                facet.append(&build_mint_flow(ctx, row, mint));
             }
         }
         TrustLens::History => {
@@ -1192,13 +1301,18 @@ fn build_trust_facet(
 /// one candidate (the ambiguity case; every option derives exactly one today).
 /// Confirm dispatches `Mint{nest_id, holder_bridge_id, scope}` and the
 /// re-render collapses the form.
-fn build_mint_flow(ctx: &Rc<Ctx>, row: &LinkedNestRow) -> gtk::Box {
+fn build_mint_flow(
+    ctx: &Rc<Ctx>,
+    row: &LinkedNestRow,
+    answer: fauna_core::possibility::Possibility,
+) -> gtk::Box {
     let mint_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
     mint_box.set_margin_top(4);
 
     let mint_btn = gtk::Button::with_label(S::MINT_BUTTON);
     mint_btn.set_halign(gtk::Align::Start);
     set_test_id(&mint_btn, ids::NEST_TRUST_GRANT_MINT_BUTTON);
+    crate::possible::paint(&mint_btn, None, answer.clone());
     mint_box.append(&mint_btn);
 
     // The form, revealed by the mint button: the selects on one line, then
@@ -1250,30 +1364,65 @@ fn build_mint_flow(ctx: &Rc<Ctx>, row: &LinkedNestRow) -> gtk::Box {
 
     let confirm_btn = gtk::Button::with_label(S::MINT_CONFIRM);
     confirm_btn.add_css_class("suggested-action");
-    confirm_btn.set_sensitive(false);
     set_test_id(&confirm_btn, ids::NEST_TRUST_MINT_CONFIRM_BUTTON);
     crate::offline_gate::declare_wire_kind(&confirm_btn, "fauna.capabilities.mint");
     form.append(&confirm_btn);
     mint_box.append(&form);
 
+    // The confirm paints from the shared `mint_draft_possibility` over the
+    // picks (`ui/nests.md` § Errors & edge cases): blocked with its reason
+    // until a use — and, for a use several services can hold, a holder — is
+    // picked.
+    let paint_confirm = {
+        let options = row.mint_options.clone();
+        let scope_dd = scope_dd.clone();
+        let holder_dd = holder_dd.clone();
+        let confirm_btn = confirm_btn.clone();
+        move || {
+            let (option, picked) = mint_picks(&options, &scope_dd, &holder_dd);
+            crate::form_gate::paint_submit(
+                &confirm_btn,
+                &fauna_client_pair::mint_draft_possibility(option, picked),
+                None,
+            );
+        }
+    };
+    paint_confirm();
+
     {
         let form = form.clone();
+        let ctx = Rc::clone(ctx);
+        let nest_id = row.nest_id.clone();
+        let duration_dd = duration_dd.clone();
         mint_btn.connect_clicked(move |_| {
+            // Opening the form asks the answer the button was painted from.
+            if crate::form_gate::refuse(&answer, &ctx.w.error_label) {
+                return;
+            }
+            *ctx.mint_open.borrow_mut() = Some(MintDraft {
+                nest_id: nest_id.clone(),
+                scope: 0,
+                holder: 0,
+                duration: duration_dd.selected(),
+            });
             form.set_visible(true);
         });
     }
     {
+        let paint_confirm = paint_confirm.clone();
+        holder_dd.connect_selected_notify(move |_| paint_confirm());
+    }
+    {
         let options = row.mint_options.clone();
         let holder_dd = holder_dd.clone();
-        let confirm_btn = confirm_btn.clone();
         let note_lbl = note_lbl.clone();
         let duration_dd = duration_dd.clone();
         let row_default = row.mint_default_duration;
+        let paint_confirm = paint_confirm.clone();
         scope_dd.connect_selected_notify(move |dd| {
             let idx = dd.selected();
             let picked = (idx != gtk::INVALID_LIST_POSITION && idx > 0)
                 .then(|| &options[(idx - 1) as usize]);
-            confirm_btn.set_sensitive(picked.is_some());
             match picked.and_then(fauna_client_pair::mint_option_note) {
                 Some(note) => {
                     note_lbl.set_label(&note.resolve(crate::i18n::strings::lookup));
@@ -1301,7 +1450,23 @@ fn build_mint_flow(ctx: &Rc<Ctx>, row: &LinkedNestRow) -> gtk::Box {
                 }
                 _ => holder_dd.set_visible(false),
             }
+            paint_confirm();
         });
+    }
+    // A form the last mint left open (refused or failed) re-renders open
+    // with its picks.
+    let reopen = ctx
+        .mint_open
+        .borrow()
+        .clone()
+        .filter(|d| d.nest_id == row.nest_id);
+    if let Some(draft) = reopen {
+        form.set_visible(true);
+        scope_dd.set_selected(draft.scope);
+        if holder_dd.is_visible() {
+            holder_dd.set_selected(draft.holder);
+        }
+        duration_dd.set_selected(draft.duration);
     }
     {
         let ctx = Rc::clone(ctx);
@@ -1310,36 +1475,80 @@ fn build_mint_flow(ctx: &Rc<Ctx>, row: &LinkedNestRow) -> gtk::Box {
         let scope_dd = scope_dd.clone();
         let default_duration = row.mint_default_duration;
         confirm_btn.connect_clicked(move |_| {
-            let idx = scope_dd.selected();
-            if idx == gtk::INVALID_LIST_POSITION || idx == 0 {
+            // The confirm asks the answer it was painted from, and refuses
+            // with the same reason on `error-message`.
+            let (option, picked) = mint_picks(&options, &scope_dd, &holder_dd);
+            let answer = fauna_client_pair::mint_draft_possibility(option.clone(), picked.clone());
+            if crate::form_gate::refuse(&answer, &ctx.w.error_label) {
                 return;
             }
-            let option = &options[(idx - 1) as usize];
-            // Derived holder: the single candidate; ambiguity → the holder
-            // select's pick (visible iff >1 candidate).
-            let holder_bridge_id = if option.holder_candidates.len() > 1 {
-                let h = holder_dd.selected();
-                if h == gtk::INVALID_LIST_POSITION {
-                    return;
-                }
-                option.holder_candidates[h as usize].clone()
-            } else {
-                option.holder_candidates[0].clone()
+            let (Some(option), Some(holder_bridge_id)) = (
+                option.clone(),
+                option.and_then(|o| fauna_client_pair::mint_holder(&o, picked)),
+            ) else {
+                return;
             };
-            dispatch_and_render(
+            *ctx.mint_open.borrow_mut() = Some(MintDraft {
+                nest_id: nest_id.clone(),
+                scope: scope_dd.selected(),
+                holder: holder_dd.selected(),
+                duration: duration_dd.selected(),
+            });
+            dispatch_mint(
                 &ctx,
                 LinkedNestsAction::Mint {
                     nest_id: nest_id.clone(),
                     holder_bridge_id,
-                    scope: option.scope.clone(),
+                    scope: option.scope,
                     // The owner's pick — the row's default until they choose.
                     duration: Some(selected_duration(&duration_dd, default_duration)),
                 },
-                false,
             );
         });
     }
     mint_box
+}
+
+/// The mint form's picks: the chosen option (`None` on the placeholder) and
+/// the holder select's pick when it is shown (an option several services can
+/// hold).
+fn mint_picks(
+    options: &[fauna_client_pair::TrustMintOption],
+    scope_dd: &gtk::DropDown,
+    holder_dd: &gtk::DropDown,
+) -> (Option<fauna_client_pair::TrustMintOption>, Option<String>) {
+    let idx = scope_dd.selected();
+    let option = (idx != gtk::INVALID_LIST_POSITION && idx > 0)
+        .then(|| options.get((idx - 1) as usize).cloned())
+        .flatten();
+    let picked = option.as_ref().and_then(|o| {
+        let h = holder_dd.selected();
+        (o.holder_candidates.len() > 1 && h != gtk::INVALID_LIST_POSITION)
+            .then(|| o.holder_candidates.get(h as usize).cloned())
+            .flatten()
+    });
+    (option, picked)
+}
+
+/// Dispatch a mint, then render: the form closes (its draft forgotten) only
+/// once the mint went through — a refused or failed mint re-renders it open
+/// with its picks, the failure on `error-message`.
+fn dispatch_mint(ctx: &Rc<Ctx>, action: LinkedNestsAction) {
+    let machine = Arc::clone(&ctx.machine);
+    let ctx_render = Rc::clone(ctx);
+    spawn_with_snapshot(
+        &ctx.rt,
+        move || async move {
+            let went = machine.dispatch(action).await.is_ok();
+            (went, machine.snapshot())
+        },
+        move |(went, snap)| {
+            if went && snap.error.is_none() {
+                ctx_render.mint_open.borrow_mut().take();
+            }
+            render(&ctx_render, &snap);
+        },
+    );
 }
 
 /// How long the new trust lasts (`nest-trust-mint-duration-select`, `nests.md`
@@ -1385,14 +1594,25 @@ fn duration_label(d: fauna_client_pair::TrustGrantDuration) -> String {
 /// facet. `state` mirrors the checkbox for a driver (the toggle convention);
 /// toggling dispatches `SetBlessed`, a `fauna.state.blessed-nests` write (`fauna.account.state.put`,
 /// offline-safe — so no offline gate).
-fn build_blessed_toggle(ctx: &Rc<Ctx>, row: &LinkedNestRow) -> gtk::CheckButton {
+fn build_blessed_toggle(
+    ctx: &Rc<Ctx>,
+    row: &LinkedNestRow,
+    answer: fauna_core::possibility::Possibility,
+) -> gtk::CheckButton {
     let toggle = gtk::CheckButton::with_label(S::BLESSED_TOGGLE);
+    crate::possible::paint(&toggle, None, answer.clone());
     toggle.set_active(row.blessed);
     set_test_id(&toggle, ids::NEST_TRUST_BLESSED_TOGGLE);
     crate::testid::set_test_attr(&toggle, "state", if row.blessed { "on" } else { "off" });
     let ctx = Rc::clone(ctx);
     let nest_id = row.nest_id.clone();
     toggle.connect_toggled(move |t| {
+        // The flip asks the answer it was painted from; a refusal puts the
+        // box back and says why on `error-message`.
+        if crate::form_gate::refuse(&answer, &ctx.w.error_label) {
+            t.set_active(!t.is_active());
+            return;
+        }
         dispatch_and_render(
             &ctx,
             LinkedNestsAction::SetBlessed {
@@ -1602,7 +1822,8 @@ fn build_generation_item(ctx: &Rc<Ctx>, generation: &TrustGenerationRow) -> gtk:
     status_lbl.add_css_class("caption");
     gi.append(&status_lbl);
 
-    if generation_shows_restore(generation) {
+    let restore = generation.restore_possibility();
+    if restore.is_shown() {
         // The address triple round-trips off the row unchanged — never a row
         // index, which would promote the wrong generation the moment this
         // flattened list is filtered or re-ordered.
@@ -1612,6 +1833,7 @@ fn build_generation_item(ctx: &Rc<Ctx>, generation: &TrustGenerationRow) -> gtk:
             .build();
         set_test_id(&restore_btn, ids::NEST_TRUST_GENERATION_RESTORE);
         crate::offline_gate::declare_wire_kind(&restore_btn, "fauna.backup.generation.restore");
+        crate::possible::paint(&restore_btn, None, restore.clone());
         {
             let ctx = Rc::clone(ctx);
             let action = LinkedNestsAction::RestoreGeneration {
@@ -1621,6 +1843,10 @@ fn build_generation_item(ctx: &Rc<Ctx>, generation: &TrustGenerationRow) -> gtk:
                 manifest_hash: generation.manifest_hash.clone(),
             };
             restore_btn.connect_clicked(move |_| {
+                // The press asks the answer the button was painted from.
+                if !restore.is_possible() {
+                    return;
+                }
                 dispatch_and_render(&ctx, action.clone(), false);
             });
         }
@@ -1648,17 +1874,6 @@ fn generation_path_text(generation: &TrustGenerationRow) -> String {
         Some(path) => S::generation_path(path),
         None => S::generation_path_unknown(&generation.path_hash),
     }
-}
-
-/// Whether `nest-trust-generation-restore` renders for this row (`nests.md:122`).
-///
-/// **Ratified invariant, extracted so it is unit-testable without a live GTK
-/// context.** An `Unreachable` row carries no restore address — offering the
-/// affordance would imply we knew something we do not, and it is also why the
-/// row exists at all: a destination we could not ask must never render as
-/// "nothing to recover", the false reassurance a hostile source buys.
-fn generation_shows_restore(generation: &TrustGenerationRow) -> bool {
-    generation.status != TrustGenerationStatus::Unreachable
 }
 
 /// The `nest-trust-generation-notice` text for the page's last restore action
@@ -1765,7 +1980,8 @@ fn build_grant_item(
     // re-rendered — `nest-trust-grant-revoke` above already is it, so Keep joins
     // the affordance that exists instead of minting a second revocation path.
     // tui's twin is `push_grant_item`.
-    if grant.unattested {
+    let keep = grant.keep_possibility();
+    if keep.is_shown() {
         let mark = gtk::Label::new(Some(S::GRANT_UNATTESTED_MARK));
         mark.set_halign(gtk::Align::Start);
         mark.set_xalign(0.0);
@@ -1779,8 +1995,13 @@ fn build_grant_item(
         set_test_id(&keep_btn, ids::NEST_TRUST_GRANT_KEEP_BUTTON);
         // The verdict is an at-rest write to the owner's own account state.
         crate::offline_gate::declare_wire_kind(&keep_btn, "fauna.account.state.put");
+        crate::possible::paint(&keep_btn, None, keep.clone());
         let grant_id = grant.grant_id.clone();
         keep_btn.connect_clicked(move |_| {
+            // The press asks the answer the button was painted from.
+            if !keep.is_possible() {
+                return;
+            }
             on_action(LinkedNestsAction::KeepGrant {
                 grant_id: grant_id.clone(),
             });
@@ -1942,6 +2163,57 @@ mod tests {
                 !revoke.is_sensitive(),
                 "a pending ceremony minted nothing to revoke"
             );
+            assert_eq!(
+                revoke.tooltip_text().as_deref(),
+                crate::i18n::strings::lookup("devices.custody_revoke_pending"),
+                "the shared reason rides the blocked control"
+            );
+        });
+    }
+
+    /// The custody-restore submit asks the shared answer: blocked with its
+    /// reason on a blank address, possible once one is typed.
+    #[test]
+    fn the_restore_submit_is_blocked_on_a_blank_address() {
+        let blank = restore_submit_answer("  ");
+        assert_eq!(
+            blank.reason().map(|r| r.key.to_string()),
+            Some("nests.custody_restore_address_required".to_string())
+        );
+        assert!(restore_submit_answer("wss://friend.example").is_possible());
+    }
+
+    /// The forward queue's retry and discard are absent with nothing queued
+    /// and possible with entries waiting.
+    #[test]
+    fn the_forward_queue_actions_paint_from_the_shared_answer() {
+        let queue = |queued| ForwardQueueStatus {
+            queued,
+            stuck: 0,
+            last_error: None,
+        };
+        assert!(!queue(0).actions_possibility().is_shown());
+        assert!(queue(2).actions_possibility().is_possible());
+    }
+
+    /// The unlink button paints from `LinkedNestRow::unlink_possibility`: not
+    /// shown on the home row (absent), live on a pairing row.
+    #[test]
+    fn the_unlink_button_paints_from_the_shared_answer() {
+        crate::testid::run_on_gtk_thread(|| {
+            crate::offline_gate::reset_for_test("connected");
+            let mut row = home_row(false, fauna_client_pair::TrustGrantDuration::OneOff);
+            assert!(row.is_home);
+            let home = row.unlink_possibility();
+            let button = build_unlink_button(&home);
+            assert!(!button.is_visible(), "no unlink on the home row");
+            assert_eq!(home, fauna_core::possibility::Possibility::Absent);
+
+            row.is_home = false;
+            let pairing = row.unlink_possibility();
+            let button = build_unlink_button(&pairing);
+            assert!(button.is_visible() && button.is_sensitive());
+            crate::offline_gate::reset_for_test("disconnected");
         });
     }
 
@@ -2012,6 +2284,7 @@ mod tests {
                 class: "content.read".into(),
                 kind: Some("folder".into()),
                 tier: None,
+                folder: None,
             }],
             lasts_until: 1_700_000_000,
             liveness: TrustLiveness::Active,
@@ -2048,6 +2321,7 @@ mod tests {
                 class: "content.read".into(),
                 kind: Some("mail".into()),
                 tier: None,
+                folder: None,
             }],
             lasts_until: 1_700_000_000,
             liveness: TrustLiveness::Active,
@@ -2198,13 +2472,13 @@ mod tests {
     #[test]
     fn unreachable_row_offers_no_restore() {
         let row = generation_row(TrustGenerationStatus::Unreachable, None);
-        assert!(!generation_shows_restore(&row));
+        assert!(!row.restore_possibility().is_shown());
     }
 
     #[test]
     fn listed_row_offers_restore() {
         let row = generation_row(TrustGenerationStatus::Listed, Some("/Mail/2026"));
-        assert!(generation_shows_restore(&row));
+        assert!(row.restore_possibility().is_possible());
     }
 
     // Mutation 2 (nests.md:123): a path-less Listed row (a sealed custody

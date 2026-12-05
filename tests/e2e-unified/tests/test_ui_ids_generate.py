@@ -105,16 +105,20 @@ def gated(gen, doc, ids):
 
 
 @pytest.fixture(scope="module")
-def emitted(gen, ids, gated):
+def emitted(gen, doc, ids, gated):
     """`target name -> [(path, content)]`, exactly as `main()` drives the emitters.
 
     The shape this module used to assume — `TARGETS[name] == (path, emit)` with
     `emit(ids)` returning one string — predates gated features. `TARGETS` now
     maps a name straight to the emitter, and an emitter returns a LIST of
     `(path, content)` pairs because one target can write several files. Deriving
-    it once here keeps the drift in a single place next time.
+    it once here keeps the drift in a single place next time. The rust target
+    also takes the parsed ui.yaml (it emits the placement table from it).
     """
-    return {name: emit(ids, gated) for name, emit in gen.TARGETS.items()}
+    return {
+        name: emit(ids, gated, doc) if name == "rust" else emit(ids, gated)
+        for name, emit in gen.TARGETS.items()
+    }
 
 
 def test_every_declared_id_reaches_every_platform_target(ids, emitted):

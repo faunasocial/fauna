@@ -364,12 +364,18 @@ pub(super) fn account_elements(
         )
         .labelled(t::DELETE_CONFIRM_PLACEHOLDER),
     );
-    els.push(Element::gesture_button(
-        ids::SETTINGS_DELETE_ACCOUNT_BUTTON,
-        t::account_page::DELETE_ACCOUNT,
-        state.delete_confirm_input == "DELETE",
-        Gesture::Settings(Action::DeleteAccount),
-    ));
+    // Armed by the shared predicate alone; `Action::DeleteAccount` asks it again.
+    els.push(
+        Element::gesture_button(
+            ids::SETTINGS_DELETE_ACCOUNT_BUTTON,
+            t::account_page::DELETE_ACCOUNT,
+            true,
+            Gesture::Settings(Action::DeleteAccount),
+        )
+        .possible(fauna_client_account::delete_account_possibility(
+            &state.delete_confirm_input,
+        )),
+    );
     els.extend(pending_actions_elements(state));
     els.extend(unsent_changes_elements(state));
     els.push(

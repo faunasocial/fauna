@@ -4,6 +4,10 @@ import FaunaKit
 struct MacContactListView: View {
     let vm: ContactsVM
     @Binding var selectedPeerId: String?
+    /// Counts row activations, so re-activating the row already selected opens
+    /// its Profile afresh (the detail pane is keyed on it) — an open re-reads
+    /// the peer's state, as a pushed Profile does.
+    @Binding var profileOpens: Int
     @Environment(MacAppState.self) private var appState
     @Environment(FaunaClient.self) private var client: FaunaClient?
     /// The owner of the private-overlay projection every name on this page is
@@ -85,15 +89,24 @@ struct MacContactListView: View {
                             appState.openProfile(result.actorId, home: vm.findNestUrl)
                         }
                         Spacer()
-                        Button(L.contacts.knock) {
+                        // Sent once the knock is out, and done (web's and android's shape).
+                        Button(vm.knockSent(peerId: result.actorId) ? L.contacts.sent : L.contacts.knock) {
                             Task { await vm.addContact(actorId: result.actorId) }
                         }
                         .controlSize(.small)
                         .buttonStyle(.borderedProminent)
                         .accessibilityIdentifier(Ids.contactsAddButton)
                         // Same add the Button runs. Env-gated no-op.
-                        .automationActivate(Ids.contactsAddButton) { Task { await vm.addContact(actorId: result.actorId) } }
+                        .automationActivate(Ids.contactsAddButton,
+                            isEnabled: { !vm.knockSent(peerId: result.actorId) },
+                            text: { vm.knockSent(peerId: result.actorId) ? L.contacts.sent : L.contacts.knock }
+                        ) { Task { await vm.addContact(actorId: result.actorId) } }
+                        // The ward's entry gate: painted from the one shared answer
+                        // the knock asks again before it sends.
+                        .faunaPossible(vm.knockPossibility(peerId: result.actorId))
+                        .disabled(vm.knockSent(peerId: result.actorId))
                     }
+                    FaunaPossibilityReason(vm.knockPossibility(peerId: result.actorId))
                     .padding(.vertical, 2)
                     .tag(result.actorId)
                     // The ward's in-app ask (`family-safety.md` § Child-initiated
@@ -151,6 +164,7 @@ struct MacContactListView: View {
                                 .automationActivate(Ids.contactsAcceptButton) {
                                     Task { await vm.acceptKnock(peerId: knock.sender) }
                                 }
+                                .faunaPossible(vm.acceptPossibility())
 
                                 Button(L.common.dismiss) {
                                     Task { await vm.dismissKnock(peerId: knock.sender) }
@@ -271,15 +285,16 @@ struct MacContactListView: View {
                             .accessibilityIdentifier(Ids.contactRow)
                             // Presence anchor for the indexed contact row. Env-gated no-op.
                             .automationValue(Ids.contactRow, text: { shortId(hex: contact.peerId) })
-                            // Tap-through to the peer's profile (the canonical
-                            // per-user detail surface — profile.md § Relationship to
-                            // Contacts). The driver clicks the row by its full hex
-                            // actor_id (mirrors linux's row widget-name). (Real
-                            // mouse selection still drives the split-view detail
-                            // pane; converging that to the profile is a contacts
-                            // follow-on.)
+                            // The same activation a click runs: select the row,
+                            // and the detail column beside the roster (pushed
+                            // over it in a compact window) shows the peer's
+                            // Profile — the canonical per-user detail surface
+                            // (profile.md § Relationship to Contacts). The driver
+                            // clicks the row by its full hex actor_id (mirrors
+                            // linux's row widget-name).
                             .automationActivate(contact.peerId) {
-                                appState.openProfile(contact.peerId, home: contact.homeNestUrl)
+                                selectedPeerId = contact.peerId
+                                profileOpens += 1
                             }
                             // Outermost: every registration above — the row's own
                             // presence anchor included — records `contact-row[i]`,
@@ -291,6 +306,9 @@ struct MacContactListView: View {
             }
         }
         .listStyle(.sidebar)
+        // A click on a row selects it (ui/README.md § Text the person reads can be
+        // copied, rule 3): its labels stay controls.
+        .faunaActsOnClick()
         .frame(minWidth: 280)
         .overlay {
             if vm.isLoading {

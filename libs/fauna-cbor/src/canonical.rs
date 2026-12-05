@@ -323,3 +323,165 @@ fn key_strictly_greater(a: &[u8], b: &[u8]) -> bool {
         std::cmp::Ordering::Equal => a < b,
     }
 }
+
+/// The byte span of the value under the top-level text key `key` of the
+/// canonical dag-cbor map `bytes` — `Ok(None)` when the map has no such key.
+///
+/// The span is the value exactly as it sits in the buffer, never a
+/// re-encode: a signature made over a nested value's own canonical encoding
+/// verifies over this span, and a field the reader's types do not name stays
+/// inside it (canonical dag-cbor encodes a value the same alone and nested,
+/// so the author's encoding IS the span). The buffer is validated canonical
+/// first, so a duplicate or unsorted key is refused and the span is the one
+/// value of `key`.
+///
+/// **Precondition:** `bytes` was already accepted by
+/// [`crate::decode_strict`] — the canonical walk defers truncation to the
+/// decoder, so on a truncated buffer the span is not meaningful. Every
+/// caller decodes the record before it looks for the span.
+///
+/// # Errors
+/// A non-canonical buffer (as [`crate::decode_strict`] refuses it), a root
+/// that is not a map ([`DecodeError::SchemaMismatch`]), or a buffer that ends
+/// before the map does ([`DecodeError::NotValidCbor`]).
+pub fn map_value_span(
+    bytes: &[u8],
+    key: &str,
+) -> Result<Option<std::ops::Range<usize>>, DecodeError> {
+    validate_canonical(bytes)?;
+    let first = *bytes.first().ok_or(DecodeError::NotValidCbor)?;
+    if first >> 5 != 5 {
+        return Err(DecodeError::SchemaMismatch("root is not a map".into()));
+    }
+    let mut pos = 1usize;
+    let len = read_length_value(bytes, &mut pos, first & 0x1f)?.ok_or(DecodeError::NotValidCbor)?;
+    let wanted = encoded_text_key(key);
+    for _ in 0..len {
+        if pos >= bytes.len() {
+            return Err(DecodeError::NotValidCbor);
+        }
+        let key_start = pos;
+        walk_item(bytes, &mut pos, 1)?;
+        let key_end = pos;
+        if key_end >= bytes.len() {
+            return Err(DecodeError::NotValidCbor);
+        }
+        let value_start = pos;
+        walk_item(bytes, &mut pos, 1)?;
+        if bytes[key_start..key_end] == wanted[..] {
+            return Ok(Some(value_start..pos));
+        }
+    }
+    Ok(None)
+}
+
+/// The canonical encoding of the text string `key` (major type 3,
+/// shortest-form length) — what a map key reads as in the buffer.
+fn encoded_text_key(key: &str) -> Vec<u8> {
+    let len = key.len() as u64;
+    let mut out = Vec::with_capacity(key.len() + 9);
+    if len < 24 {
+        out.push(0x60 | len as u8);
+    } else if len < 0x100 {
+        out.extend_from_slice(&[0x78, len as u8]);
+    } else if len < 0x1_0000 {
+        out.push(0x79);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else if len < 0x1_0000_0000 {
+        out.push(0x7a);
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+    } else {
+        out.push(0x7b);
+        out.extend_from_slice(&len.to_be_bytes());
+    }
+    out.extend_from_slice(key.as_bytes());
+    out
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::map_value_span;
+    use crate::{DecodeError, Value, encode_canonical};
+    use std::collections::BTreeMap;
+
+    fn map(entries: Vec<(&str, Value)>) -> Value {
+        Value::Map(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect::<BTreeMap<_, _>>(),
+        )
+    }
+
+    /// The span of each key is exactly the value's own canonical encoding —
+    /// nested maps, byte strings, arrays and a long key included.
+    #[test]
+    fn the_span_is_the_value_as_encoded_alone() {
+        let nested = map(vec![
+            ("a", Value::Integer(1)),
+            ("bb", Value::List(vec![Value::Bool(true), Value::Null])),
+        ]);
+        let core = map(vec![
+            ("scope", Value::Bytes(vec![7; 40])),
+            ("nested", nested),
+            ("stamp", Value::Integer(1_700_000_000_000)),
+        ]);
+        let long_key = "k".repeat(300);
+        let root = map(vec![
+            ("core", core.clone()),
+            ("authorization", Value::Bytes(vec![1, 2, 3])),
+            ("signature", Value::Bytes(vec![9; 64])),
+            (long_key.as_str(), Value::String("x".into())),
+        ]);
+        let bytes = encode_canonical(&root).unwrap();
+        let span = map_value_span(&bytes, "core")
+            .unwrap()
+            .expect("core is present");
+        assert_eq!(bytes[span], encode_canonical(&core).unwrap()[..]);
+        let sig = map_value_span(&bytes, "signature").unwrap().unwrap();
+        assert_eq!(
+            bytes[sig],
+            encode_canonical(&Value::Bytes(vec![9; 64])).unwrap()[..]
+        );
+        let long = map_value_span(&bytes, &long_key).unwrap().unwrap();
+        assert_eq!(
+            bytes[long],
+            encode_canonical(&Value::String("x".into())).unwrap()[..]
+        );
+        // A nested key is not a top-level key.
+        assert_eq!(map_value_span(&bytes, "nested").unwrap(), None);
+    }
+
+    #[test]
+    fn a_missing_key_is_none() {
+        let bytes = encode_canonical(&map(vec![("a", Value::Integer(1))])).unwrap();
+        assert_eq!(map_value_span(&bytes, "core").unwrap(), None);
+        let empty = encode_canonical(&map(vec![])).unwrap();
+        assert_eq!(map_value_span(&empty, "core").unwrap(), None);
+    }
+
+    #[test]
+    fn a_root_that_is_not_a_map_is_refused() {
+        let list = encode_canonical(&Value::List(vec![Value::Integer(1)])).unwrap();
+        assert!(matches!(
+            map_value_span(&list, "core"),
+            Err(DecodeError::SchemaMismatch(_))
+        ));
+        assert!(matches!(
+            map_value_span(&[], "core"),
+            Err(DecodeError::NotValidCbor)
+        ));
+    }
+
+    /// A duplicate key is refused before any span is read, so a reader can
+    /// never be shown one `core` while the decoder honours another.
+    #[test]
+    fn a_duplicate_key_is_refused() {
+        // {"a": 1, "a": 2}
+        let dup = [0xa2, 0x61, b'a', 0x01, 0x61, b'a', 0x02];
+        assert!(matches!(
+            map_value_span(&dup, "a"),
+            Err(DecodeError::NotCanonical { .. })
+        ));
+    }
+}

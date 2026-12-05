@@ -1,0 +1,90 @@
+# The Microsoft Store's public install, read by machines outside the project.
+# Design: docs/goal/architecture/installers/store-review.md § The store legs,
+# *The install reading*.
+#
+# A GitHub-hosted Windows runner is a PC outside the project: it holds no Fauna
+# account, no Microsoft account of the app's private audience and no project
+# state. On one x64 and one arm64 runner this job installs a Microsoft-published
+# positive control and then Fauna by its Store ID from the winget `msstore`
+# source, with no account signed in, and reads each installed package back
+# (scripts/msstore-install-witness.py). Each leg prints one verdict line:
+# SERVING (installed, Store-signed, the build asked for, this arch), NOT-LISTED
+# (the listing does not serve that build to an anonymous machine: the state
+# before the public release) or INFRA (the control failed: this runner cannot
+# use the Store). A leg is green only on SERVING, so the run's conclusion is the
+# reading and its log says which of the other two a red leg was.
+#
+# Who dispatches it: the fleet's Microsoft Store period reader, once the public
+# catalogue lists the submitted build for both arches; or anyone, by hand.
+#
+# Trust: no secret, no Environment, a read-only token, and no action at all --
+# every step is `run:`, so this file pins nothing. The witness script is read
+# out of this workflow's own commit with git. Nothing here publishes.
+
+name: store-install-witness
+run-name: store install witness ${{ inputs.build }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: "The submitted package version (a.b.c.d), e.g. 0.1.7.0"
+        required: true
+        type: string
+      store_id:
+        description: "The Store ID to install (Fauna's by default)"
+        required: false
+        type: string
+        default: 9PLWNB0DJ0V7
+
+permissions:
+  contents: read
+
+env:
+  # The runner's Python writes stdout in cp1252; the witness prints non-ASCII.
+  PYTHONUTF8: "1"
+
+concurrency:
+  group: store-install-witness-${{ inputs.build }}
+  cancel-in-progress: false
+
+jobs:
+  install:
+    name: install (${{ matrix.arch }})
+    strategy:
+      # Each architecture reads on its own: a red on one says nothing about the
+      # other, and cancelling it hides the evidence.
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - name: Fetch the witness (this workflow's commit)
+        shell: pwsh
+        env:
+          REPO: ${{ github.server_url }}/${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git init -q witness
+          git -C witness fetch -q --depth 1 --filter=blob:none $env:REPO $env:SHA
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error::could not fetch $env:SHA"; exit 1 }
+          git -C witness show "FETCH_HEAD:scripts/msstore-install-witness.py" | Set-Content -Encoding utf8 witness.py
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error::the commit carries no witness script"; exit 1 }
+
+      - name: Install from the public listing and read it back
+        shell: pwsh
+        env:
+          BUILD: ${{ inputs.build }}
+          STORE_ID: ${{ inputs.store_id }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          python witness.py --build "$env:BUILD" --store-id "$env:STORE_ID" --arch "$env:ARCH" | Tee-Object -Variable out
+          $code = $LASTEXITCODE
+          $out | Select-String '^STORE-INSTALL ' | ForEach-Object { "$_" } | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          exit $code

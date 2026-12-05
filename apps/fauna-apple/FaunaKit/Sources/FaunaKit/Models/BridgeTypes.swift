@@ -47,6 +47,30 @@ public struct BridgeSetting: Codable, Identifiable {
     public let options: [BridgeSettingOption]?
 }
 
+/// A `select` setting's paint and commit, the shape tui and linux share: the
+/// control paints its options' LABELS whatever the wire type of their values,
+/// shows the label of the option carrying the current value, and a chosen label
+/// commits that option's own value — an integer stays an integer (the Bluesky
+/// card's `write_through`: 0/1/2 labelled Disabled/Auto/Manual,
+/// `bridges.md` § Cross-posting).
+extension BridgeSetting {
+    /// The labels the select paints, in option order.
+    public var selectLabels: [String] { (options ?? []).map(\.label) }
+
+    /// The label of the option whose value is the current value; a value no
+    /// option carries shows as itself when it is a string, else as nothing.
+    public var selectShownLabel: String {
+        (options ?? []).first { $0.value.sameWireValue(as: value) }?.label
+            ?? value.stringValue ?? ""
+    }
+
+    /// The wire value a chosen label commits: that option's own value; a choice
+    /// no label names is sent as the string it is.
+    public func selectWireValue(forLabel chosen: String) -> Any {
+        (options ?? []).first { $0.label == chosen }?.value.value ?? chosen
+    }
+}
+
 public struct BridgeSettingOption: Codable {
     public let value: AnyCodable
     public let label: String
@@ -130,4 +154,16 @@ public struct AnyCodable: Codable {
     public var boolValue: Bool? { value as? Bool }
     public var stringValue: String? { value as? String }
     public var intValue: Int? { value as? Int }
+
+    /// Whether two decoded values are the same JSON value (same type, same
+    /// value) — the select's "which option is current" test.
+    public func sameWireValue(as other: AnyCodable) -> Bool {
+        switch (value, other.value) {
+        case let (a as Bool, b as Bool): return a == b
+        case let (a as Int, b as Int): return a == b
+        case let (a as Double, b as Double): return a == b
+        case let (a as String, b as String): return a == b
+        default: return false
+        }
+    }
 }

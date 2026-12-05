@@ -24,11 +24,21 @@
   //     nest's URL, which would hand the user the still-sealed blob. The save
   //     itself is `#lib/mail-export-save` (§ Download flow step 5), and the
   //     Done summary then names the saved file, so the press is visible.
-  import { identity, reconnectTick } from '#lib/store';
+  import { connectionStatus, identity, reconnectTick } from '#lib/store';
   import { mailExportMachine, onPushEvent, staleSurfacesForPushKind } from '#lib/rpc';
-  import { isFailedExport } from '#lib/mail-export-failed';
-  import { sweepStaleExportArchives } from '#lib/mail-export-save';
-  import { ensureWasm, exportConfirmEstimate, exportFormatLabel, transferTiming, type ExportConfirmEstimate, type TransferTiming } from '#lib/wasm';
+    import { sweepStaleExportArchives } from '#lib/mail-export-save';
+  import {
+    ensureWasm,
+    exportConfirmEstimate,
+    exportFormatLabel,
+    transferTiming,
+    carveOutPossibility,
+    mailUsableUnbuilt,
+    type ExportConfirmEstimate,
+    type TransferTiming,
+  } from '#lib/wasm';
+  import { blockedReason, paintAnswer, refusal } from '#lib/mail-affordances';
+  import type { Possibility } from '#lib/possibility';
   import { byteSize, durationSecs } from '#lib/value-format';
   import { resolveLocalized } from '#lib/i18n/localized';
   import { onDestroy, onMount } from 'svelte';
@@ -138,8 +148,69 @@
     if (cancelArmTimer) clearTimeout(cancelArmTimer);
   });
 
+  // Download's answer. Its GET of `download_url` is an HTTP fetch, not a wire
+  // kind, so the offline gate's per-kind class cannot name it; it still needs a
+  // live nest, so it paints from the gate's carve-out answer
+  // (`fauna_protocol::offline_class::carve_out_affordance` over wasm) — the
+  // offline words and reason every other offline control uses
+  // (`mail-export.md` § Download flow; `ui/README.md` § Offer only what is
+  // possible, rule 6). `null` only while there is no snapshot to paint.
+  const downloadAnswer = $derived(snap ? carveOutPossibility($connectionStatus) : null);
+  const downloadPaint = $derived(paintAnswer(downloadAnswer));
+
+  // Next off Scope and the Start, from the machine's own answers (zero
+  // mailboxes, a malformed or inverted range — `mail-export.md` § Wizard
+  // steps); the date drafts are the snapshot's, since each keystroke
+  // dispatches. The press asks the same answer again. `gatedAnswer` reads
+  // `snap`, so each repaints on every snapshot.
+  const scopeNextPaint = $derived.by(() => paintAnswer(gatedAnswer('Next')));
+  const startPaint = $derived.by(() => paintAnswer(gatedAnswer('Start')));
+
+  // The progress step's run controls (`mail-export-pause-button`, `-resume-button`,
+  // `-cancel-button`) paint from the shared
+  // `MailExportSnapshot::run_control_possibility`, absent on a failed export
+  // (a record, not a run: Dismiss is then the one control). `snap` is read so
+  // it repaints on every snapshot; each press asks it again.
+  const runPaint = $derived.by(() => paintAnswer(gatedAnswer('Pause')));
+
+  /** The answer a gesture's control was painted from, asked again at the
+   *  press (rule 6); `null` for a gesture no answer gates. */
+  function gatedAnswer(action: unknown): Possibility | null {
+    if (!machine || !snap) return null;
+    if (action === 'Next' && snap.step === 'Scope') {
+      return machine.nextPossibility(snap.date_from, snap.date_to) as Possibility;
+    }
+    if (action === 'Start') return machine.startPossibility() as Possibility;
+    if (action === 'Pause' || action === 'Resume' || action === 'Cancel') {
+      return machine.runControlPossibility() as Possibility;
+    }
+    return null;
+  }
+
   async function dispatch(action: unknown): Promise<void> {
-    if (!machine) return;
+    if (!machine) {
+      // Rule 7: a gesture whose machine is missing refuses with the shared
+      // unbuilt reason on the page's `error-message`, never silently.
+      error = resolveLocalized(blockedReason(mailUsableUnbuilt()));
+      return;
+    }
+    if (action === 'Download') {
+      // The press asks the Download's answer again before the machine runs:
+      // offline it refuses with the reason, never a request failing mid-stream.
+      const verdict = refusal(carveOutPossibility($connectionStatus));
+      if (verdict.refused) {
+        if (verdict.reason) error = resolveLocalized(verdict.reason);
+        return;
+      }
+    }
+    const asked = gatedAnswer(action);
+    if (asked) {
+      const verdict = refusal(asked);
+      if (verdict.refused) {
+        if (verdict.reason) error = resolveLocalized(verdict.reason);
+        return;
+      }
+    }
     const shouldRun = action === 'Start' || action === 'Resume';
     if (shouldRun || action === 'Download') {
       // The handle names the archive's root directory and the saved file, and
@@ -186,6 +257,11 @@
   // Cancel is destructive (the partial blob is unlinked), so it asks first: the
   // first click arms, the second confirms (mail-export.md § Wizard steps).
   function onCancel(): void {
+    const verdict = refusal(gatedAnswer('Cancel'));
+    if (verdict.refused) {
+      if (verdict.reason) error = resolveLocalized(verdict.reason);
+      return;
+    }
     if (cancelArmTimer) clearTimeout(cancelArmTimer);
     cancelArmTimer = null;
     if (cancelArmed) {
@@ -356,8 +432,17 @@
         </label>
         <div class="nav">
           <button class="btn" data-testid={IDS.WIZARD_BACK_BUTTON} onclick={() => dispatch('Back')} disabled={busy}>{t.mail_export.back}</button>
-          <button class="btn primary" data-testid={IDS.WIZARD_NEXT_BUTTON} onclick={() => dispatch('Next')} disabled={busy}>{t.mail_export.next}</button>
+          <button
+            class="btn primary"
+            data-testid={IDS.WIZARD_NEXT_BUTTON}
+            onclick={() => dispatch('Next')}
+            disabled={busy || scopeNextPaint.disabled}
+            title={scopeNextPaint.reason ? resolveLocalized(scopeNextPaint.reason) : undefined}
+          >{t.mail_export.next}</button>
         </div>
+        {#if scopeNextPaint.reason}
+          <p class="muted small">{resolveLocalized(scopeNextPaint.reason)}</p>
+        {/if}
       </div>
     {/if}
 
@@ -374,10 +459,19 @@
         {/if}
         <div class="nav">
           <button class="btn" data-testid={IDS.WIZARD_BACK_BUTTON} onclick={() => dispatch('Back')} disabled={busy}>{t.mail_export.back}</button>
-          <button class="btn primary" data-testid={IDS.MAIL_EXPORT_START_BUTTON} onclick={() => dispatch('Start')} disabled={busy}>
+          <button
+            class="btn primary"
+            data-testid={IDS.MAIL_EXPORT_START_BUTTON}
+            onclick={() => dispatch('Start')}
+            disabled={busy || startPaint.disabled}
+            title={startPaint.reason ? resolveLocalized(startPaint.reason) : undefined}
+          >
             {t.mail_export.start_button}
           </button>
         </div>
+        {#if startPaint.reason}
+          <p class="muted small">{resolveLocalized(startPaint.reason)}</p>
+        {/if}
       </div>
     {/if}
 
@@ -403,13 +497,13 @@
           </div>
         {/if}
         <div class="nav">
-          {#if isFailedExport(snap.session_state)}
+          {#if !runPaint.shown}
             <!-- A failed export is a record: Dismiss is its one control. -->
             <button class="btn danger" data-testid={IDS.MAIL_EXPORT_DISCARD_BUTTON} onclick={() => dispatch('Discard')} disabled={busy}>{t.mail_export.dismiss_failed_button}</button>
           {:else}
-            <button class="btn" data-testid={IDS.MAIL_EXPORT_PAUSE_BUTTON} onclick={() => dispatch('Pause')}>{t.mail_export.pause_button}</button>
-            <button class="btn" data-testid={IDS.MAIL_EXPORT_RESUME_BUTTON} onclick={() => dispatch('Resume')}>{t.mail_export.resume_button}</button>
-            <button class="btn danger" class:armed={cancelArmed} data-testid={IDS.MAIL_EXPORT_CANCEL_BUTTON} onclick={onCancel}>
+            <button class="btn" data-testid={IDS.MAIL_EXPORT_PAUSE_BUTTON} disabled={runPaint.disabled} onclick={() => dispatch('Pause')}>{t.mail_export.pause_button}</button>
+            <button class="btn" data-testid={IDS.MAIL_EXPORT_RESUME_BUTTON} disabled={runPaint.disabled} onclick={() => dispatch('Resume')}>{t.mail_export.resume_button}</button>
+            <button class="btn danger" class:armed={cancelArmed} data-testid={IDS.MAIL_EXPORT_CANCEL_BUTTON} disabled={runPaint.disabled} onclick={onCancel}>
               {cancelArmed ? t.common.confirm_q : t.mail_export.cancel_button}
             </button>
           {/if}
@@ -428,7 +522,8 @@
           class="btn primary"
           data-testid={IDS.MAIL_EXPORT_DOWNLOAD_BUTTON}
           onclick={() => dispatch('Download')}
-          disabled={busy || !snap.download_url}
+          disabled={busy || !snap.download_url || downloadPaint.disabled}
+          title={downloadPaint.reason ? resolveLocalized(downloadPaint.reason) : undefined}
         >{t.mail_export.download_button}</button>
         <span class="muted small mono" data-testid={IDS.MAIL_EXPORT_DOWNLOAD_URL}>{snap.download_url}</span>
         <div class="nav">

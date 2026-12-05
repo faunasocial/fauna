@@ -273,7 +273,13 @@ swiftpm_debug := "-debug-info-format none -Xlinker -S -Xlinker -exported_symbol 
 slot_build_wide := if path_exists(justfile_directory() / "scripts/build-slot.py") == "true" { py + " scripts/build-slot.py --pool build --cores 4-8 --" } else { "" }
 slot_build_ffi := if path_exists(justfile_directory() / "scripts/build-slot.py") == "true" { py + " scripts/build-slot.py --pool build --disk-gb 16 --" } else { "" }
 slot_build_swift := if path_exists(justfile_directory() / "scripts/build-slot.py") == "true" { py + " scripts/build-slot.py --pool build --disk-gb 10 --" } else { "" }
-slot_build_swift_test := if path_exists(justfile_directory() / "scripts/build-slot.py") == "true" { py + " scripts/build-slot.py --pool build --disk-gb 8 --" } else { "" }
+slot_build_swift_test := if path_exists(justfile_directory() / "scripts/build-slot.py") == "true" { py + " scripts/build-slot.py --pool build --disk-gb 2 --" } else { "" }
+slot_build_ffi_check := if path_exists(justfile_directory() / "scripts/build-slot.py") == "true" { py + " scripts/build-slot.py --pool build --disk-gb 22 --" } else { "" }
+slot_build_prev_ios := if path_exists(justfile_directory() / "scripts/build-slot.py") == "true" { py + " scripts/build-slot.py --pool build --disk-gb 24 --" } else { "" }
+slot_build_ffi_host := if path_exists(justfile_directory() / "scripts/build-slot.py") == "true" { py + " scripts/build-slot.py --pool build --disk-gb 8 --" } else { "" }
+slot_build_bindgen := if path_exists(justfile_directory() / "scripts/build-slot.py") == "true" { py + " scripts/build-slot.py --pool build --disk-gb 1 --" } else { "" }
+slot_build_ffi_lib := if path_exists(justfile_directory() / "scripts/build-slot.py") == "true" { py + " scripts/build-slot.py --pool build --disk-gb 4 --" } else { "" }
+slot_build_go := if path_exists(justfile_directory() / "scripts/build-slot.py") == "true" { py + " scripts/build-slot.py --pool build --disk-gb 1 --" } else { "" }
 slot_build_crate := if path_exists(justfile_directory() / "scripts/build-slot.py") == "true" { py + " scripts/build-slot.py --pool build --disk-gb 5 --" } else { "" }
 slot_tier_1 :=if path_exists(justfile_directory() / "scripts/build-slot.py") == "true" { py + " scripts/build-slot.py --pool tier_1 --" } else { "" }
 slot_focus :=if path_exists(justfile_directory() / "scripts/build-slot.py") == "true" { if os() == "linux" { "" } else { py + " scripts/build-slot.py --pool focus --" } } else { "" }
@@ -317,6 +323,25 @@ msbuild_exe := if os() == "windows" { trim(`scripts/vs-install-path.cmd`) + "/MS
 # (measured 2026-10-28 — `scripts\\cargo-win.cmd` reached cmd as
 # `scriptscargo-win.cmd`), and the quotes hold in a `#!` body too.
 cargo := if os() == "windows" { "cmd //c 'scripts\\cargo-win.cmd'" } else { "cargo" }
+
+# The OS a cargo check is FOR, which is not always the host's: the Linux machine
+# type-checks the Windows target for the scarce machine (fleet-command.md § The
+# check tier, point 1) by exporting CARGO_BUILD_TARGET, which cargo reads in place
+# of `--target`. A recipe whose excludes follow the platform (test-compile-check,
+# feature-test-compile-check) reads `build_os`, never `os()`, so its crate set
+# follows the target it checks.
+build_os := if env("CARGO_BUILD_TARGET", "") =~ "-windows-" { "windows" } else { os() }
+
+# The triple the Linux machine type-checks the Windows target for. gnullvm, not
+# msvc: the msvc triples' C build scripts (ring, libsqlite3-sys, secp256k1-sys,
+# zstd-sys, wasmtime's fiber) need the MSVC C runtime and SDK headers, which
+# nothing on the Linux machine has, while llvm-mingw (its Windows gnullvm cross
+# toolchain, the one release.yml installs) compiles them for gnullvm; aarch64
+# is the scarce machine's own arch. The two select the same `cfg(windows)` arms in the workspace's own code (no member
+# branches on `target_env` for Windows); what differs (a dependency's msvc-only
+# arm, its C build under the MSVC headers, the linker) is the scarce machine's
+# residue (merge-gate-check-win.md § Merge-gate check (win), gate 1's lock-move arm).
+windows_check_target := "aarch64-pc-windows-gnullvm"
 
 # ── Per-out-dir wasm mutex ────────────────────────────────────────────────────
 # The 'build' pool above bounds LOAD, not OUTPUT DIRS: it is 2 slots wide, so two
@@ -1578,6 +1603,8 @@ docker-build: i18n-generate providers-generate
 
 # Run nest Docker container locally (https://localhost:3443, web app at /app/).
 # The nest's own :3000 binds container loopback; the SNI router's :443 fronts it.
+# Joins no core fence: the recipe ships in the public repository, where a user
+# runs their own nest and there is no fence (core-bound.md § Per-core tokens).
 docker-run: docker-build
     -docker rm -f fauna-nest-local 2>/dev/null
     docker run -d --name fauna-nest-local -p 3443:443 -p 8080:8080 -v fauna-nest-local-data:/data -e FAUNA_PORT=3000 fauna-nest:local
@@ -1767,6 +1794,25 @@ e2e-preflight *ARGS:
     if [ -n "$plan" ]; then export FAUNA_E2E_PLAN_ONLY=1; fi
     exec pytest "${args[@]}"
 
+# The e2e host check (e2e-warm-pass.md § The host check): collect the whole suite as
+# this machine's sweep would and red on any prebuild job this host cannot run — an
+# Apple job off macOS, a Windows job off Windows, the SPA off Linux
+# (tests/e2e-unified/helpers/prebuild_hosts.py). Collection only: no freshness probe,
+# nothing built, no slot taken. The merge-gate check's `e2e-host-check` gate on all
+# three machines. Extra args go to pytest (a narrower selection, `--app <set>`).
+#
+#   just e2e-host-check
+#   just e2e-host-check tests/e2e-unified/tests/platform/ios --app tui
+[positional-arguments]
+e2e-host-check *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export FAUNA_E2E_PREWARM_ONLY=1 FAUNA_E2E_PLAN_ONLY=1 FAUNA_E2E_HOST_CHECK=1
+    if [ "$#" -eq 0 ]; then
+        set -- tests/e2e-unified/tests --app sweep --include-independent
+    fi
+    exec pytest -p no:cacheprovider "$@"
+
 # Tier-filtered E2E runs (by mocking depth; see tests/e2e-unified/README.md).
 #   tier_1 = in-process Python, no driver, no nest
 #   tier_2 = real driver + at least one stub (fakes/, set_*_snapshot,
@@ -1803,8 +1849,15 @@ e2e-preflight *ARGS:
 # its own `build` slot. The recipe still NAMES NO FILES (directory + marker);
 # test_e2e_tier_1_test_recipe_names_no_files pins that, and
 # test_e2e_tier1_gate_is_a_bare_just_call_whose_recipe_self_slots pins the lane.
-e2e-tier-1-test *ARGS:
+#
+# The prerequisite line is its own recipe, `e2e-tier-1-prep`, so a run cut into
+# legs (`--run-record=<file> --resume --max-run-secs <s>`; the record is read by
+# scripts/tier1-run.py) pays the prep once, as a step of its own, and every leg
+# after it reads the freshness stamps as up to date.
+e2e-tier-1-prep:
     {{ if os() == "windows" { "just windows-ffi-test dev" } else { "just e2e-ffi release" } }}
+
+e2e-tier-1-test *ARGS: e2e-tier-1-prep
     {{slot_tier_1}} pytest tests/e2e-unified/tests/ --tier 1 -v {{ARGS}}
 
 e2e-tier-2-test *ARGS:
@@ -2050,6 +2103,10 @@ e2e-prev-build *ARGS:
         # must not run inside an outer `--pool build` wrap (build-slot.py refuses it, the
         # AB-BA deadlock of 2026-09-26). prev_build.py slots its own cargo steps instead.
         {{py}} tests/e2e-unified/helpers/prev_build.py --build {{ARGS}}
+    elif [[ " {{ARGS}} " == *" --client ios "* ]]; then
+        # The iOS leg writes 22.8 G (2026-11-16), over the 15 G a generic grant is charged:
+        # its own declaration (mac-disk-budget.md § Reserving disk by what a grant writes).
+        {{slot_build_prev_ios}} {{py}} tests/e2e-unified/helpers/prev_build.py --build {{ARGS}}
     else
         {{slot_build}} {{py}} tests/e2e-unified/helpers/prev_build.py --build {{ARGS}}
     fi
@@ -2189,11 +2246,16 @@ e2e-macos-photo-library-test *ARGS:
 # seconds the keychain's codesign dialog (only after a rebuild — "Always Allow")
 # and Photos access for "Fauna E2E Photos" ("Allow"). No nest, no pytest, no slot
 # queue, so nothing waits an unpredictable time before asking. Already granted, it
-# answers in seconds with no dialog. Needs `just mac-debug` first.
-# Usage: just mac-photos-e2e-grant
+# answers in seconds with no dialog. The macOS debug build it reads is made by a
+# SESSION (`just mac-debug` in a build slot), never by the person;
+# `--binary <path>` names it, `--preflight-only` checks readiness with no dialog.
+# It imports pytest and the macOS driver, so it runs on the e2e venv's interpreter,
+# resolved from the pytest shim as `org-tester-mint` does — never the bare uv
+# interpreter, which is stdlib-only and died at the helper's `import pytest`.
+# Usage: just mac-photos-e2e-grant [--binary <path>] [--preflight-only]
 [macos]
-mac-photos-e2e-grant:
-    {{py}} tests/e2e-unified/helpers/photo_library_grant.py
+mac-photos-e2e-grant *ARGS:
+    "$(sed -n '1s/^#!//p' "$(command -v pytest)")" tests/e2e-unified/helpers/photo_library_grant.py {{ARGS}}
 
 # The linux half of the shipped-client-artifact category: `install.sh` installs the
 # app into a private prefix under `build/`, and the driver then drives WHAT GOT INSTALLED
@@ -2242,12 +2304,16 @@ e2e-android-store-test *ARGS:
     pytest tests/e2e-unified/tests/artifact/test_android_store_install.py --client-artifact --app android -v {{ARGS}}
 
 # The iOS half: the app as TestFlight delivered it. The store driver
-# (`ios-store-driver`, an XCUITest runner bundle) opens TestFlight on the
-# physical device paired with this machine, presses Install, and drives the
-# installed app through the accessibility tree alone (feature-catalog.md
-# § Implementation status today, how the iOS store install is driven). Needs a
-# paired iPhone in Developer Mode with TestFlight signed in to a tester; skips
-# as environment otherwise. A simulator never counts: TestFlight installs only
+# (`ios-store-driver`, an XCUITest runner bundle) opens the external group's
+# TestFlight public link on the physical device paired with this machine (read
+# with the key as `ios-tester-link` reads it, or `E2E_IOS_TESTER_LINK`),
+# accepts the invitation, presses Install, and drives the installed app through
+# the accessibility tree alone (feature-catalog.md § Implementation status
+# today, how the iOS store install is driven). The run is recorded as the
+# external group's only when the internal group reads empty around it
+# (installers/ios.md § The channel, *The tester round*). Needs a paired iPhone
+# in Developer Mode with TestFlight signed in to an Apple Account in no internal
+# testing group; skips as environment otherwise. A simulator never counts: TestFlight installs only
 # on a device. Run `just ios-store-driver` first (the witness reads the
 # runner, never builds it). The sign-in leg needs no input: it signs in as the
 # apple-reviewer account on test.fauna.build from the staging box's kept
@@ -2277,8 +2343,8 @@ e2e-windows-store-test *ARGS:
 # Windows `windows-terminal` part, which ships the agent from `windows-services-
 # release` instead) and `release-macos.yml` (darwin) build the archive with this
 # recipe, one `target` per runner (empty = the host); then `assemble-archive.sh`.
-tui-release target="": i18n-generate providers-generate
-    CARGO_RESOLVER_FEATURE_UNIFICATION=selected {{slot_build}} {{cargo}} build --locked -p fauna-tui -p fauna-sync-agent -p fauna-cli-device --release {{ if target == "" { "" } else { "--target " + target } }}
+tui-release target="" profile="release": i18n-generate providers-generate
+    CARGO_RESOLVER_FEATURE_UNIFICATION=selected {{slot_build}} {{cargo}} build --locked -p fauna-tui -p fauna-sync-agent -p fauna-cli-device --profile {{profile}} {{ if target == "" { "" } else { "--target " + target } }}
 
 # Live, OPT-IN Hetzner provisioning e2e: provisions a REAL, PAID VPS through the
 # client onboarding path (real api.hetzner.cloud — server and DNS, a token each),
@@ -2443,7 +2509,8 @@ nest-test-hooks *ARGS:
         --test index_survives_nest_restart \
         --test owed_web_render_drained_at_boot \
         --test echo_round_trip \
-        --test conformance_custody_hosting_pump_client {{ARGS}}
+        --test conformance_custody_hosting_pump_client \
+        --test conformance_paged_manifest_two_engines {{ARGS}}
 
 # Clippy-check the off-by-default cargo features that a session's `cargo build` /
 # `cargo clippy --workspace` never compile, so they rot silently on `main`: `nostr`
@@ -2577,8 +2644,8 @@ test-compile-check:
         --exclude fauna-wasm-connected-apps \
         --exclude fauna-wasm-atproto-settings \
         --exclude fauna-wasm-launch \
-        {{ if os() == "linux" { "" } else { "--exclude fauna-linux --exclude ksni --exclude fauna-sandbox" } }} \
-        {{ if os() == "windows" { "" } else { "--exclude fauna-shellext-fixture" } }}
+        {{ if build_os == "linux" { "" } else { "--exclude fauna-linux --exclude ksni --exclude fauna-sandbox" } }} \
+        {{ if build_os == "windows" { "" } else { "--exclude fauna-shellext-fixture" } }}
 
 # Type-check the workspace's NON-default-feature TEST code — the half
 # `test-compile-check` above cannot see. That gate passes no `--features` at all,
@@ -2642,7 +2709,7 @@ feature-test-compile-check:
     CARGO_RESOLVER_FEATURE_UNIFICATION=selected cargo check --locked -p fauna-iroh --tests --features quic
     CARGO_RESOLVER_FEATURE_UNIFICATION=selected cargo check --locked -p fauna-labeler-catalog-machine --tests --features rpc-glue
     CARGO_RESOLVER_FEATURE_UNIFICATION=selected cargo check --locked -p fauna-launch-machine --tests --features test-helpers,test-observer
-    {{ if os() == "linux" { "CARGO_RESOLVER_FEATURE_UNIFICATION=selected cargo check --locked -p fauna-linux --tests --features live-secret-service" } else { "true" } }}
+    {{ if build_os == "linux" { "CARGO_RESOLVER_FEATURE_UNIFICATION=selected cargo check --locked -p fauna-linux --tests --features live-secret-service" } else { "true" } }}
     CARGO_RESOLVER_FEATURE_UNIFICATION=selected cargo check --locked -p fauna-mail --tests --features caldav-schedule,dmarc-report,dmarc-report-view,domain-rename,imap-client,imap-client-native,imap-client-tunnel,mail-export,multidomain,nest-segments,outbound-net,role-overrides,segments-codec,segments-receive,staged-envelope,tls-test-fixtures,tlsrpt-report
     CARGO_RESOLVER_FEATURE_UNIFICATION=selected cargo check --locked -p fauna-media-machine --tests --features rpc-glue
     CARGO_RESOLVER_FEATURE_UNIFICATION=selected cargo check --locked -p fauna-nest-http --tests --features launch-machine
@@ -2652,6 +2719,18 @@ feature-test-compile-check:
     CARGO_RESOLVER_FEATURE_UNIFICATION=selected cargo check --locked -p fauna-provisioning --tests --features atproto-seal,oauth-issuer
     CARGO_RESOLVER_FEATURE_UNIFICATION=selected cargo check --locked -p fauna-sync-agent --tests --features fuse-live,tier3-nest
     CARGO_RESOLVER_FEATURE_UNIFICATION=selected cargo check --locked -p fauna-sync-engine --tests --features account-runtime,engine-lifecycle,p2p-share
+
+# The two checks above for the WINDOWS target, run on the Linux machine: the
+# scarce machine's gates 1 and 5 until 2026-11-22, moved here because a
+# type-check neither links nor runs (fleet-command.md § The check tier, point 1;
+# merge-gate-check.md § Merge-gate check, the Windows-target gates).
+# CARGO_BUILD_TARGET is cargo's `--target`; `build_os` makes the recipes'
+# platform excludes follow it. Each body takes its own `build` slot.
+windows-target-test-compile-check:
+    CARGO_BUILD_TARGET={{windows_check_target}} just test-compile-check
+
+windows-target-feature-test-compile-check:
+    CARGO_BUILD_TARGET={{windows_check_target}} just feature-test-compile-check
 
 # RUN (not merely compile) fauna-linux's unit suite — the 280 tests that
 # `test-compile-check` only type-checks and `workspace-clippy-check` excludes
@@ -2794,6 +2873,11 @@ workspace-clippy-check:
         --exclude fauna-wasm-atproto-settings \
         --exclude fauna-wasm-launch \
         -- -D warnings
+    # fauna-linux's `e2e-agent` configuration (the one the e2e suite builds) is
+    # not in the default-feature pass above, so code gated on that feature —
+    # and its test targets — was linted by nothing until row 6443.
+    {{slot_build}} cargo clippy --locked -p fauna-linux --all-targets \
+        --features e2e-agent -- -D warnings
 
 # CHECK-tier, SCOPE-gated gate (merge-gate-check.md § Merge-gate check ->
 # "Fourteenth gate") — RUNS the in-crate test suite of every natively-buildable
@@ -3241,6 +3325,7 @@ nest-testhooks-check:
     cargo test --locked -p fauna-nest --test owed_web_render_drained_at_boot --features test-hooks
     cargo test --locked -p fauna-nest --test echo_round_trip --features test-hooks
     cargo test --locked -p fauna-nest --test conformance_custody_hosting_pump_client --features test-hooks
+    cargo test --locked -p fauna-nest --test conformance_paged_manifest_two_engines --features test-hooks
 
 # CHECK-tier gate (merge-gate-check.md § Merge-gate check) — RUNS the whole of
 # `bins/fauna-nest/tests/`: the 277 integration targets `nest-lib-test-check`
@@ -3353,7 +3438,8 @@ nest-integration-test-check:
 sync-agent-tier3-nest-check:
     {{slot_build}} cargo test --locked -p fauna-sync-agent --features tier3-nest \
         --test agent_process_tier3 --test same_nest_push_nudge \
-        --test cross_nest_agent_capstone --test agent_custody_rekey
+        --test cross_nest_agent_capstone --test agent_custody_rekey \
+        --test agent_pump_sigterm_tier3
 
 # The relay-endpoint driver (`bins/fauna-iroh-relay/examples/nat_probe.rs`): the
 # production peer-leg endpoint as a command-line program. `p2p-nat-probe` runs it
@@ -3398,6 +3484,27 @@ fuse-live-test-check:
     fi
     {{slot_build}} cargo test --locked -p fauna-sync-agent --features fuse-live --lib fuse_ -- --test-threads=2
     {{slot_build}} cargo test --locked -p fauna-sync-agent --features fuse-live,tier3-nest --test presence_root_tier3
+
+# The windows twin of `fuse-live-test-check` above, RUN: `fauna-sync-agent`'s
+# `cfapi_live_integration` module, real Cloud Files sync roots on temp dirs listed,
+# hydrated and changed from other processes (on-demand-files.md § On-Demand Files;
+# the module needs no feature on windows). The win merge-gate check runs it when its
+# link scope moved since its own last green (merge-gate-check-win.md § Merge-gate
+# check (win), the `cfapi-live-test-check` paragraph). One test at a time: a
+# reader-root test failed in one process beside other live tests on a loaded box and
+# passed alone (2026-11-17), and a gate red no commit made is worse than the serial
+# wall. A run that ran no test (a filter that matches nothing) is not a green.
+[windows]
+cfapi-live-test-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    log=$(mktemp)
+    trap 'rm -f "$log"' EXIT
+    {{slot_build}} bash -c "cmd //c \"scripts\\cargo-win.cmd test --locked -p fauna-sync-agent --lib -- cfapi_live_integration:: --test-threads=1\"" 2>&1 | tee "$log"
+    if ! grep -qE '^test result: ok\. [1-9][0-9]* passed' "$log"; then
+        echo "cfapi-live-test-check: no cfapi live test ran (no \`test result: ok. N passed\` with N > 0) — not a green" >&2
+        exit 1
+    fi
 
 # CHECK-tier, NIGHTLY-cadence gate (merge-gate-check.md § Merge-gate check) — the only
 # gate anywhere that RUNS fauna-nest's lib test suite. Every other gate on any path
@@ -3619,6 +3726,19 @@ e2e-pebble-dns01 *ARGS:
 e2e-pebble-http01 *ARGS:
     {{slot_build}} cargo test -p fauna-acme-http01 --test pebble_http01 -- --ignored {{ARGS}}
 
+# The shared certificate-test venue on the Linux dev VM (docs/goal/architecture/e2e-gated-seeds.md
+# § The ACME directory seed → *The shared venue*): one standing pebble + fake name
+# server every machine's `acme_pebble`-marked walks order from, published on
+# that VM's loopback and its private-network address only, ports 14400/14453 (off
+# the 14000 the two recipes above bind). `ensure [--quiet]` creates it, starts
+# it, or recreates it when the tree's hash label moved — quiet and fast when
+# current; the VM's SessionStart hook and the harness's reach check both call it.
+# `status` reports both containers and the reach of both addresses (exit 1 when
+# unhealthy). `down` removes it — for the session that changes the venue, never
+# a routine step. That VM only (the minting needs the e2e venv's `cryptography`).
+acme-venue VERB="status" *ARGS:
+    /home/user/.venvs/fauna/bin/python tests/e2e-unified/helpers/acme_venue.py {{VERB}} {{ARGS}}
+
 # Build Android debug APK (+ androidTest APK for instrumented tests)
 #
 # The Gradle step is freshness-gated OUTSIDE the build slot (build-system.md §
@@ -3639,7 +3759,7 @@ e2e-pebble-http01 *ARGS:
 # this recipe's own output/cache, never a build input.
 #
 # Depends on `android-ffi-test`, NOT `android-ffi`: the debug variant is what
-# the e2e harness drives, and its `src/debug` TestAgent calls the `*ForTest`
+# the e2e harness drives, and its `src/agent` TestAgent calls the `*ForTest`
 # UniFFI seams, which exist only in the test-flavored bindings (testing.md
 # § convention 15 — see `_android-ffi-flavor`).
 android-debug: android-ffi-test i18n-generate providers-generate
@@ -3652,6 +3772,42 @@ android-debug: android-ffi-test i18n-generate providers-generate
         --source apps/fauna-android \
         --exclude '*/build/*' --exclude '*/.gradle/*' \
         -- {{slot_build}} apps/fauna-android/gradlew -p apps/fauna-android assembleDebug assembleDebugAndroidTest
+
+# The drivable Fauna Kids build for `--app android-kids` (feature-catalog.md
+# § Cell semantics): the `kidsDebug` build type — `debug` under the kids
+# identity, `BuildConfig.KIDS = true`, the kids shell twin and the e2e agent,
+# over the `kids-safe,kids-floor,test-helpers` FFI (`android-ffi-kids-test`).
+# Never shipped: `android-kids` builds the store artifact, and
+# `android-kids-check` fences that one. `-PfaunaTestBuildType=kidsDebug` points
+# the instrumentation APK (the harness bridge) at this build type, which AGP
+# builds an androidTest APK for only when it is the `testBuildType`.
+android-kids-debug: android-ffi-kids-test i18n-generate providers-generate
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{py}} scripts/build-if-stale.py --label android-kids-debug \
+        --stamp apps/fauna-android/.gradle-kids-debug.stamp \
+        --target apps/fauna-android/app/build/outputs/apk/kidsDebug/app-kidsDebug.apk \
+        --target apps/fauna-android/app/build/outputs/apk/androidTest/kidsDebug/app-kidsDebug-androidTest.apk \
+        --source apps/fauna-android \
+        --exclude '*/build/*' --exclude '*/.gradle/*' \
+        -- {{slot_build}} apps/fauna-android/gradlew -p apps/fauna-android -PfaunaTestBuildType=kidsDebug assembleKidsDebug assembleKidsDebugAndroidTest
+
+# The drivable store-no-payments build — what `just e2e-store-listing-screenshots
+# --app android` drives (the shots come from the Play build). The `storeNoPaymentsDebug` build type —
+# `debug`'s plumbing with `storeNoPayments`'s render conditions and the e2e agent,
+# over the `store-safe,p2p-share,test-helpers` FFI
+# (`android-ffi-store-no-payments-test`). Never shipped: the Play upload is
+# `storeNoPayments` (`android-store-no-payments`), which no harness can drive.
+android-store-no-payments-debug: android-ffi-store-no-payments-test i18n-generate providers-generate
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{py}} scripts/build-if-stale.py --label android-store-no-payments-debug \
+        --stamp apps/fauna-android/.gradle-store-no-payments-debug.stamp \
+        --target apps/fauna-android/app/build/outputs/apk/storeNoPaymentsDebug/app-storeNoPaymentsDebug.apk \
+        --target apps/fauna-android/app/build/outputs/apk/androidTest/storeNoPaymentsDebug/app-storeNoPaymentsDebug-androidTest.apk \
+        --source apps/fauna-android \
+        --exclude '*/build/*' --exclude '*/.gradle/*' \
+        -- {{slot_build}} apps/fauna-android/gradlew -p apps/fauna-android -PfaunaTestBuildType=storeNoPaymentsDebug assembleStoreNoPaymentsDebug assembleStoreNoPaymentsDebugAndroidTest
 
 # The out-of-process store driver: a self-instrumenting UiAutomator test APK
 # that drives a Play-delivered install of the app through UiAutomation alone
@@ -3704,6 +3860,17 @@ ios-export-compliance *ARGS:
 [macos]
 ios-store-builds *ARGS:
     cat scripts/asc/common.swift scripts/asc/store-builds.swift | xcrun swift - {{ARGS}}
+
+# The TestFlight public link of the iOS app's external beta group, printed and
+# nothing else, for the session that writes the owner's ask to send it
+# (installers/store-review.md § The store legs, *The TestFlight tester round*).
+# Read through the same key; read-only. Its output goes into no tracked file.
+# Exit 5 = no external group with a link enabled exists (said on stderr);
+# other exit codes as `ios-export-compliance`.
+# Usage: just ios-tester-link
+[macos]
+ios-tester-link *ARGS:
+    @cat scripts/asc/common.swift scripts/asc/tester-link.swift | xcrun swift - {{ARGS}}
 
 # The iOS App Store build — and, with `upload`, the upload — as one command
 # (installers/ios.md § Upload mechanics; installers/store-review.md § The store
@@ -3852,7 +4019,7 @@ android-release: android-ffi i18n-generate providers-generate
 #
 # The strip check afterwards is convention 15's release-artifact half (testing.md
 # § Cross-app e2e conventions point 15) applied to android's shipping artifact:
-# the real `TestAgent` lives in `src/debug` and the shipping flavors compile the
+# the real `TestAgent` lives in `src/agent` (taken by `debug` and `kidsDebug` only) and the shipping flavors compile the
 # inert `src/noAgent` twin instead, so the bridge poll loop's own strings must be
 # absent from the bundle's dex. It greps the DEX, not the `.aab`: dex string
 # constants are deflate-compressed inside the archive, and a `strings` over the
@@ -3925,7 +4092,7 @@ _android-bundle variant:
         fi
     done
     if [ "$rc" -ne 0 ]; then
-        echo "  the src/debug TestAgent reached a shipping flavor; see testing.md convention 15" >&2
+        echo "  the src/agent TestAgent reached a shipping flavor; see testing.md convention 15" >&2
         exit 1
     fi
     echo "android-bundle: automation surface absent from the $VARIANT dex (4 markers checked)"
@@ -4083,7 +4250,7 @@ android-ffi profile="release": i18n-generate providers-generate
 # injection seams (`OnboardingMachine::set_*_for_test` / `call_machine_method`,
 # `ConversationsManager::install_mock_backends_for_test` / `inject_inbound_for_test`,
 # `LaunchMachine::set_phase_for_test`, …) and exports them over UniFFI. Consumed
-# by `android-debug`, whose `src/debug` TestAgent calls them.
+# by `android-debug`, whose `src/agent` TestAgent calls them.
 android-ffi-test: i18n-generate providers-generate
     @just _android-ffi-flavor debug test-helpers
 
@@ -4120,11 +4287,30 @@ android-ffi-store-no-payments profile="release": i18n-generate providers-generat
 # carries no feed, search, bridge, web-publishing, monetization or catalog
 # export at all; `kids-floor` compiles the four guardian categories at `block`
 # into every render face. Stages into `src/kids/`, the `kids` build type's own
-# source set, beside the hand-written twin under `src/kids/java/com/fauna/app/`
-# (which the bindgen's wipe never touches — it clears only `uniffi/` and
-# `com/fauna/ffi/`).
+# source set; the hand-written twin beside it lives in `src/kidsTwin/`, which
+# `kids` and the drivable `kidsDebug` both take.
 android-ffi-kids profile="release": i18n-generate providers-generate
     @just _android-ffi-flavor kids "kids-safe,kids-floor" all "{{profile}}"
+
+# The `--app android-kids` e2e's FFI — the kids flavor PLUS `test-helpers`
+# (feature-catalog.md § Cell semantics: the `android-kids` column is the kids
+# build product on android's venue). The android twin of
+# `apple-ffi-kids-test-sim`. Stages into `src/kidsDebug/`, the drivable
+# `kidsDebug` build type's own source set, whose agent (`src/agent/`) calls the
+# seams. A TEST artifact only: no shipping recipe takes it, and `android-kids`
+# keeps restaging the production kids flavor into `src/kids/`, the set
+# `android-kids-check` fences.
+android-ffi-kids-test: i18n-generate providers-generate
+    @just _android-ffi-flavor kidsDebug "kids-safe,kids-floor,test-helpers"
+
+# The Play listing screenshots' FFI — the store-no-payments flavor PLUS
+# `test-helpers`. Stages into `src/storeNoPaymentsDebug/`, the drivable
+# `storeNoPaymentsDebug` build type's own source set, whose agent (`src/agent/`)
+# calls the seams. A TEST artifact only: no shipping recipe takes it, and
+# `android-store-no-payments` keeps staging the production flavor into
+# `src/storeNoPayments/`.
+android-ffi-store-no-payments-test: i18n-generate providers-generate
+    @just _android-ffi-flavor storeNoPaymentsDebug "store-safe,p2p-share,test-helpers"
 
 # Shared implementation of the two flavors above. `buildtype` is a Gradle
 # buildType name (`release` | `debug`) AND the source-set the artifacts stage
@@ -4211,6 +4397,11 @@ _android-ffi-flavor buildtype features abis="all" profile="release":
     # `kids-safe` build without the floor is not a flavor anything ships.
     elif [ "$FEATURES" = "kids-safe,kids-floor" ]; then
         FEATURE_FLAGS="--no-default-features --features kids-safe,kids-floor,file-provider-host"
+    # The kids flavor plus the e2e seams — `android-ffi-kids-test`, the drivable
+    # `kidsDebug` build type's bindings. A TEST flavor: staged only under
+    # `src/kidsDebug/`, never into the shipped `kids` set.
+    elif [ "$FEATURES" = "kids-safe,kids-floor,test-helpers" ]; then
+        FEATURE_FLAGS="--no-default-features --features kids-safe,kids-floor,test-helpers,file-provider-host"
     elif [ -z "$FEATURES" ]; then
         FEATURE_FLAGS="--features file-provider-host"
     else
@@ -4460,7 +4651,7 @@ _android-ffi-bindgen target_dir stage_java stage_jni abis="all" profile_dir="rel
       *)
         if [ "$SEAMS" -eq 0 ]; then
             echo "ERROR: test-flavored Android bindings export NO e2e seams — the e2e" >&2
-            echo "       TestAgent (src/debug) will not compile. Did 'test-helpers'" >&2
+            echo "       TestAgent (src/agent) will not compile. Did 'test-helpers'" >&2
             echo "       drop off the android-ffi-test feature list?" >&2
             exit 1
         fi
@@ -4520,8 +4711,21 @@ _android-ffi-bindgen target_dir stage_java stage_jni abis="all" profile_dir="rel
       # is exactly release's, so it differs from `debug` by `test-helpers`
       # ALONE and takes the same sibling as release.
       */src/foss/*)      FLAVOR_FLAG=--production-tree; SIBLING="${STAGE_JAVA%/foss/java}/debug/java";    SIBLING_REFRESH="just android-ffi-test" ;;
+      # `kidsDebug` (`android-ffi-kids-test`, the drivable `--app android-kids`
+      # build) is a PARTIAL test flavor: the seams, minus every seam whose plane
+      # `kids-safe` excises. The test-tree floor names those seams, so it cannot
+      # hold, and no sibling differs from it by `test-helpers` alone over the same
+      # vintage the `debug` pair does — the apple recipe's partial-flavor skip
+      # (`_apple-ffi-flavor`). The full test flavor (`android-ffi-test`) holds the
+      # floor; the production kids tree (`android-ffi-kids`) holds the bar.
+      */src/kidsDebug/*) FLAVOR_FLAG=skip;              SIBLING="";                                       SIBLING_REFRESH="" ;;
       *)                 FLAVOR_FLAG=--test-tree;       SIBLING="${STAGE_JAVA%/debug/java}/release/java"; SIBLING_REFRESH="just android-ffi" ;;
     esac
+    if [ "$FLAVOR_FLAG" = skip ]; then
+        echo "flavor-diff seam witness: skipped for the partial test flavor staged in $STAGE_JAVA (the full test flavor holds the floor)"
+        echo "Android FFI built: $STAGE_JNI + Kotlin bindings in $STAGE_JAVA"
+        exit 0
+    fi
     ARGS=(--lang kotlin)
     for d in "${GEN_ARGS[@]}"; do ARGS+=("$FLAVOR_FLAG" "$d"); done
     SIBLING_ARGS=()
@@ -4671,6 +4875,26 @@ _android-host-ffi-stage-release:
         --language kotlin --out-dir apps/fauna-android/app/src/release/java/
     {{py}} scripts/kotlin-checksum-width.py apps/fauna-android/app/src/release/java/
 
+# The storeSafe variant's Kotlin bindings (src/storeSafe/java), generated from a
+# HOST `fauna-ffi` built with the flavor's features (`android-ffi-store-safe` →
+# `_android-ffi-flavor storeSafe store-safe` → `--no-default-features --features
+# store-safe,file-provider-host`): the payments-excised face, so a `src/test/`
+# reference to `FfiPaymentsClient` fails to resolve here exactly as it does in
+# the store build. Writes no jniLibs: nothing here packages or runs a build.
+_android-host-ffi-stage-store-safe:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{slot_build_body}}
+    export CARGO_RESOLVER_FEATURE_UNIFICATION=selected
+    TARGET_DIR="${CARGO_TARGET_DIR:-$(cargo metadata --format-version 1 --no-deps 2>/dev/null | {{py}} -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])' 2>/dev/null || echo target)}"
+    cargo build -p fauna-ffi --no-default-features --features store-safe,file-provider-host
+    rm -rf apps/fauna-android/app/src/storeSafe/java/uniffi \
+           apps/fauna-android/app/src/storeSafe/java/com/fauna/ffi
+    cargo run -p fauna-ffi --bin uniffi-bindgen generate \
+        --library "$TARGET_DIR/debug/libfauna_ffi.so" \
+        --language kotlin --out-dir apps/fauna-android/app/src/storeSafe/java/
+    {{py}} scripts/kotlin-checksum-width.py apps/fauna-android/app/src/storeSafe/java/
+
 _android-host-test-impl *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -4679,8 +4903,8 @@ _android-host-test-impl *ARGS:
     just _android-host-ffi-stage
     {{slot_build}} apps/fauna-android/gradlew -p apps/fauna-android :app:testDebugUnitTest {{ARGS}}
 
-# Compile-only gate for android's `src/test/` source set, for BOTH variants: `src/test/` is compiled by debug and release
-# alike, so a unit test there that calls debug-only code (`src/debug/`'s
+# Compile-only gate for android's `src/test/` source set, for THREE variants (debug, release, storeSafe): `src/test/` is
+# compiled by every variant alike, so a unit test there that calls debug-only code (`src/debug/`'s
 # TestAgent) passes the debug compile and breaks `testReleaseUnitTest`, which a
 # Gradle bump round's release pass runs — such a
 # test belongs in `src/testDebug/`. The android sibling of `windows-cs-test-compile`
@@ -4689,7 +4913,14 @@ _android-host-test-impl *ARGS:
 # catches exactly the class this gate exists for: a UniFFI record field-add
 # breaking the Kotlin construction sites in `src/test/` silently, since
 # nothing else on any merge path compiles that source set
-# (`android-store-safe-check` builds only `src/main + src/release`).
+# (`android-store-safe-check` builds only `src/main + src/release`). The
+# storeSafe pass catches the payments-excised class: a `src/test/` reference to
+# `FfiPaymentsClient` (absent from the store-safe bindings) belongs in
+# `src/testDebug/`. The kids
+# variant is excluded by design: it never takes `src/noKids`, so `src/test/`
+# cannot compile against it, and the bump round's Kids pass resolves the kids
+# unit-test classpaths without compiling them (dependency-bump-report.md, the
+# Gradle step; scripts/_bump_steps.py GRADLE_UNIT_TESTS_RESOLVED_ONLY).
 # Compile-only per commit, not `testDebugUnitTest`: a run costs ~6 min warm on
 # a scope that fires on nearly every pass. The run is `android-host-test-check`
 # below, once a day.
@@ -4701,15 +4932,17 @@ _android-unit-test-compile-check-impl:
     set -euo pipefail
     export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-arm64
     export ANDROID_HOME="$HOME/android-sdk"
-    # Release bindings first, debug last: both stages write the one host
-    # `libfauna_ffi.so`, and `android-host-test` expects the debug-featured one.
+    # Release and storeSafe bindings first, debug last: all stages write the one
+    # host `libfauna_ffi.so`, and `android-host-test` expects the debug-featured one.
     just _android-host-ffi-stage-release
+    just _android-host-ffi-stage-store-safe
     just _android-host-ffi-stage
     # One variant per invocation: together, `org.gradle.parallel` compiles both
     # variants' main sources at once in the one Kotlin daemon and overruns its
     # 3g heap (measured 2026-11-13: OutOfMemoryError in both compileXKotlin).
     {{slot_build}} apps/fauna-android/gradlew -p apps/fauna-android :app:compileDebugUnitTestKotlin
     {{slot_build}} apps/fauna-android/gradlew -p apps/fauna-android :app:compileReleaseUnitTestKotlin
+    {{slot_build}} apps/fauna-android/gradlew -p apps/fauna-android :app:compileStoreSafeUnitTestKotlin
 
 # The android FFI seam-diff PAIR check, on a host-target pair — the merge-gate
 # check's stand-in for the pair `_android-ffi-bindgen` runs only on a release
@@ -4875,6 +5108,15 @@ apple-ffi-kids profile="release": i18n-generate providers-generate
 # recipe rebuilds the production kids flavor into the one staging slot itself.
 apple-ffi-kids-test-sim profile="release": i18n-generate providers-generate
     @just _apple-ffi-flavor "kids-safe,kids-floor,test-helpers" sim "{{profile}}"
+
+# The store-listing screenshots' FFI on iOS — the store-safe flavor PLUS
+# `test-helpers`, the simulator slice set. conftest routes a `--store-listing`
+# run's `ios` build here (`_ios_build_variant`) and compiles the app under the
+# store excisions over it, so a listing shot is taken from the store-safe build. A TEST artifact only:
+# the store-safe arm of `_apple-ffi-build-impl` spells the features through
+# `$FEATURES`, so no production line carries the seam feature's name.
+apple-ffi-store-safe-test-sim profile="release": i18n-generate providers-generate
+    @just _apple-ffi-flavor "store-safe,test-helpers" sim "{{profile}}"
 
 # store-no-payments full FFI — the second store flavor's apple xcframework
 # (`dynamic-features.md` § The App-Store escape hatch → *The store flavors*):
@@ -5558,6 +5800,24 @@ _apple-ffi-host-flavor config features profile="":
     # exactly like a config switch always was (the marker comparison below is
     # unchanged — `$FLAVOR:$FEATURES`, testing.md § convention 15).
     FLAVOR="host-$PROFILE"
+    # THE DEBUG LINK SHAPE (owner-ruled 2026-11-16):
+    # the dev-profile production and test-helpers flavours — what `swift test`,
+    # `mac-debug` and so the macOS e2e driver link — stage the FFI as a DYLIB, so
+    # each debug product is ~0.11 G instead of carrying its own 0.69 G static
+    # copy. store-safe, kids and every release/dist flavour stay static: what
+    # ships never changes. The dylib's install name is its absolute path in this
+    # flavour's own $ARTIFACTS (`dylib/`), which survives every flavour switch, so
+    # no product needs an rpath and a binary copied elsewhere (the e2e driver's
+    # photo-library bundle) still finds it. FAUNA_APPLE_FFI_DEBUG_LINK=static
+    # restores the static link for the one run that must exercise it — the mac
+    # merge-gate check's daily static-link e2e (mac-disk-budget.md § What
+    # `swift test` writes → *The FFI as a dylib in debug*).
+    LINK=static
+    if [ "$PROFILE" = dev ] && { [ -z "$FEATURES" ] || [ "$FEATURES" = test-helpers ]; } \
+       && [ "${FAUNA_APPLE_FFI_DEBUG_LINK:-dylib}" != static ]; then
+        LINK=dylib
+        FLAVOR="host-$PROFILE-dylib"
+    fi
     # Only the macOS slice is built, so only its deployment-min matters (must match
     # Package.swift's `platforms:` macOS min — see `apple-ffi` for the full why).
     export MACOSX_DEPLOYMENT_TARGET=15.0
@@ -5609,8 +5869,14 @@ _apple-ffi-host-flavor config features profile="":
     # cargo stamp is no longer dropped here: the .a and its stamp live under
     # $ARTIFACTS, per flavor, so a fresh-reading stamp vouches for exactly this
     # flavor's .a, and the drop only bought a slotted cargo no-op per switch.
-    STASH="$ARTIFACTS/staged"
-    BINDGEN_STAMP="$ARTIFACTS/apple-ffi-host-bindgen.stamp"
+    # The link shape keys its own stash and bindgen stamp: the two shapes stage
+    # different xcframeworks from the same .a, and one shape's newer bindgen
+    # must not void the other's stash.
+    case "$LINK" in
+        dylib) STASH="$ARTIFACTS/staged-dylib" ;;
+        *)     STASH="$ARTIFACTS/staged" ;;
+    esac
+    BINDGEN_STAMP="$ARTIFACTS/apple-ffi-host-bindgen-$LINK.stamp"
     [ "$(cat apps/fauna-apple/.ffi-flavor 2>/dev/null)" = "$FLAVOR:$FEATURES" ] || {
         # The full flavor's fast-path stamp goes WITH the framework it vouches
         # for, here and not only at the end: a step below that fails (a refused
@@ -5631,6 +5897,16 @@ _apple-ffi-host-flavor config features profile="":
         else
             rm -rf apps/fauna-apple/FaunaFFI.xcframework
         fi
+        # A flavor switch swaps `FaunaFFIFFI.h` and the generated `FaunaFFI.swift`
+        # under the SwiftPM scratch `apps/fauna-apple/.build/out`, whose explicit
+        # module cache still holds `FaunaFFIFFI-*.pcm` built from the PREVIOUS
+        # flavor's header: the next `swift build` then fails with "file
+        # 'FaunaFFIFFI.h' has been modified since the module file ... was built"
+        # and hundreds of `cannot find 'uniffi_fauna_ffi_fn_func_...'` errors
+        # (`apple-store-safe-check` and `apple-kids-typecheck` switch flavors
+        # inside one run). Drop the cache here, on every switch,
+        # restored or rebuilt; SwiftPM re-derives it from the new header.
+        rm -rf apps/fauna-apple/.build/out/Intermediates.noindex/SwiftExplicitPrecompiledModules
     }
     # `file-provider-host` is default-OFF (Cargo.toml's feature comment has the
     # rationale) and rides both flavors — FaunaKit's FileProviderHost.swift
@@ -5652,7 +5928,7 @@ _apple-ffi-host-flavor config features profile="":
         --source libs ${VENDOR_SOURCE:-} --source Cargo.lock --source rust-toolchain.toml \
         --source .cargo/config.toml \
         --exclude '*/pkg/*' --exclude '*/pkg-test/*' --exclude 'libs/fauna-mail-go/*' \
-        -- {{slot_build_crate}} cargo build --locked -p fauna-ffi --profile "$PROFILE" "${FEATURE_ARGS[@]}" \
+        -- {{slot_build_ffi_host}} cargo build --locked -p fauna-ffi --profile "$PROFILE" "${FEATURE_ARGS[@]}" \
            -Z unstable-options --artifact-dir "$ARTIFACTS"
     # Same .a-staleness gate as `apple-ffi`: the darwin .a is the precise signal —
     # regen bindings + xcframework iff it changed, else skip bindgen. Same
@@ -5663,12 +5939,31 @@ _apple-ffi-host-flavor config features profile="":
     # encodes both discriminators the label does ($CONFIG via $PROFILE_DIR,
     # $FEATURES directly), so the stamp needs no separate keying — it lives
     # beside `$CARGO_STAMP` above, same directory, same reasoning.
-    {{py}} scripts/build-if-stale.py --label "apple-ffi-host-$PROFILE-${FEATURES:-production}" \
+    # The dylib shape's link copy: a clone of cargo's dylib (never cargo's own
+    # file, which may be a hard link into deps/), its install name set to its
+    # absolute path and re-signed ad hoc (install_name_tool voids the linker's
+    # signature, and an unsigned arm64 dylib is killed at load). Re-made only
+    # when cargo wrote a newer dylib, or the checkout moved.
+    XCF_LIB="$SLICE"
+    if [ "$LINK" = dylib ]; then
+        XCF_LIB="$ARTIFACTS/dylib/libfauna_ffi.dylib"
+        XCF_LIB_ABS="$(pwd)/$XCF_LIB"
+        if [ ! -f "$XCF_LIB" ] || [ "$ARTIFACTS/libfauna_ffi.dylib" -nt "$XCF_LIB" ] || \
+           [ "$(otool -D "$XCF_LIB" 2>/dev/null | tail -n 1)" != "$XCF_LIB_ABS" ]; then
+            mkdir -p "$ARTIFACTS/dylib"
+            rm -f "$XCF_LIB.tmp"
+            cp -c "$ARTIFACTS/libfauna_ffi.dylib" "$XCF_LIB.tmp"
+            install_name_tool -id "$XCF_LIB_ABS" "$XCF_LIB.tmp"
+            codesign --force --sign - "$XCF_LIB.tmp"
+            mv "$XCF_LIB.tmp" "$XCF_LIB"
+        fi
+    fi
+    {{py}} scripts/build-if-stale.py --label "apple-ffi-host-$PROFILE-${FEATURES:-production}-$LINK" \
         --stamp "$BINDGEN_STAMP" \
         --target apps/fauna-apple/FaunaFFI.xcframework \
         --target apps/fauna-apple/FaunaFFISwift/Sources/FaunaFFI.swift \
-        --source "$SLICE" \
-        -- just _apple-ffi-bindgen "$FEATURES" "--profile $PROFILE ${FEATURE_ARGS[*]}" "$SLICE" "$SLICE"
+        --source "$SLICE" --source "$XCF_LIB" \
+        -- just _apple-ffi-bindgen "$FEATURES" "--profile $PROFILE ${FEATURE_ARGS[*]}" "$SLICE" "$XCF_LIB"
     # Re-stash whenever the gate above produced a newer generation than the
     # stash holds (see the flavor guard). Clones (`cp -c`), so it costs no disk
     # until a later bindgen replaces the staged files; non-fatal — without a
@@ -5685,6 +5980,10 @@ _apple-ffi-host-flavor config features profile="":
         ) || { rm -rf "$STASH.tmp" "$STASH"; echo "apple-ffi-host: stash failed (non-fatal) — the next flavor switch rebuilds"; }
     fi
     echo "$FLAVOR:$FEATURES" > apps/fauna-apple/.ffi-flavor
+    # The link shape, for `mac-debug`'s gate: written only when it changes, so
+    # its mtime moves exactly when the products must relink (`.ffi-flavor` is
+    # rewritten every call and is excluded there; this file is not).
+    [ "$(cat apps/fauna-apple/.ffi-link 2>/dev/null)" = "$LINK" ] || echo "$LINK" > apps/fauna-apple/.ffi-link
     # This path never populates the cross-checkout release cache; clear the release
     # fast-path stamp so a later `apple-ffi` rebuilds/restores its full release
     # artifact rather than fast-pathing against a host artifact.
@@ -5727,7 +6026,7 @@ _apple-ffi-bindgen features cargo_args bindgen_lib +slices:
     # `apple-ffi-host-test debug` tree (build-target-layout-macos.md § Host-only
     # debug FFI → *The cargo shapes*). Same resolution as the caller's build:
     # both export CARGO_RESOLVER_FEATURE_UNIFICATION=selected.
-    {{slot_build}} cargo run --locked -p fauna-ffi {{cargo_args}} --bin uniffi-bindgen generate \
+    {{slot_build_bindgen}} cargo run --locked -p fauna-ffi {{cargo_args}} --bin uniffi-bindgen generate \
         --library {{bindgen_lib}} \
         --language swift --out-dir apps/fauna-apple/generated/
     # Remove old XCFramework if present
@@ -5795,8 +6094,10 @@ _apple-ffi-bindgen features cargo_args bindgen_lib +slices:
     # it is every bit as shippable as production — an `[ -z "$FEATURES" ]` test
     # would have exempted the one artifact an App Store review actually receives.
     # A TEST flavor is one carrying `test-helpers` as a MEMBER — `test-helpers`
-    # itself, or the kids e2e's `kids-safe,kids-floor,test-helpers`
-    # (`apple-ffi-kids-test-sim`); no shipping recipe passes that member (the
+    # itself, the kids e2e's `kids-safe,kids-floor,test-helpers`
+    # (`apple-ffi-kids-test-sim`) or the store-listing e2e's
+    # `store-safe,test-helpers` (`apple-ffi-store-safe-test-sim`); no shipping
+    # recipe passes that member (the
     # production/store/kids recipes are pinned seam-free).
     if [[ ",$FEATURES," != *",test-helpers,"* ]]; then
         LEAKED=$(grep -rlE '\bfunc [A-Za-z0-9_]*ForTest\(' apps/fauna-apple/generated/ || true)
@@ -5828,7 +6129,8 @@ _apple-ffi-bindgen features cargo_args bindgen_lib +slices:
     # of `test-helpers` (windows' `_windows-ffi-bindgen` shape), never `-z` —
     # `store-safe` and the kids flavor are shippable and take the PRODUCTION
     # arm, same as empty FEATURES. The full test flavor takes the test arm. The
-    # kids e2e's `kids-safe,kids-floor,test-helpers` takes NEITHER: it is a test
+    # kids e2e's `kids-safe,kids-floor,test-helpers` (and the store-listing
+    # e2e's `store-safe,test-helpers`) takes NEITHER: it is a test
     # artifact (the production asserts do not apply), and its tree lacks, by
     # design, the seams of the planes the kids flavor excises (offline share,
     # delegation…), so the test arm's floor-presence assert would fail on a
@@ -5855,7 +6157,8 @@ _apple-ffi-bindgen features cargo_args bindgen_lib +slices:
 #      iOS-simulator build. Fauna-iOS/ uses iOS-only SwiftUI/UIKit API but the
 #      shims in FaunaKit/Utilities/CrossPlatformUI.swift make it typecheck for
 #      macOS; the iOS app never *runs* there. (Real iOS build: `xcodebuild
-#      -scheme FaunaiOS`; macOS app: `just mac-debug`.)
+#      -project apps/fauna-apple/Fauna.xcodeproj -scheme Fauna-iOS`; macOS
+#      app: `just mac-debug`.)
 #
 # Takes the TEST FFI flavor: `swift test` and the FaunaiOS typecheck build Swift
 # in DEBUG, so `#if DEBUG` compiles FaunaKit's TestAgent / in-process automation
@@ -5902,6 +6205,8 @@ _swift-test-impl:
 # host flavor's stash, mtimes kept) does not. Without them a warm re-check took a
 # `build` slot to prove nothing changed, which kept macOS out of the e2e warm
 # pass (build-slot-pool.md § Cross-pool acquisition order → the warm pass).
+# `.ffi-link` stays a source on purpose: the host flavour rewrites it only when
+# the debug link shape changes (dylib ↔ static), which relinks the app.
 mac-debug: (apple-ffi-host-test "debug")
     #!/usr/bin/env bash
     set -euo pipefail
@@ -5915,6 +6220,43 @@ mac-debug: (apple-ffi-host-test "debug")
         --exclude 'apps/fauna-apple/FaunaFFI.xcframework/*' --exclude 'apps/fauna-apple/generated/*' \
         --exclude '*/xcuserdata/*' --exclude 'apps/fauna-apple/.swiftpm/xcode/*' \
         -- {{slot_build}} swift build {{swiftpm_debug}} --package-path apps/fauna-apple --product FaunaMacOS
+
+# The debug app with the FFI linked STATICALLY, the way every release links it —
+# the one build that still exercises the shipped linkage now that `mac-debug`
+# links the FFI as a dylib (owner-ruled 2026-11-16,
+# option (b+)). For the mac merge-gate check's daily static-link e2e, which also
+# exports FAUNA_APPLE_FFI_DEBUG_LINK=static around the one macOS e2e test it runs
+# so the fixture's own `just mac-debug` keeps this shape. The next plain
+# `mac-debug` relinks back to the dylib (the `.ffi-link` source).
+[macos]
+mac-debug-static:
+    FAUNA_APPLE_FFI_DEBUG_LINK=static just mac-debug
+
+# Gate 10 of the mac merge-gate check — the daily run-time half of the (b+)
+# ruling's mitigation (scripts/merge-gate-check-mac.sh, STATIC_E2E_GATE;
+# merge-gate-check-mac.md, the gate 10 paragraph; mac-disk-budget.md § What
+# `swift test` writes → *The FFI as a dylib in debug*). Links the debug app
+# STATICALLY, proves the link took (otool names no libfauna_ffi dylib — else the
+# run would witness the dylib shape and read green), then runs ONE cheap macOS
+# e2e test against that build with the variable still exported, so the
+# fixture's own `just mac-debug` keeps the static shape. One test, never more:
+# every extra static debug product gives back the disk the dylib saved. The
+# test self-slots at collection and `mac-debug` takes its own `build` slot, so
+# the recipe takes none (an outer hold would be the AB-BA deadlock).
+[macos]
+mac-static-link-e2e-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export FAUNA_APPLE_FFI_DEBUG_LINK=static
+    just mac-debug-static
+    BIN="$(swift build --package-path apps/fauna-apple --product FaunaMacOS --show-bin-path)/FaunaMacOS"
+    LINKS="$(otool -L "$BIN")"
+    if grep -F libfauna_ffi <<<"$LINKS"; then
+        echo "mac-static-link-e2e-check: RED — $BIN links libfauna_ffi as a dylib: FAUNA_APPLE_FFI_DEBUG_LINK=static did not reach apple-ffi-host" >&2
+        exit 1
+    fi
+    echo "mac-static-link-e2e-check: $BIN carries the FFI statically (otool -L names no libfauna_ffi)"
+    pytest 'tests/e2e-unified/tests/test_navigation.py::TestPageLoads::test_page_loads[macos-settings]' --app macos -v
 
 # apple-swift-build-check — the mac merge-gate check's one gate (scripts/
 # merge-gate-check-mac.sh; merge-gate-check-mac.md § Merge-gate check (mac)): compile
@@ -6306,7 +6648,7 @@ mac-tui-archive suffix dir:
     DIR="{{dir}}"
     NAME="fauna-tui-{{suffix}}"
     for f in fauna-tui fauna-sync-agent fauna-cli install.sh LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES; do
-        [ -f "$DIR/$f" ] || { echo "$DIR/$f not found — stage the archive with apps/fauna-tui/packaging/assemble-archive.sh first" >&2; exit 1; }
+        [ -f "$DIR/$f" ] || { echo "$DIR/$f not found — stage the archive with installer/assemble-archive.sh --payload tui first" >&2; exit 1; }
     done
     mkdir -p build
     STAGE="build/$NAME"
@@ -6936,7 +7278,7 @@ mail-bridge-ffi profile="release":
         --target "$LIB" \
         --source libs ${VENDOR_SOURCE:-} --source Cargo.lock --source rust-toolchain.toml \
         --exclude '*/pkg/*' --exclude '*/pkg-test/*' --exclude 'libs/fauna-mail-go/*' \
-        -- {{slot_build}} bash -c 'cargo build --locked -p fauna-ffi --profile {{profile}} --no-default-features --features labeler && cp "$CARGO_LIB" "$LIB.$$.tmp" && mv -f "$LIB.$$.tmp" "$LIB"'
+        -- {{slot_build_ffi_lib}} bash -c 'cargo build --locked -p fauna-ffi --profile {{profile}} --no-default-features --features labeler && cp "$CARGO_LIB" "$LIB.$$.tmp" && mv -f "$LIB.$$.tmp" "$LIB"'
     # The cdylib's install name is `@rpath/…` (libs/fauna-ffi-cdylib/build.rs),
     # so every cgo binary linked against it loads its own checkout's copy; a
     # path into another checkout here is a cached link from before that rule.
@@ -7052,7 +7394,7 @@ mail-bridge-ffi-e2e: mail-bridge-ffi
         --target "$LIB" \
         --source libs ${VENDOR_SOURCE:-} --source Cargo.lock --source rust-toolchain.toml \
         --exclude '*/pkg/*' --exclude '*/pkg-test/*' --exclude 'libs/fauna-mail-go/*' \
-        -- {{slot_build}} bash -c 'cargo build --locked -p fauna-ffi --profile release --no-default-features --features labeler,mail-bridge-e2e && cp "$CARGO_LIB" "$LIB.$$.tmp" && mv -f "$LIB.$$.tmp" "$LIB"'
+        -- {{slot_build_ffi_lib}} bash -c 'cargo build --locked -p fauna-ffi --profile release --no-default-features --features labeler,mail-bridge-e2e && cp "$CARGO_LIB" "$LIB.$$.tmp" && mv -f "$LIB.$$.tmp" "$LIB"'
     {{py}} scripts/check_linked_paths.py --root "$TARGET_DIR" "$LIB"
 
 # Build the Go mail-bridge binary (depends on FFI bindings).
@@ -7173,7 +7515,7 @@ e2e-ffi profile="release":
         --target "$LIB" \
         --source libs ${VENDOR_SOURCE:-} --source Cargo.lock --source rust-toolchain.toml \
         --exclude '*/pkg/*' --exclude '*/pkg-test/*' --exclude 'libs/fauna-mail-go/*' \
-        -- {{slot_build}} bash -c 'cargo build --locked -p fauna-ffi --no-default-features --features labeler,e2e-harness '"$PROFILE_FLAG"' && cp "$CARGO_LIB" "$LIB.$$.tmp" && mv -f "$LIB.$$.tmp" "$LIB"'
+        -- {{slot_build_ffi_lib}} bash -c 'cargo build --locked -p fauna-ffi --no-default-features --features labeler,e2e-harness '"$PROFILE_FLAG"' && cp "$CARGO_LIB" "$LIB.$$.tmp" && mv -f "$LIB.$$.tmp" "$LIB"'
 
 # CHECK-tier gate (merge-gate-catalog.md): type-check the EXACT flavor `e2e-ffi`
 # above builds — same package, same `--no-default-features` feature list, the
@@ -7253,7 +7595,7 @@ _go-cgo-build cmd out_name profile go_tags ffi_slot="mail-ffi-slot":
         --exclude 'bins/fauna-bridges/fauna-mail-bridge*' \
         --exclude 'bins/fauna-bridges/fauna-atproto-bridge*' \
         --exclude 'bins/fauna-bridges/seal-helper-testonly*' \
-        -- {{slot_build}} bash -c 'rm -f "$STAMP_STEM"-*.stamp && go -C bins/fauna-bridges build -trimpath $GOTAGS -ldflags="$GOLDFLAGS" -o "{{out_name}}" {{cmd}}'
+        -- {{slot_build_go}} bash -c 'rm -f "$STAMP_STEM"-*.stamp && go -C bins/fauna-bridges build -trimpath $GOTAGS -ldflags="$GOLDFLAGS" -o "{{out_name}}" {{cmd}}'
     # Outside the gate, so a binary built before the check existed is held too:
     # the bridge must load THIS checkout's dylib, never a path baked in by a
     # sibling's link (scripts/check_linked_paths.py; a no-op off macOS).
@@ -7510,7 +7852,7 @@ _go-bridge-test-subset subset tags +patterns:
 # {{slot_build}} lines stay: under this one they are reentrant no-ops
 # (build-slot.py § FIFO ticket queue).
 ffi-store-safe-check: i18n-generate providers-generate
-    {{slot_build}} just _ffi-store-safe-check-impl
+    {{slot_build_ffi_check}} just _ffi-store-safe-check-impl
 
 _ffi-store-safe-check-impl:
     #!/usr/bin/env bash
@@ -8346,7 +8688,13 @@ _windows-excised-ffi-check-impl:
 # publish and the pack are one produce->consume chain, and the nested
 # `just windows-ffi` finds the slot held. Deliberately NOT build-if-stale gated,
 # like `windows-store-safe`: a flavour flip touches no source file.
-windows-store-package arch="arm64" flavor="full" identity_name="" publisher="": i18n-generate providers-generate
+#
+# `channel` is `store` (the default: the pack above) or `direct`: this recipe is
+# also the direct-download package's payload recipe (installers/windows.md § Direct
+# download — one template, one packer, one payload recipe), and for it builds and
+# stages the arch's payload in the `full` flavour, then stops — the direct channel
+# packs both arches into one bundle in one packer call, `just windows-direct-package`.
+windows-store-package arch="arm64" flavor="full" identity_name="" publisher="" channel="store": i18n-generate providers-generate
     #!/usr/bin/env bash
     set -euo pipefail
     {{slot_build_body}}
@@ -8368,6 +8716,14 @@ windows-store-package arch="arm64" flavor="full" identity_name="" publisher="": 
     case "$FLAVOR" in
         full|store-safe|store-no-payments) ;;
         *) echo "windows-store-package: flavor must be full, store-safe or store-no-payments, got '$FLAVOR'" >&2; exit 2 ;;
+    esac
+    CHANNEL="{{channel}}"
+    case "$CHANNEL" in
+        store) ;;
+        direct)
+            [ "$FLAVOR" = full ] || { echo "windows-store-package: the direct channel's flavour is full (installers/windows.md § Direct download, 4), got '$FLAVOR'" >&2; exit 2; }
+            [ -z "{{identity_name}}{{publisher}}" ] || { echo "windows-store-package: the direct channel's identity is the packer's; just windows-direct-package packs it" >&2; exit 2; } ;;
+        *) echo "windows-store-package: channel must be store or direct, got '$CHANNEL'" >&2; exit 2 ;;
     esac
     TARGET_ARG="--target $TARGET"
     CARGO_OUT="target/$TARGET/dist"
@@ -8423,12 +8779,71 @@ windows-store-package arch="arm64" flavor="full" identity_name="" publisher="": 
     just shipped-licences "$STAGE" .txt
     {{py}} scripts/shipped-notices.py "$NOTICES_ARTIFACT" "$STAGE/THIRD-PARTY-NOTICES.txt" --target "$TARGET"
 
+    # The direct channel's payload is staged; its pack is the bundle's.
+    if [ "$CHANNEL" = direct ]; then
+        echo "windows-store-package: staged $STAGE for the direct channel; just windows-direct-package packs and bundles it"
+        exit 0
+    fi
+
     # 5. Pack. The packer refuses a payload missing its native core or carrying
     #    the automation surface; this recipe never opts out of either.
     PACK=(--arch "$ARCH" --payload-root "$STAGE")
     [ -n "{{identity_name}}" ] && PACK+=(--identity-name "{{identity_name}}")
     [ -n "{{publisher}}" ] && PACK+=(--publisher "{{publisher}}")
     {{py}} scripts/build-store-package.py "${PACK[@]}"
+
+# Build the DIRECT-DOWNLOAD package — build/installer/Fauna.msixbundle, the x64 +
+# arm64 MSIX bundle a Windows user downloads from the organisation
+# (installers/windows.md § Direct download (MSIX app + nest MSI)). It is the Store
+# package's payload recipe, template and packer on the direct channel: each arch's
+# payload built and staged by `windows-store-package <arch> full "" "" direct` (the
+# `full` flavour, § Direct download, 4), then ONE packer call packs both arch
+# packages with the direct channel's identity (FaunaSocial.FaunaDesktop),
+# Properties/DisplayName `Fauna` and the write-virtualization opt-out for
+# %LocalAppData%\Fauna, bundles them at the product version, and the grade reads
+# the bundle back.
+#
+#   just windows-direct-package              # dev: the dev publisher, bundle self-signed
+#   just windows-direct-package production   # the recorded production publisher, unsigned
+#
+# `production` packs with installer/PackageIdentity.props's
+# FaunaDirectProductionPublisher and refuses, before anything builds, while it is
+# empty (no signer is chosen yet). Signing a production bundle and the executables
+# inside it is the release workflow's leg, never this recipe. ONE build slot for the
+# whole recipe, like `windows-store-package`, whose two nested runs find it held.
+windows-direct-package publisher="dev": i18n-generate providers-generate
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # The publisher is checked here, before anything builds; the bundle recipe
+    # checks it again for its own callers.
+    case "{{publisher}}" in
+        dev) ;;
+        production)
+            {{py}} scripts/_windows_package_identity.py direct-production >/dev/null ;;
+        *) echo "windows-direct-package: publisher must be dev or production, got '{{publisher}}'" >&2; exit 2 ;;
+    esac
+    {{slot_build_body}}
+    for ARCH in x64 arm64; do
+        just windows-store-package "$ARCH" full "" "" direct
+    done
+    just windows-direct-bundle "{{publisher}}"
+
+# The second half of `windows-direct-package`: pack the two arch payloads already
+# staged under build/installer/store-payload/<arch>/ into Fauna.msixbundle in ONE
+# packer call, then grade the bundle. Compiles nothing (so no slot). The public
+# release workflow runs it on its own, in the job that takes both arches' payloads
+# from the per-arch payload jobs (release.yml's `build-windows-direct`).
+windows-direct-bundle publisher="dev":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{publisher}}" in
+        dev) SIGN=(--self-sign); GRADE=() ;;
+        production) SIGN=(--production); GRADE=(--production)
+            {{py}} scripts/_windows_package_identity.py direct-production >/dev/null ;;
+        *) echo "windows-direct-bundle: publisher must be dev or production, got '{{publisher}}'" >&2; exit 2 ;;
+    esac
+    {{py}} scripts/build-store-package.py --channel direct "${SIGN[@]}"
+    {{py}} scripts/build-store-package.py --channel direct "${GRADE[@]}" --grade build/installer/Fauna.msixbundle
 
 # Publish the WinUI app self-contained at Release for one arch — the app the MSI
 # carries (`release.yml`'s `build-windows` job) and the Store package carries
@@ -8577,8 +8992,9 @@ _windows-store-safe-check-impl:
         'gated-post-price' 'gated-post-payment-link' 'gated-post-buy-button' 'gated-post-purchase-pending' \
         'feed-post-sale-price-')
     # `feed-post-sale-price-` (a sold post's Change price… dialog) is a true
-    # prefix, every id under it in the plane. windows renders none of it yet;
-    # its default column still reads it, from the `#if PAYMENTS` constants.
+    # prefix, every id under it in the plane. windows renders it from
+    # Views\Payments\SalePriceDialog.cs (removed in store-safe), so it reads 0 there
+    # and 1 in the default column, from the `#if PAYMENTS` constants.
     # The UniFFI faces the shell would call — the C# twin of web's wasm exports.
     PAY_FACE_PATS=('FfiPaymentsClient' 'PaymentsKnownKinds' 'PaymentsWebhookUrl' 'FfiNostrZapSignerClient' 'FfiZapSignerEntry')
     # Criterion 2 — kind strings, which live in the native cdylib, never in the C#.
@@ -8922,6 +9338,37 @@ android-store-safe-check: i18n-generate providers-generate
     bash scripts/android-apk-nsc-check.sh "$REL_APK"
     bash scripts/android-store-safe-scan.sh present "$REL_APK" "$WORK/rel"
     echo "android-store-safe-check: OK — payments/zaps/p2p-share UI + kinds present in default, absent in store-safe, p2p-share only in store-no-payments"
+
+# The store-no-payments column alone, as a daily heavy gate on Linux
+# (merge-gate-catalog.md § The heavy gate catalog, the 36th gate;
+# release-attempt.md § The release attempt, step 4). The Play upload since
+# `0.1.5` is `android-bundle-store-no-payments`, and until this gate its
+# flavour was built for real only by the release rehearsal — so a Kotlin
+# render calling payments glue (it failed to compile) and a Change price
+# surface the flavour did not compile away (six `feed-post-sale-price-` ids
+# in the artifact) each surfaced first at a release attempt. This builds the same build type and runs the same scan mode
+# over it: `android-store-safe-check`'s column 2 without its other two
+# columns, one ABI and an APK rather than the four-ABI bundle — the Kotlin
+# source sets, the shrinker and the dex the scan reads are the bundle's.
+# Self-slotted (the Gradle assemble here, the cargo half inside
+# `_android-ffi-flavor`), so the gate runs it bare.
+android-store-no-payments-check: i18n-generate providers-generate
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-arm64}"
+    WORK="$(mktemp -d "{{tmp_root}}/android-store-no-payments-check.XXXXXX")"
+    trap 'rm -rf "$WORK"' EXIT
+    DIR="apps/fauna-android/app/build/outputs/apk/storeNoPayments"
+    # A stale APK from an earlier run must never stand in for a build that failed.
+    rm -rf "$DIR"
+    just _android-ffi-flavor storeNoPayments store-safe,p2p-share arm64
+    {{slot_build}} apps/fauna-android/gradlew -p apps/fauna-android assembleStoreNoPayments
+    APK=""
+    if [ -d "$DIR" ]; then APK="$(find "$DIR" -name '*.apk' -print -quit)"; fi
+    [ -n "$APK" ] || { echo "ERROR: no store-no-payments APK produced." >&2; exit 1; }
+    bash scripts/android-apk-nsc-check.sh "$APK"
+    bash scripts/android-store-safe-scan.sh no-payments "$APK" "$WORK/np"
+    echo "android-store-no-payments-check: OK — payments/zaps absent, p2p-share present  $APK"
 
 # The Fauna Kids witness (family-safety.md § The account age band, the kids-app
 # bullet, item (5); installers/android.md § Goal): the `kids` APK carries none of
@@ -9577,6 +10024,12 @@ apple-kids-check: i18n-generate providers-generate
             }
         local app="$SCRATCH/$name.xcarchive/Products/Applications/$scheme.app"
         strings -a "$app/$scheme" > "$SCRATCH/$name.strings"
+        # The element ids: only the `strings` lines that are exactly a generated
+        # UiIds value. A Rust literal run-together (`atproto-identitysubmission-token`)
+        # is a whole line too, so shape alone cannot tell it from an id.
+        grep -o '= "[a-z0-9-]*"$' apps/fauna-apple/FaunaKit/Sources/FaunaKit/Generated/UiIds.swift \
+            | sed -e 's/^= "//' -e 's/"$//' | sort -u > "$SCRATCH/$name.uiids"
+        grep -Fxf "$SCRATCH/$name.uiids" "$SCRATCH/$name.strings" > "$SCRATCH/$name.ids" || true
         plutil -extract CFBundleIdentifier raw "$app/Info.plist" > "$SCRATCH/$name.bundle-id"
         cp "$app/Info.plist" "$SCRATCH/$name.Info.plist"
         otool -L "$app/$scheme" > "$SCRATCH/$name.links"
@@ -9636,10 +10089,10 @@ apple-kids-check: i18n-generate providers-generate
     archive kids Fauna-Kids-iOS OTHER_SWIFT_FLAGS='$(inherited) -D FAUNA_KIDS -D FAUNA_EXCISE_PAYMENTS -D FAUNA_EXCISE_P2P_SHARE'
     fail=0
     for pat in "${ID_PATS[@]}"; do
-        n="$(count "$(id_line "$pat")" "$SCRATCH/kids.strings")"
+        n="$(count "$(id_line "$pat")" "$SCRATCH/kids.ids")"
         if [ "$n" != "0" ]; then
             echo "ERROR: the kids iOS archive still carries $n '$pat' element id(s):" >&2
-            grep -- "$(id_line "$pat")" "$SCRATCH/kids.strings" | sort -u | head -5 | sed 's/^/    /' >&2
+            grep -- "$(id_line "$pat")" "$SCRATCH/kids.ids" | sort -u | head -5 | sed 's/^/    /' >&2
             fail=1
         fi
     done
@@ -9659,15 +10112,15 @@ apple-kids-check: i18n-generate providers-generate
         fi
     done
     for pat in "${SWIFT_KIDS_ID_PATS[@]}"; do
-        n="$(count "$(id_line "$pat")" "$SCRATCH/kids.strings")"
+        n="$(count "$(id_line "$pat")" "$SCRATCH/kids.ids")"
         if [ "$n" != "0" ]; then
             echo "ERROR: the kids iOS archive still carries $n '$pat' (subscriptions) element id(s):" >&2
-            grep -- "$(id_line "$pat")" "$SCRATCH/kids.strings" | sort -u | head -5 | sed 's/^/    /' >&2
+            grep -- "$(id_line "$pat")" "$SCRATCH/kids.ids" | sort -u | head -5 | sed 's/^/    /' >&2
             fail=1
         fi
     done
     for pat in "${PHOTO_ID_PATS[@]}"; do
-        n="$(count "$(id_line "$pat")" "$SCRATCH/kids.strings")"
+        n="$(count "$(id_line "$pat")" "$SCRATCH/kids.ids")"
         if [ "$n" != "0" ]; then
             echo "ERROR: the kids iOS archive still carries $n '$pat' (photo backup) element id(s)." >&2
             fail=1
@@ -9724,7 +10177,7 @@ apple-kids-check: i18n-generate providers-generate
     faces "$SCRATCH/default.faces"
     archive default Fauna-iOS
     for pat in "${ID_PATS[@]}"; do
-        if [ "$(count "$(id_line "$pat")" "$SCRATCH/default.strings")" = "0" ]; then
+        if [ "$(count "$(id_line "$pat")" "$SCRATCH/default.ids")" = "0" ]; then
             echo "ERROR: the DEFAULT iOS archive carries no '$pat' element id — the kids" >&2
             echo "  assertion above is therefore vacuous. Either the surface was removed" >&2
             echo "  from the default build (a product regression) or it was renamed and" >&2
@@ -9751,14 +10204,14 @@ apple-kids-check: i18n-generate providers-generate
         exit 1
     fi
     for pat in "${SWIFT_KIDS_ID_PATS[@]}"; do
-        if [ "$(count "$(id_line "$pat")" "$SCRATCH/default.strings")" = "0" ]; then
+        if [ "$(count "$(id_line "$pat")" "$SCRATCH/default.ids")" = "0" ]; then
             echo "ERROR: the DEFAULT iOS archive carries no '$pat' element id — the kids" >&2
             echo "  subscriptions assertion above is vacuous (or the ids were renamed)." >&2
             exit 1
         fi
     done
     for pat in "${PHOTO_ID_PATS[@]}"; do
-        if [ "$(count "$(id_line "$pat")" "$SCRATCH/default.strings")" = "0" ]; then
+        if [ "$(count "$(id_line "$pat")" "$SCRATCH/default.ids")" = "0" ]; then
             echo "ERROR: the DEFAULT iOS archive carries no '$pat' element id — the kids" >&2
             echo "  photo-backup assertion above is vacuous (or the ids were renamed)." >&2
             exit 1
@@ -10241,6 +10694,42 @@ release-flavor-compile-check:
         --exclude fauna-wasm-atproto-settings \
         --exclude fauna-wasm-launch
 
+# CHECK-tier gate (merge-gate-catalog.md § The heavy gate catalog) — each shipped
+# binary type-checked the way its artifact recipe builds it: release profile,
+# `CARGO_RESOLVER_FEATURE_UNIFICATION=selected`, one invocation per artifact
+# build. `release-flavor-compile-check` above runs `--workspace` with
+# unification ON (.cargo/config.toml § feature unification), so a feature one
+# member turns on is on for every member, and a crate that uses a dependency's
+# feature-gated item without asking for the feature compiles there and nowhere
+# that ships. That is 0.1.7's red 2: fauna-sync-agent's presence_roots.rs called
+# `fauna_client_folders::NestFolderKeyResolver`, gated behind `mls`, which the
+# shipped agent does not enable — every dev build and gate compiled it, the mac
+# rehearsal's `mac-app` (the agent alone, under `selected`) failed E0433.
+#
+# ⚠ Each line MIRRORS one artifact recipe's cargo invocation — the same `-p`
+# set and features, `check` for `build` — because a `-p a -p b` invocation
+# unions the named packages' features, so the agent alone and the agent beside
+# fauna-tui are two different builds: `tui-release`; the agent alone
+# (`mac-app`, `windows-services-release`); `nest`; `servers-release`, one crate
+# per invocation; `linux-release` (linux only — it needs glib/gtk4). A new
+# artifact recipe gets its line here. `cargo check`, not build: the failure
+# class is resolution and type-checking, and the rmeta-only check is the
+# `release-flavor-compile-check` cost class. `tests/e2e-unified/tests/
+# test_shipped_selected_check.py` pins the mirror and witnesses the class on a
+# fixture workspace (red under `selected`, green unified).
+shipped-selected-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{slot_build_body}}
+    export CARGO_RESOLVER_FEATURE_UNIFICATION=selected
+    cargo check --locked --release -p fauna-tui -p fauna-sync-agent -p fauna-cli-device
+    cargo check --locked --release -p fauna-sync-agent
+    cargo check --locked --release -p fauna-nest --features bluesky,nostr,activitypub
+    for crate in fauna-push-relay fauna-cors-proxy fauna-front-door; do
+        cargo check --locked --release -p "$crate"
+    done
+    {{ if os() == "linux" { "cargo check --locked --release -p fauna-linux -p fauna-sync-agent" } else { "true" } }}
+
 # Build the Go atproto PDS bridge binary (role "atproto.pds";
 # docs/goal/behavior/atproto-pds-bridge.md § Architecture). Since S2 this is a
 # CGO build like mail-bridge-build: the DID mint loop imports
@@ -10359,26 +10848,30 @@ mail-bridge-test-race: mail-bridge-ffi
 
 # Scan the live Go mail-bridge for known vulnerabilities (govulncheck,
 # https://go.dev/security/vuln/) and fail on any reachable advisory. The
-# bridge is cgo (links libfauna_ffi.so), so govulncheck's source analysis
-# needs the FFI headers (CGO_CFLAGS) on the cgo env — the same FFI-cdylib +
-# cgo-env setup as `mail-bridge-test`. Wired into supply-chain.yml's
-# govulncheck job. The legacy bins/fauna-bridge-imap terminator this used to
-# scan was removed in the I6 cutover; fauna-mail-bridge is the
-# live module. ./... stops at the vendored go-imap fork's module boundary.
-mail-bridge-vulncheck: mail-bridge-ffi
+# bridge is cgo, so govulncheck's source analysis needs the FFI headers
+# (CGO_CFLAGS) on the cgo env — but NOT the libfauna_ffi cdylib: the scan
+# type-checks and walks the Go call graph and never links, and the library
+# behind the cgo binding is opaque to it. So it reads the TRACKED binding tree
+# (libs/fauna-mail-go, the generated Go + headers whose freshness
+# `mail-bridge-ffi-check` holds before a commit lands) and builds no Rust —
+# measured 2026-11-21: the scan with an empty -L dir and no -lfauna_ffi gives
+# the same verdict as with the library (fleet-guests.md § the self-hosted CI runner's runner
+# capacity, *The job-time miss*). It fails closed: a toolchain that ever starts
+# to link here reds the scan, never a scan that silently reads less. Wired
+# into supply-chain.yml's govulncheck job. ./... stops at the vendored go-imap
+# fork's module boundary.
+mail-bridge-vulncheck:
     #!/usr/bin/env bash
     set -euo pipefail
-    TARGET_DIR="${CARGO_TARGET_DIR:-$(cargo metadata --format-version 1 --no-deps | {{py}} -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')}"
+    if [ ! -f libs/fauna-mail-go/fauna_mail/fauna_mail.go ]; then
+        echo "mail-bridge-vulncheck: no tracked Go binding at libs/fauna-mail-go/fauna_mail/fauna_mail.go" >&2
+        exit 1
+    fi
     INCLUDES=""
     for d in libs/fauna-mail-go/*/; do INCLUDES="$INCLUDES -I$(pwd)/$d"; done
     export CGO_CFLAGS="$INCLUDES"
-    FFI_SLOT_FILE="$(mktemp)"
-    just mail-ffi-slot >"$FFI_SLOT_FILE"
-    FFI_SLOT="$TARGET_DIR/$(cat "$FFI_SLOT_FILE")"
-    rm -f "$FFI_SLOT_FILE"
-    export CGO_LDFLAGS="-L$FFI_SLOT -lfauna_ffi -Wl,-rpath,$FFI_SLOT"
+    export CGO_ENABLED=1
     {{cgo_sdkroot}}
-    export LD_LIBRARY_PATH="$FFI_SLOT:${LD_LIBRARY_PATH:-}"
     # GOTOOLCHAIN is DERIVED from bins/fauna-bridges/go.mod's `toolchain`
     # directive — the single source of truth for the Go version (§ Go toolchain
     # pin) — so this scan can never drift from it. It must be that exact version,
@@ -10621,7 +11114,7 @@ _windows-go-cgo-build cmd out_name rust_target go_arch profile go_tags ffi_slot=
         --stamp "$STAMP_PREFIX-{{rust_target}}-{{profile}}.stamp" \
         --target "$OUT" \
         --source bins/fauna-bridges --source libs/fauna-mail-go --source "$REL/fauna_ffi.dll" \
-        -- {{slot_build}} bash -c 'rm -f "$STAMP_PREFIX"-*.stamp && go -C bins/fauna-bridges build $GOTAGS -ldflags="$GOLDFLAGS" -o "$OUT" {{cmd}}'
+        -- {{slot_build_go}} bash -c 'rm -f "$STAMP_PREFIX"-*.stamp && go -C bins/fauna-bridges build $GOTAGS -ldflags="$GOLDFLAGS" -o "$OUT" {{cmd}}'
     # Stage runtime DLLs beside the exe: our fauna_ffi.dll + libunwind.dll (the one
     # llvm-mingw runtime dep of the gnullvm dll; everything else is OS UCRT api-sets).
     # Windows has no rpath/LD_LIBRARY_PATH equivalent an exe can carry (only the
@@ -11025,7 +11518,6 @@ windows-debug: (windows-ffi-test "dev") i18n-generate providers-generate
         --stamp target/windows-debug.stamp \
         --target apps/fauna-windows/FaunaApp/FaunaApp/bin/ARM64/Debug/net10.0-windows10.0.26100/FaunaApp.exe \
         --source apps/fauna-windows/FaunaApp \
-        --source apps/fauna-windows/installer/PackageIdentity.props \
         --source Directory.Build.props --source global.json \
         --exclude '*/bin/*' --exclude '*/obj/*' \
         -- {{slot_build}} "{{msbuild_exe}}" \
@@ -11096,13 +11588,16 @@ cfapi-test-root-sweep wait="10":
 # crate names its lib `fauna_shell`, so the cdylib is fauna_shell.dll directly (the
 # name the .wxs and the CLSID's InprocServer32 expect). The dev loop's per-crate
 # build is `windows-service-build` above.
-windows-services-release target="": i18n-generate providers-generate
+windows-services-release target="" profile="release": i18n-generate providers-generate
     #!/usr/bin/env bash
     set -euo pipefail
     {{slot_build_body}}
     export CARGO_RESOLVER_FEATURE_UNIFICATION=selected
+    # On a non-Windows host it checks the Windows target: the Linux machine runs
+    # this gate since 2026-11-22 (fleet-command.md § The check tier, point 1).
+    {{ if os() == "windows" { "true" } else { "export CARGO_BUILD_TARGET=" + windows_check_target } }}
     for crate in fauna-sync-agent fauna-nest-service fauna-bridge-service fauna-shell-ext; do
-        {{cargo}} build --locked --release -p "$crate" {{ if target == "" { "" } else { "--target " + target } }}
+        {{cargo}} build --locked --profile {{profile}} -p "$crate" {{ if target == "" { "" } else { "--target " + target } }}
     done
 
 # Build fauna-windows release — the SHIPPED flavor: the production FFI
@@ -11130,7 +11625,6 @@ windows-release: windows-ffi i18n-generate providers-generate
         --stamp target/windows-release.stamp \
         --target apps/fauna-windows/FaunaApp/FaunaApp/bin/ARM64/Release/net10.0-windows10.0.26100/FaunaApp.exe \
         --source apps/fauna-windows/FaunaApp \
-        --source apps/fauna-windows/installer/PackageIdentity.props \
         --source Directory.Build.props --source global.json \
         --exclude '*/bin/*' --exclude '*/obj/*' \
         -- {{slot_build}} "{{msbuild_exe}}" \
@@ -11163,15 +11657,48 @@ windows-release: windows-ffi i18n-generate providers-generate
 # machine in this fleet cross-compiles or gates. Noted, not required: the
 # two targets share the same source, and an `aarch64`-only break is still
 # the overwhelmingly common case this gate exists to catch.
+#
+# Per crate under `selected` since 2026-11-21: the body,
+# `_windows-shipped-services-release-check-impl` below, MIRRORS
+# `windows-services-release` — one invocation per crate under
+# `CARGO_RESOLVER_FEATURE_UNIFICATION=selected`, `check` for `build` — and adds
+# `tui-release`'s one invocation, which Windows ships too. The one
+# unified `-p a -p b -p c -p d` check it replaced turned on for every crate a
+# feature any of them asked for, so a crate using a dependency's feature-gated
+# item without asking for the feature (0.1.7's red 2) passed here and failed
+# only at the release build (merge-gate-catalog.md, the `shipped-selected-check`
+# entry). This recipe is the freshness gate alone; the stamp was renamed with
+# the change, so no stamp the unified check wrote vouches for the per-crate one.
 windows-shipped-services-release-check:
     #!/usr/bin/env bash
     set -euo pipefail
     {{py}} scripts/build-if-stale.py --label windows-shipped-services-release-check \
-        --stamp target/windows-shipped-services-release-check.stamp \
+        --stamp target/windows-shipped-services-selected-check.stamp \
         --source apps/fauna-windows --source libs --source bins ${VENDOR_SOURCE:-} \
         --source Cargo.lock --source rust-toolchain.toml \
         --exclude '*/target/*' --exclude '*/bin/*' --exclude '*/obj/*' \
-        -- {{slot_build}} bash -c "cmd //c \"scripts\\cargo-win.cmd check --release --locked -p fauna-shell-ext -p fauna-sync-agent -p fauna-nest-service -p fauna-bridge-service\""
+        -- just _windows-shipped-services-release-check-impl
+
+# Gate 6's body (the recipe above has the why): every cargo invocation a
+# Windows release builds outside the FFI, checked as it builds it — the loop is
+# `windows-services-release`'s (the MSI's services part), the last line
+# `tui-release`'s (the MSI's TerminalApp feature and the tui zip carry its
+# fauna-tui.exe and fauna-cli.exe; release.yml's `windows-terminal` part). The
+# FFI's flavours are gate 1's lock-move arm and gate 4's. A line joins here when
+# Windows ships a new invocation (`tests/e2e-unified/tests/
+# test_shipped_selected_check.py` pins the mirror).
+_windows-shipped-services-release-check-impl:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{slot_build_body}}
+    export CARGO_RESOLVER_FEATURE_UNIFICATION=selected
+    # On a non-Windows host it checks the Windows target: the Linux machine runs
+    # this gate since 2026-11-22 (fleet-command.md § The check tier, point 1).
+    {{ if os() == "windows" { "true" } else { "export CARGO_BUILD_TARGET=" + windows_check_target } }}
+    for crate in fauna-sync-agent fauna-nest-service fauna-bridge-service fauna-shell-ext; do
+        {{cargo}} check --locked --release -p "$crate"
+    done
+    {{cargo}} check --locked --release -p fauna-tui -p fauna-sync-agent -p fauna-cli-device
 
 # Build and launch the debug FaunaApp.exe
 windows-run: windows-debug
@@ -11280,10 +11807,75 @@ cli-debug: i18n-generate providers-generate
 linux-release target="": i18n-generate providers-generate (linux-desktop-notices target)
     CARGO_RESOLVER_FEATURE_UNIFICATION=selected {{slot_build}} cargo build --locked -p fauna-linux -p fauna-sync-agent --release {{ if target == "" { "" } else { "--target " + target } }}
 
-# Run fauna-linux debug build
-linux-run: i18n-generate providers-generate
-    {{slot_build}} cargo build -p fauna-linux
-    "$(cargo metadata --format-version 1 --no-deps | {{py}} -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')/debug/fauna-linux"
+# The Linux desktop app's release archive, `fauna-desktop-<suffix>.tar.gz` in
+# `out` — channel 1's released form (installers/linux-desktop.md § What the
+# release publishes): the two binaries `linux-release` built for `target`
+# (empty = the host), the ONE `install.sh`, the desktop entry, the icon and the
+# three licence files, staged by `installer/assemble-archive.sh --payload
+# linux-desktop` (the payload's one definition, which the install-then-drive
+# witness runs too). It packages, never compiles: run `linux-release` first.
+# `release.yml`'s Linux legs build the published archive with this recipe.
+# Usage: just linux-archive x86_64-unknown-linux-gnu artifacts
+linux-archive target="" out="build/linux-archive": (linux-desktop-notices target)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    triple="{{target}}"
+    [ -n "$triple" ] || triple="$(rustc -vV | sed -n 's/^host: //p')"
+    case "$triple" in
+        x86_64-unknown-linux-gnu) suffix=x86_64-linux ;;
+        aarch64-unknown-linux-gnu) suffix=aarch64-linux ;;
+        *) echo "linux-archive: no Linux desktop archive for $triple" >&2; exit 1 ;;
+    esac
+    tdir="${CARGO_TARGET_DIR:-$(cargo metadata --format-version 1 --no-deps | {{py}} -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')}"
+    bin="$tdir/{{ if target == "" { "" } else { target + "/" } }}release"
+    mkdir -p "{{out}}"
+    bash installer/assemble-archive.sh --payload linux-desktop --bin-dir "$bin" \
+        --out "{{out}}" --suffix "$suffix" \
+        --notices build/shipped-notices/linux-desktop/THIRD-PARTY-NOTICES
+    rm -rf "{{out}}/fauna-desktop-$suffix"
+
+# The Linux desktop app's AppImage, `fauna-desktop-<suffix>.AppImage` in `out`
+# (installers/linux-desktop.md § What the release publishes, § 5 AppImage): the
+# AppDir staged by `installer/stage-appdir.sh` (the layout's one definition,
+# which the tier_3 fixture runs too) from the two binaries `linux-release` built
+# for `target` (empty = the host), then packed by `appimagetool`. It packages,
+# never compiles: run `linux-release` first. `runtime` is the type-2 runtime
+# file handed to the packer (`--runtime-file`), so no runtime is downloaded at
+# pack time; empty leaves the packer's own choice, which a published file may
+# never take. With no `appimagetool` on PATH the AppDir is staged and the pack
+# skipped, said on one line.
+# Usage: just linux-appimage x86_64-unknown-linux-gnu artifacts /path/to/runtime
+linux-appimage target="" out="build/linux-appimage" runtime="": (linux-desktop-notices target)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    triple="{{target}}"
+    [ -n "$triple" ] || triple="$(rustc -vV | sed -n 's/^host: //p')"
+    case "$triple" in
+        x86_64-unknown-linux-gnu) suffix=x86_64-linux; arch=x86_64 ;;
+        aarch64-unknown-linux-gnu) suffix=aarch64-linux; arch=aarch64 ;;
+        *) echo "linux-appimage: no Linux desktop AppImage for $triple" >&2; exit 1 ;;
+    esac
+    tdir="${CARGO_TARGET_DIR:-$(cargo metadata --format-version 1 --no-deps | {{py}} -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')}"
+    bin="$tdir/{{ if target == "" { "" } else { target + "/" } }}release"
+    mkdir -p "{{out}}"
+    appdir="{{out}}/fauna-desktop-$suffix.AppDir"
+    bash installer/stage-appdir.sh --bin-dir "$bin" --out "$appdir" \
+        --notices build/shipped-notices/linux-desktop/THIRD-PARTY-NOTICES
+    if ! command -v appimagetool >/dev/null 2>&1; then
+        echo "linux-appimage: no appimagetool on PATH — AppDir staged at $appdir, pack skipped"
+        exit 0
+    fi
+    runtime_args=()
+    [ -z "{{runtime}}" ] || runtime_args=(--runtime-file "{{runtime}}")
+    ARCH="$arch" appimagetool ${runtime_args[@]+"${runtime_args[@]}"} \
+        "$appdir" "{{out}}/fauna-desktop-$suffix.AppImage"
+    rm -rf "$appdir"
+    echo "linux-appimage: {{out}}/fauna-desktop-$suffix.AppImage"
+
+# Run fauna-linux debug build, in the person's own profile. The binary is `fauna-desktop`
+# (see linux-debug), built with the sync agent it spawns.
+linux-run: linux-debug
+    "${CARGO_TARGET_DIR:-$(cargo metadata --format-version 1 --no-deps | {{py}} -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')}/debug/fauna-desktop"
 
 # Install fauna-linux to ~/.local (user) or $PREFIX
 linux-install:
@@ -11293,41 +11885,111 @@ linux-install:
 linux-uninstall:
     apps/fauna-linux/uninstall.sh
 
-# Build a .deb package (requires debhelper: apt install debhelper). Copies
-# debian/ to the repo root — dpkg-buildpackage's expected location — since
-# apps/fauna-linux/packaging/debian/{rules,control} is the source of truth
-# (docs/goal/architecture/installers/linux-desktop.md § Debian Package). A
-# real copy, not a symlink: dh's build-stamp/staging files land in the
+# The Linux desktop app's Debian package, `fauna-desktop-<suffix>.deb` in `out`
+# (installers/linux-desktop.md § What the release publishes, § 4 Debian Package;
+# requires debhelper). It packages, never compiles: run `linux-release` first
+# (`target` as there, empty = the host) — `debian/rules` stages the two binaries
+# from the directory this recipe hands it as FAUNA_BIN_DIR. The package's
+# Architecture is the build host's, so a `target` must be the host's own triple.
+# Copies debian/ to the repo root — dpkg-buildpackage's expected location —
+# since apps/fauna-linux/packaging/debian/{rules,control} is the source of
+# truth. A real copy, not a symlink: dh's build-stamp/staging files land in the
 # disposable repo-root copy instead of polluting the tracked source dir (a
 # symlink let them leak through and, once, got silently replaced by a plain
 # directory mid-build, breaking dh_installdocs's debian/control lookup).
-linux-deb: i18n-generate providers-generate linux-desktop-notices
+# dpkg-buildpackage writes into the checkout's parent; the recipe moves the
+# package to `out` under its release name and removes the rest it wrote there.
+# Usage: just linux-deb x86_64-unknown-linux-gnu artifacts
+linux-deb target="" out="build/linux-deb": (linux-desktop-notices target)
     #!/usr/bin/env bash
     set -euo pipefail
+    host="$(rustc -vV | sed -n 's/^host: //p')"
+    triple="{{target}}"
+    [ -n "$triple" ] || triple="$host"
+    if [ "$triple" != "$host" ]; then
+        echo "linux-deb: a .deb is built on its own architecture; $triple is not this host's ($host)" >&2
+        exit 1
+    fi
+    case "$triple" in
+        x86_64-unknown-linux-gnu) suffix=x86_64-linux ;;
+        aarch64-unknown-linux-gnu) suffix=aarch64-linux ;;
+        *) echo "linux-deb: no Linux desktop package for $triple" >&2; exit 1 ;;
+    esac
+    tdir="${CARGO_TARGET_DIR:-$(cargo metadata --format-version 1 --no-deps | {{py}} -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')}"
+    bin="$tdir/{{ if target == "" { "" } else { target + "/" } }}release"
+    for exe in fauna-desktop fauna-sync-agent; do
+        if [ ! -x "$bin/$exe" ]; then
+            echo "linux-deb: no $bin/$exe — run \`just linux-release{{ if target == "" { "" } else { " " + target } }}\` first" >&2
+            exit 1
+        fi
+    done
     rm -rf debian
     cp -r apps/fauna-linux/packaging/debian debian
-    dpkg-buildpackage -us -uc -b
-    rm -rf debian
+    trap 'rm -rf debian' EXIT
+    version="$(dpkg-parsechangelog -l debian/changelog -S Version)"
+    arch="$(dpkg-architecture -qDEB_HOST_ARCH)"
+    FAUNA_BIN_DIR="$bin" dpkg-buildpackage -us -uc -b
+    mkdir -p "{{out}}"
+    mv "../fauna-desktop_${version}_${arch}.deb" "{{out}}/fauna-desktop-$suffix.deb"
+    rm -f "../fauna-desktop-dbgsym_${version}_${arch}.ddeb" \
+        "../fauna-desktop_${version}_${arch}.buildinfo" "../fauna-desktop_${version}_${arch}.changes"
+    echo "linux-deb: {{out}}/fauna-desktop-$suffix.deb"
 
-# Build Flatpak (requires flatpak-builder + org.gnome.Sdk//50; the manifest
-# installs the repo's pinned rustup toolchain itself — builds since 2026-07-14.
-# In a sandboxed tool environment add --disable-rofiles-fuse; see
-# docs/goal/architecture/installers/linux-desktop.md § Flatpak)
-linux-flatpak: i18n-generate providers-generate linux-desktop-notices
-    flatpak-builder --force-clean build-flatpak apps/fauna-linux/packaging/flatpak/social.fauna.fauna.yml
+# The Flatpak build packages, it never compiles (installers/linux-desktop.md
+# § 3 Flatpak): every recipe below builds the two binaries with `linux-release
+# <target>` first (the release leg has built them already, so cargo finds them
+# fresh), stages them with the rest of the payload (`linux-flatpak-stage`), and
+# runs flatpak-builder over the staged files with no network and no toolchain.
+# Needs flatpak, flatpak-builder and org.gnome.Platform//50 + org.gnome.Sdk//50.
+# `--disable-rofiles-fuse`: a sandboxed tool environment cannot FUSE-mount, and
+# without the optimisation the build is the same. Build state lives under build/.
+flatpak_manifest := "apps/fauna-linux/packaging/flatpak/social.fauna.fauna.yml"
+flatpak_builder := "flatpak-builder --force-clean --disable-rofiles-fuse --default-branch=stable --state-dir=build/flatpak-builder-state"
 
-# Install Flatpak locally for testing
-linux-flatpak-install: i18n-generate providers-generate linux-desktop-notices
-    flatpak-builder --user --install --force-clean build-flatpak apps/fauna-linux/packaging/flatpak/social.fauna.fauna.yml
+# Stage the Flatpak's payload from `linux-release <target>`'s binaries into
+# build/flatpak-staging, the directory the manifest's one module reads
+# (scripts/linux-flatpak-stage.py is the payload's one definition).
+linux-flatpak-stage target="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    TARGET_DIR="${CARGO_TARGET_DIR:-$(cargo metadata --format-version 1 --no-deps | {{py}} -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')}"
+    {{py}} scripts/linux-flatpak-stage.py --bin-dir "$TARGET_DIR/{{ if target == "" { "release" } else { target + "/release" } }}"
+
+# Build the Flatpak into build/flatpak-build (not installed).
+linux-flatpak target="": (linux-desktop-notices target) (linux-release target) (linux-flatpak-stage target)
+    {{flatpak_builder}} build/flatpak-build {{flatpak_manifest}}
+
+# Install Flatpak locally for testing (--user)
+linux-flatpak-install target="": (linux-desktop-notices target) (linux-release target) (linux-flatpak-stage target)
+    {{flatpak_builder}} --user --install build/flatpak-build {{flatpak_manifest}}
 
 # Run the locally installed Flatpak
 linux-flatpak-run:
     flatpak run social.fauna.fauna
 
-# Export Flatpak to a .flatpak bundle file for distribution
-linux-flatpak-bundle: i18n-generate providers-generate linux-desktop-notices
-    flatpak-builder --force-clean --repo=flatpak-repo build-flatpak apps/fauna-linux/packaging/flatpak/social.fauna.fauna.yml
-    flatpak build-bundle flatpak-repo fauna-linux.flatpak social.fauna.fauna
+# Export the Flatpak to build/fauna-desktop-<suffix>.flatpak, the file a person
+# installs with `flatpak install --user`: the branch `stable`, and Flathub's
+# repository file as the runtime repository, so flatpak fetches
+# org.gnome.Platform//50 at install. The bundle is the build machine's own
+# architecture, so the target must be too (each release leg is native).
+linux-flatpak-bundle target="": (linux-desktop-notices target) (linux-release target) (linux-flatpak-stage target)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    triple="{{target}}"
+    [ -n "$triple" ] || triple="$(rustc -vV | sed -n 's/^host: //p')"
+    case "$triple" in
+        x86_64-unknown-linux-gnu) suffix="x86_64-linux" ;;
+        aarch64-unknown-linux-gnu) suffix="aarch64-linux" ;;
+        *) echo "linux-flatpak-bundle: no bundle suffix for $triple" >&2; exit 1 ;;
+    esac
+    if [ "${triple%%-*}" != "$(uname -m)" ]; then
+        echo "linux-flatpak-bundle: $triple is not this machine's architecture ($(uname -m))" >&2
+        exit 1
+    fi
+    {{flatpak_builder}} --repo=build/flatpak-repo build/flatpak-build {{flatpak_manifest}}
+    flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+        build/flatpak-repo "build/fauna-desktop-${suffix}.flatpak" social.fauna.fauna stable
+    echo "linux-flatpak-bundle: build/fauna-desktop-${suffix}.flatpak"
 
 # Build macOS installer package (unsigned, for dev/testing). `profile`:
 # forwarded to build.sh (`release` default, `dist` the shipping build —
@@ -11418,6 +12080,7 @@ ui-ids-generate:
     @{{py}} scripts/build-if-stale.py --label ui-ids \
         --stamp tests/e2e-unified/.ui-ids-generate.stamp \
         --target libs/fauna-ui-ids/src/lib.rs \
+        --target libs/fauna-ui-ids/src/placement.rs \
         --target apps/fauna-web/src/lib/generated/uiIds.ts \
         --target apps/fauna-web/src/lib/components/payments/generatedIds.ts \
         --target apps/fauna-apple/FaunaKit/Sources/FaunaKit/Generated/UiIds.swift \
@@ -11427,6 +12090,7 @@ ui-ids-generate:
         --source tests/e2e-unified/ui.yaml \
         --source scripts/ui-ids-generate.py \
         --source scripts/lint-ui-registry.py \
+        --source scripts/lint-ui-presentation.py \
         --source scripts/ui_id_names.py \
         -- uv run scripts/ui-ids-generate.py
 
@@ -11480,9 +12144,33 @@ regen:
 ui-show *ARGS:
     {{py}} scripts/ui-show.py {{ARGS}}
 
-# Lint ui.yaml: verify all 7 apps implement every required element (spec -> app)
-ui-lint:
-    uv run scripts/lint-ui-elements.py
+# The renderer behind the UI tooling's `preview` verb (ui-tooling.md § The
+# verbs, the `preview` row): the ignored fauna-tui test
+# `preview::tests::ui_preview_request` draws one page at each layout class over
+# the request file's placement table and writes the frames to its `out`. The
+# tooling writes the request and calls this;
+# a session asks the verb, never this. The test binary's compile is gated by
+# build-if-stale (its stamp under the cargo target); the run always runs, since
+# each request differs.
+ui-preview-frames REQUEST: i18n-generate
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target="${CARGO_TARGET_DIR:-target}"
+    {{py}} scripts/build-if-stale.py --label ui-preview -q \
+        --stamp "$target/ui-preview-frames.stamp" \
+        --source apps/fauna-tui --source libs ${VENDOR_SOURCE:-} --source Cargo.lock \
+        --exclude "*/pkg/*" --exclude "*/pkg-test/*" \
+        -- {{slot_focus}} cargo test -q -p fauna-tui --lib --no-run
+    export FAUNA_UI_PREVIEW_REQUEST="{{REQUEST}}"
+    {{slot_focus}} cargo test -q -p fauna-tui --lib preview::tests::ui_preview_request -- --ignored --exact
+
+# Every settings-tier control is findable by Settings search: every interactive
+# element whose ui.yaml `placement` resolves to tier `settings`, against the one
+# index every app's search reads
+# (libs/fauna-client-settings-search/src/index.txt; docs/goal/ui/README.md
+# § Placement, cost and explanation, rule 9).
+settings-search-lint:
+    uv run scripts/lint-settings-search.py
 
 # Lint ui.yaml the OTHER two directions (advisory, exits 0 unless --strict):
 #   * page/component lists naming ids with no `elements:` registry row
@@ -11493,6 +12181,19 @@ ui-lint:
 # merge tier (both merge scripts). The other two are still open.
 ui-registry-lint *ARGS:
     uv run scripts/lint-ui-registry.py {{ARGS}}
+
+# Lint ui.yaml's presentation fields (docs/goal/ui/README.md § Placement, cost and
+# explanation → The ui.yaml fields): every value well formed and resolving, and on
+# every page outside the script's down-only PENDING set no blind alley (an
+# interactive element naming no possibility source), no display element without a
+# kind, no element placed nowhere, and no view with more than 3 explain controls
+# (rule 8). Cheap merge tier (libyaml parse, <1s).
+#   just ui-presentation-lint                   # every arm
+#   just ui-presentation-lint --report explain  # the explain component's cap per view
+#   just ui-presentation-lint --report alleys   # the blind alleys alone
+#   just ui-presentation-lint --report hidden   # every shown_when-governed element
+ui-presentation-lint *ARGS:
+    uv run --quiet scripts/lint-ui-presentation.py {{ARGS}}
 
 # The cli app's catalog snapshot (apps/cli.md § Not a ui.yaml app): regenerate
 # tests/e2e-unified/catalog-actual-cli.yaml from libs/fauna-cli. The library
@@ -11692,7 +12393,8 @@ shipped-suite-test:
         tests/scripts/test_cross_client.py tests/scripts/test_door_deploy_receive.py \
         tests/scripts/test_duplication_report.py \
         tests/scripts/test_features_catalog.py tests/scripts/test_features_lint.py \
-        tests/scripts/test_msstore_submit.py \
+        tests/scripts/test_lint_ui_presentation.py \
+        tests/scripts/test_msstore_submit.py tests/scripts/test_msstore_install_witness.py \
         tests/scripts/test_site_link_spacing.py tests/scripts/test_check_site_urls.py \
         tests/scripts/test_textual_clones.py tests/scripts/test_ui_show.py -q
     pytest tests/docker/test_entrypoint_overlay.py tests/docker/test_cargo_content_freshness.py -q
@@ -11706,11 +12408,17 @@ shipped-suite-test:
 # a #[cfg] gate, …) — the class that compiles clean in BOTH build flavors and
 # still ships the id in a store-safe artifact. Pure text/regex analysis of
 # ui.yaml, the justfile, and per-app generated ID sources — no cargo, no
-# dotnet, no swift, no build slot — ~3s. Gated on the local-merge path (both
-# both merge scripts call it); the recipe itself skips loudly
+# dotnet, no swift — ~3s. Gated on the local-merge path (both merge scripts
+# call it through merge_gate_runner.py); the recipe itself skips loudly
 # where bare pytest is absent (next-open-test's guard, same reasoning here:
 # the check is platform-agnostic text, so a lone machine's PATH gap costs
 # nothing while the sibling machine's gate still covers it).
+# `--noconftest`: the module uses no fixture, and the e2e conftest's import,
+# collection hooks and last-green record were more than half the gate's wall
+# (6.7 s → 2.9 s measured 2026-11-16, the same 117 passed). Inside the merge
+# runner's uncounted gate phase (FAUNA_MERGE_GATE_PHASE, merge-gates.md § The
+# 10-second budget, rule 7) it takes NO slot — a broker wait there was up to
+# tens of seconds of stall per merge; a hand run keeps its `tier_1` slot.
 payments-excision-spine-check:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -11718,7 +12426,10 @@ payments-excision-spine-check:
         echo "payments-excision-spine-check: SKIPPED — no pytest on PATH (see the machine setup guide)"
         exit 0
     fi
-    {{slot_tier_1}} pytest tests/e2e-unified/tests/test_payments_excision_spine.py -q
+    if [ -n "${FAUNA_MERGE_GATE_PHASE:-}" ]; then
+        exec pytest --noconftest tests/e2e-unified/tests/test_payments_excision_spine.py -q
+    fi
+    {{slot_tier_1}} pytest --noconftest tests/e2e-unified/tests/test_payments_excision_spine.py -q
 
 # Lint WinUI: a DataTemplate root that is a bare layout container (Grid/Border/…)
 # with an AutomationId must also have an AutomationProperties.Name, else UIA prunes
@@ -11864,6 +12575,40 @@ features-lint *ARGS:
 features-prune *ARGS:
     {{py}} scripts/features-prune.py {{ARGS}}
 
+# The candidate run's warm pass, ahead of it: the same selection as part 1 of
+# `e2e-release-candidate` (the re-timed half selects no binary the first does not),
+# under the suite's prewarm-only switch — every prebuild warmed, no test run, nothing
+# recorded, no precheck (the image is not yet the attempt's build). The `prewarm` step
+# of `fauna-publish attempt next` runs it through `release-driver.py prewarm`, in the
+# candidate clone (release-table.md § Release-candidate run).
+# Usage: just e2e-release-candidate-prewarm ghcr.io/faunasocial/nest:test
+e2e-release-candidate-prewarm IMAGE *ARGS:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    export FAUNA_E2E_PREWARM_ONLY=1
+    pytest tests/e2e-unified/tests/ --nest docker:{{IMAGE}} --no-feature-ledger \
+        --long-run "release-candidate prewarm" -m "not drafts_autosave_window_ms" {{ARGS}}
+
+# The pre-auth reject witnesses at the attempt's staged digest: the `preauth` step of
+# `fauna-publish attempt next` (release-attempt.md § The release attempt, *The pre-auth
+# witnesses run on every attempt*; deployment-threat-model.md § Concern 1a). The candidate
+# run's `--nest docker:<image>` never reaches the tier_4 docker package, which boots the image
+# `FAUNA_NEST_TEST_IMAGE` names, so this pulls IMAGE, pins it to the registry digest it
+# resolved (a moved tag cannot change what is witnessed mid-run) and runs the module at tier 4
+# against exactly that. Never builds an image. Nothing lands in the feature ledger: the
+# attempt record's step is the witness.
+# Usage: just e2e-release-preauth ghcr.io/faunasocial/nest:test
+e2e-release-preauth IMAGE *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    docker pull --quiet "{{IMAGE}}" >/dev/null
+    digest=$(docker image inspect --format '{{"{{"}}index .RepoDigests 0{{"}}"}}' "{{IMAGE}}")
+    case "$digest" in *@sha256:*) ;; *) echo "[e2e-release-preauth] {{IMAGE}} has no registry digest" >&2; exit 2 ;; esac
+    echo "[e2e-release-preauth] witnessing $digest"
+    export FAUNA_NEST_TEST_IMAGE="$digest"
+    pytest tests/e2e-unified/tests/platform/docker/test_preauth_rejects.py --tier 4 \
+        --no-feature-ledger -v {{ARGS}}
+
 # Write one store submission's state into installer/store-review.toml — the record's
 # ONLY writer; a hand edit fails the tier_1 pin. Refuses a store, track, state or
 # flavour outside the owner doc's lists, a read before since or in the future, and
@@ -11961,6 +12706,27 @@ windows-msi-notices dir arch="arm64" bridge="target/fauna-mail-bridge.exe":
     just shipped-licences "{{dir}}" .txt
     {{py}} scripts/windows-msi-wix-stage.py "$(dirname "{{bridge}}")"
     {{py}} scripts/shipped-notices.py windows-msi "{{dir}}/THIRD-PARTY-NOTICES.txt" --set "go.binary={{bridge}}" \
+        --set "bundled.dir=$(dirname "{{bridge}}")" \
+        --target "$CPU-pc-windows-msvc" --target "$CPU-pc-windows-gnullvm"
+
+# The nest MSI's three licence files into `dir` (installers/windows.md § Direct
+# download, 1; shipped-notices.md § Per channel, the Windows nest MSI row): the
+# recipe above for the manifest's windows-nest-msi artifact — the nest and bridge
+# services, the terminal binaries and the mail bridge, with its bundled
+# components, and no app (so no publish runs first). The test MSI's builder
+# (windows_installer.py::build_nest_msi) runs it; the full-feature recipe above
+# retires when the release workflow ships this package in its place.
+windows-nest-msi-notices dir arch="arm64" bridge="target/fauna-mail-bridge.exe":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{arch}}" in
+        arm64) CPU=aarch64 ;;
+        x64)   CPU=x86_64 ;;
+        *) echo "windows-nest-msi-notices: arch must be arm64 or x64, got '{{arch}}'" >&2; exit 2 ;;
+    esac
+    just shipped-licences "{{dir}}" .txt
+    {{py}} scripts/windows-msi-wix-stage.py "$(dirname "{{bridge}}")"
+    {{py}} scripts/shipped-notices.py windows-nest-msi "{{dir}}/THIRD-PARTY-NOTICES.txt" --set "go.binary={{bridge}}" \
         --set "bundled.dir=$(dirname "{{bridge}}")" \
         --target "$CPU-pc-windows-msvc" --target "$CPU-pc-windows-gnullvm"
 

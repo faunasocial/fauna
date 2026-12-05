@@ -205,6 +205,11 @@ pub async fn auth_callback(
                     .into_response();
                 }
                 drop(conn);
+                // Nothing replies to the app that opened this page, so the
+                // nudge is how it — and every other device of the actor —
+                // learns the link landed (`bridges.md` § Linking a Bluesky
+                // account (OAuth) step 3). After the commit, never before.
+                crate::bridges_ui_handlers::notify_link_changed_hex(&state, actor_hex);
                 tracing::info!(
                     "Bluesky account linked: actor={actor_hex} did={did_str} handle={handle}"
                 );

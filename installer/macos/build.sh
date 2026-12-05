@@ -28,6 +28,10 @@
 #   FAUNA_APPLE_ID            Apple ID for notarization
 #   FAUNA_TEAM_ID             Apple Developer Team ID
 #   FAUNA_NOTARY_PASSWORD     App-specific password for notarytool
+#
+# Optional, both or neither (read by sign-app-bundle.sh, which embeds them):
+#   FAUNA_APP_PROVISION_PROFILE    the app's Developer ID provisioning profile
+#   FAUNA_APPEX_PROVISION_PROFILE  the File Provider appex's
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

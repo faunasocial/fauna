@@ -26,6 +26,7 @@
 // witness goes red.
 
 import { rpcCall } from '#lib/rpc';
+import type { Possibility } from '#lib/mail-gate';
 import { wasmCoreModule } from '#lib/wasm';
 import { resolveLocalized, type LocalizedText } from '#lib/i18n/localized';
 
@@ -212,6 +213,17 @@ export function paymentsWebhookUrl(
  */
 export function paymentsReturnUrl(siteUrl: string, kind: string): string {
   return wasmCoreModule().paymentsReturnUrl(siteUrl, kind) as string;
+}
+
+/**
+ * `subscription-provider-form-return-url-copy-button`'s answer — the shared
+ * `fauna_client_payments::return_url_copy_possibility` over the creator's
+ * web-site origin (`null` while they have no public web address). The button
+ * paints from it and the copy handler asks it first (`docs/goal/ui/README.md`
+ * § Offer only what is possible, rule 6).
+ */
+export function paymentsReturnUrlCopyPossibility(siteOrigin: string | null): Possibility {
+  return wasmCoreModule().paymentsReturnUrlCopyPossibility(siteOrigin ?? undefined) as Possibility;
 }
 
 // ── the resolved formatters (moved out of `#lib/value-format` — see the header) ──

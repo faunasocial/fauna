@@ -113,14 +113,23 @@
                         SetField="{x:Bind ViewModel.SetDnsCred}"
                         GetField="{x:Bind ViewModel.GetDnsCred}"
                         HostedAuthLabel="{x:Bind ViewModel.HostedAuthLabelDns}"
-                        HostedAuthEnabled="{x:Bind ViewModel.HostedAuthEnabledDns}"
+                        HostedAuthAnswer="{x:Bind ViewModel.HostedAuthAnswerDns}"
                         HostedAuthRun="{x:Bind ViewModel.HostedAuthRunDns}" />
 
-                    <Button AutomationProperties.AutomationId="{x:Bind ids:Ids.DnsVerifyButton}"
+                    <!-- Painted from the shared verify_dns_possibility in code-behind
+                         (RepaintVerify), never a bool binding. -->
+                    <Button x:Name="VerifyButton"
+                            AutomationProperties.AutomationId="{x:Bind ids:Ids.DnsVerifyButton}"
                             Content="{loc:Localize Key=provisioning/verify_credentials}"
-                            IsEnabled="{x:Bind ViewModel.CanVerifyDns, Mode=OneWay}"
                             Command="{Binding VerifyDnsCommand}"
                             HorizontalAlignment="Stretch" />
+
+                    <!-- The blocked answer's reason, within eyeshot of the button
+                         (ui/README.md § Offer only what is possible, rule 2);
+                         painted with the button by ApplyPossibility. -->
+                    <TextBlock x:Name="VerifyReasonText"
+                               FontSize="11" Opacity="0.7" TextWrapping="Wrap"
+                               Visibility="Collapsed" />
 
                     <TextBlock AutomationProperties.AutomationId="{x:Bind ids:Ids.DnsStatusText}"
                                Text="{x:Bind ViewModel.DnsStatusText, Mode=OneWay}"

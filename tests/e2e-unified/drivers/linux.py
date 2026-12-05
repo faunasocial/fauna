@@ -295,6 +295,11 @@ class LinuxBridgeDriver(HttpBridgeDriver):
     the session.
     """
 
+    # `GET /registry` records carry the agent's `in_view` (the `in-viewport`
+    # rule, measured in the same walk), so `visible_ids` answers the frame
+    # record's frame from that one read (`http_bridge.py::visible_ids`).
+    _registry_measures_in_view = True
+
     # linux's OS region setting is the POSIX locale's territory.
     REGION_SOURCE_KEY = "source_system_locale"
 
@@ -310,6 +315,36 @@ class LinuxBridgeDriver(HttpBridgeDriver):
     def is_linux(self) -> bool:
         return True
 
+    def set_window_size(self, layout_class: str, *, short: bool = False,
+                        timeout: float = 15.0) -> None:
+        """Size the app's window to the narrowest width of ``layout_class``
+        (`fauna_e2e_agent::SET_WINDOW_SIZE`; the app adds its own text scale and
+        decoration) and wait until its state reports that class — its one width
+        observer decides it (`apps/fauna-linux/src/layout_class.rs`).
+
+        ``short`` is refused: the desktop floor is 480 units tall, which IS the
+        short line, so a linux window is never short (`docs/goal/ui/README.md`
+        § Navigation model → *Floors*)."""
+        from helpers.waiting import wait_until
+
+        from .base import LAYOUT_CLASSES
+
+        if layout_class not in LAYOUT_CLASSES:
+            raise ValueError(f"{layout_class!r} is not one of {LAYOUT_CLASSES}")
+        if short:
+            raise NotImplementedError(
+                "a linux window is never short: its 480-unit floor is the short line"
+            )
+        self.call_command("set_window_size", {"layout_class": layout_class})
+        wait_until(
+            lambda: self.get_state("layout_class") == layout_class or None,
+            timeout,
+            diagnose=lambda: (
+                f"linux never reported layout_class {layout_class!r} after "
+                f"set_window_size; it reports {self.get_state('layout_class')!r}"
+            ),
+        )
+
     def get_clipboard_text(self) -> str | None:
         """The display clipboard's text, read in-process from GDK's clipboard
         object by the agent's GET /clipboard/text (`automation/agent.rs`
@@ -319,6 +354,15 @@ class LinuxBridgeDriver(HttpBridgeDriver):
         if "error" in reply:
             raise RuntimeError(f"linux clipboard read refused: {reply['error']}")
         return reply.get("text")
+
+    # The in-process agent serves POST /element/select-text and POST
+    # /page/selection (`automation/agent.rs` ``select_text`` /
+    # ``current_selection``): the selection is made with the label's own Select
+    # All — gtk's ``selection.select-all``, its context menu's item, after the
+    # focus a click gives — since a drag cannot be made in-process (a gesture
+    # signal emitted with no input event selects nothing); a label
+    # `read_text.rs` left unselectable selects nothing and reads False.
+    _serves_select_text = True
 
     # The in-process agent serves POST /element/scroll-into-view (a targeted
     # vadjustment scroll on the nearest ScrolledWindow ancestor), so

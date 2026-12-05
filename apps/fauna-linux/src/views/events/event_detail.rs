@@ -25,16 +25,17 @@ use crate::client::FaunaClient;
 use crate::i18n::strings::events as events_strings;
 use crate::rows::EventRow;
 
-const PANEL_WIDTH: i32 = 340;
-
 /// Build the persistent detail panel container and render its initial state
 /// (empty, since no event is selected at startup).
 pub fn build_detail_panel(
     state: &Rc<RefCell<CalendarViewState>>,
     client: &Rc<FaunaClient>,
 ) -> gtk::Box {
+    // No width request: the panel takes its content's width beside the main
+    // area at `large` and the pane's width where it is pushed below that
+    // (`layout_class::three_regions`), never more than the 320-unit floor
+    // (`docs/goal/ui/README.md` § Navigation model → *Floors*).
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    panel.set_width_request(PANEL_WIDTH);
     refresh_event_detail_panel(&panel, state, client);
     panel
 }
@@ -64,12 +65,17 @@ pub fn refresh_event_detail_panel(
             }
             None => {
                 panel.append(&build_empty_detail());
+                // No event opened: below `large` the detail is not pushed.
+                crate::layout_class::set_third_open(panel, false);
                 return;
             }
         }
     };
 
     panel.append(&build_detail_content(&event, &attendees, reminder, client));
+    // An opened event pushes the detail over the grid below `large`
+    // (`layout_class::three_regions`).
+    crate::layout_class::set_third_open(panel, true);
 }
 
 /// The empty-state shown when no event is selected.
@@ -125,6 +131,10 @@ fn build_detail_content(
     };
     let time_label = gtk::Label::new(Some(&range));
     time_label.set_halign(gtk::Align::Start);
+    // The range wraps rather than ask the pushed pane for more than the
+    // compact floor gives (`docs/goal/ui/README.md` § Navigation model → *Floors*).
+    time_label.set_wrap(true);
+    time_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     time_label.add_css_class("dim-label");
     crate::testid::set_test_id(&time_label, ids::EVENT_DETAIL_TIME);
     content.append(&time_label);
@@ -157,8 +167,11 @@ fn build_detail_content(
 
     // RSVP buttons.
     content.append(&section_heading(events_strings::rsvp::TITLE));
-    let rsvp_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    rsvp_box.set_margin_top(4);
+    // A wrapping row: the three never ask the pushed pane for more than the
+    // compact floor gives (`docs/goal/ui/README.md` § Navigation model → *Floors*).
+    let rsvp_box = crate::views::layout::action_row();
+    rsvp_box.set_margin_start(0);
+    rsvp_box.set_margin_end(0);
 
     let going_btn = gtk::Button::with_label(events_strings::rsvp::GOING);
     going_btn.add_css_class("suggested-action");
@@ -171,7 +184,7 @@ fn build_detail_content(
         &event.id,
         RsvpResponse::Going,
     );
-    rsvp_box.append(&going_btn);
+    crate::views::layout::append_action(&rsvp_box, &going_btn);
 
     let interested_btn = gtk::Button::with_label(events_strings::rsvp::INTERESTED);
     crate::testid::set_test_id(&interested_btn, ids::EVENT_DETAIL_RSVP_INTERESTED);
@@ -183,7 +196,7 @@ fn build_detail_content(
         &event.id,
         RsvpResponse::Interested,
     );
-    rsvp_box.append(&interested_btn);
+    crate::views::layout::append_action(&rsvp_box, &interested_btn);
 
     let decline_btn = gtk::Button::with_label(crate::i18n::strings::common::DECLINE);
     decline_btn.add_css_class("destructive-action");
@@ -196,7 +209,7 @@ fn build_detail_content(
         &event.id,
         RsvpResponse::Declined,
     );
-    rsvp_box.append(&decline_btn);
+    crate::views::layout::append_action(&rsvp_box, &decline_btn);
 
     content.append(&rsvp_box);
 

@@ -249,6 +249,8 @@ def test_a_toolkit_app_is_fully_covered_by_the_two_shape_invariants():
         "region-block-never-silent",
         "nest-block-never-silent",
         "painted-text-has-area",
+        "no-sideways-scroll",
+        "first-view-reachable",
     ]
 
 
@@ -264,6 +266,8 @@ def test_an_unobservable_frame_is_not_a_violation():
             "region-block-never-silent",
             "nest-block-never-silent",
             "painted-text-has-area",
+            "no-sideways-scroll",
+            "first-view-reachable",
         ],
     )
 
@@ -413,6 +417,71 @@ def test_a_malformed_painted_text_area_is_a_violation():
     assert _names(_text_area(_starved(id=""))) == ["painted-text-has-area"]
     assert _names(_text_area(_starved(text=None))) == ["painted-text-has-area"]
     assert _names(_text_area(_starved(pane={"width": 186.0}))) == ["painted-text-has-area"]
+
+
+# ── no-sideways-scroll / first-view-reachable (layout classes (1) and (3)) ──
+#
+# Shape: `fauna_e2e_contract::LayoutReach`. macos publishes both from its own
+# layout (`AutomationRegistry.laidOutBoxes`); every other app is `n/a`.
+
+
+def _overflowing(**over):
+    entry = {"id": "feed-compose-dialog", "left": 0.0, "right": 480.0, "room": 320.0}
+    entry.update(over)
+    return entry
+
+
+def _unreachable(**over):
+    entry = {"id": "backups-restore-button", "top": 560.0, "bottom": 620.0, "room": 600.0}
+    entry.update(over)
+    return entry
+
+
+def _reach(overflowing=(), unreachable=()):
+    return {
+        "sideways_overflow": {"overflowing": list(overflowing)},
+        "first_view_reach": {"unreachable": list(unreachable)},
+    }
+
+
+def test_clean_layout_reach_readings_are_no_violation():
+    violations, not_applicable = frame_invariants.evaluate(_reach())
+    assert violations == []
+    assert "no-sideways-scroll" not in not_applicable
+    assert "first-view-reachable" not in not_applicable
+
+
+def test_a_sheet_wider_than_its_window_is_a_sideways_overflow():
+    violations = _violations(_reach(overflowing=[_overflowing()]))
+    assert len(violations) == 1
+    assert violations[0].startswith("no-sideways-scroll:")
+    assert "feed-compose-dialog" in violations[0] and "320" in violations[0]
+
+
+def test_a_sub_unit_residue_is_not_an_overflow():
+    assert _names(_reach(overflowing=[_overflowing(right=320.6)])) == []
+
+
+def test_content_past_the_bottom_with_no_scroll_is_unreachable():
+    violations = _violations(_reach(unreachable=[_unreachable()]))
+    assert len(violations) == 1
+    assert violations[0].startswith("first-view-reachable:")
+    assert "backups-restore-button" in violations[0]
+
+
+def test_a_sub_unit_residue_is_reachable():
+    assert _names(_reach(unreachable=[_unreachable(bottom=600.5)])) == []
+
+
+def test_malformed_layout_reach_readings_are_violations():
+    assert _names({"sideways_overflow": None}) == ["no-sideways-scroll"]
+    assert _names({"sideways_overflow": {}}) == ["no-sideways-scroll"]
+    assert _names({"sideways_overflow": {"overflowing": ["x"]}}) == ["no-sideways-scroll"]
+    assert _names(_reach(overflowing=[_overflowing(id="")])) == ["no-sideways-scroll"]
+    assert _names(_reach(overflowing=[_overflowing(right="480")])) == ["no-sideways-scroll"]
+    assert _names({"first_view_reach": None}) == ["first-view-reachable"]
+    assert _names({"first_view_reach": {"unreachable": None}}) == ["first-view-reachable"]
+    assert _names(_reach(unreachable=[_unreachable(room=True)])) == ["first-view-reachable"]
 
 
 # ── absent vs. published-as-null ────────────────────────────────────────────

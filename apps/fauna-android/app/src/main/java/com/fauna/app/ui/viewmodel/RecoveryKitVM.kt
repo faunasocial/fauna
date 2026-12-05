@@ -13,7 +13,10 @@ import com.fauna.app.core.InheritedFilterMarks
 import com.fauna.app.core.ShellLog
 import com.fauna.app.core.StolenCeremonyHold
 import com.fauna.app.core.SuccessionHandoff
+import com.fauna.app.ui.util.askForm
+import com.fauna.app.ui.util.formRefusal
 import com.fauna.app.ui.util.getStringFmt
+import com.fauna.app.ui.util.isPossible
 import com.fauna.app.ui.util.resolveLocalized
 import com.fauna.ffi.FfiConnectionState
 import com.fauna.ffi.FfiDeadGenerations
@@ -22,7 +25,9 @@ import com.fauna.ffi.FfiOwedNestEntry
 import com.fauna.ffi.FfiOwedNestsView
 import com.fauna.ffi.FfiRecoveryKitStatus
 import com.fauna.ffi.FfiStolenOutcome
+import com.fauna.ffi.recoveryLetGoPossibility
 import com.fauna.ffi.recoveryOwedNestsAfterDismiss
+import com.fauna.ffi.recoveryStolenEntryPossibility
 import com.fauna.ffi.FfiSweepView
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -33,6 +38,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import uniffi.fauna_core.LocalizedText
+import uniffi.fauna_core.Possibility
 import javax.inject.Inject
 
 /**
@@ -67,8 +73,6 @@ import javax.inject.Inject
  *   tap cannot start a second irreversible ceremony.
  * @property deadGenerations the account runtime's dead read, taken at hydrate
  *   and REPLACED by each let-go's refreshed read — `null` until it resolves.
- * @property letGoConfirmWord shared Rust's let-go confirm word, read with the
- *   dead read — `null` until then, which arms nothing.
  * @property letGoConfirmInput the type-to-confirm buffer behind
  *   `recovery-kit-let-go-confirm-field`.
  * @property owedNests the successor's owed-nests list (`settings.md`
@@ -87,7 +91,6 @@ data class RecoveryKitUiState(
     val sweepView: FfiSweepView? = null,
     val busy: Boolean = false,
     val deadGenerations: FfiDeadGenerations? = null,
-    val letGoConfirmWord: String? = null,
     val letGoConfirmInput: String = "",
     val owedNests: FfiOwedNestsView? = null,
     val owedDismissPending: FfiOwedNestEntry? = null,
@@ -101,10 +104,23 @@ data class RecoveryKitUiState(
     val letGoStatus: LocalizedText?
         get() = deadGenerations?.unreadableStatus
 
-    /** Whether `recovery-kit-let-go-button` is armed — on the shared confirm
-     *  word alone (apple's `letGoArmed`). An unread word arms nothing. */
+    /** `recovery-kit-let-go-button`'s answer — the shared
+     *  `let_go_possibility` (`ui/README.md` § Offer only what is possible,
+     *  rules 2, 4 and 6) over the dead read and the typed word: absent while
+     *  nothing is dead (or the read is not in), blocked until the
+     *  never-localized word, else possible. No word is compared here. */
+    val letGoAnswer: Possibility
+        get() = askForm {
+            recoveryLetGoPossibility(
+                deadGenerations ?: FfiDeadGenerations(generationIds = emptyList(), unreadableStatus = null),
+                letGoConfirmInput,
+            )
+        }
+
+    /** Whether `recovery-kit-let-go-button` is armed: [letGoAnswer] possible
+     *  and no ceremony already in flight. */
     val letGoArmed: Boolean
-        get() = letGoConfirmWord != null && letGoConfirmInput == letGoConfirmWord && !busy
+        get() = letGoAnswer.isPossible && !busy
 
     /** The phrase field renders while a ceremony that consumes one is
      *  reachable — replace, stolen, veto or the no-escrow re-seal (tui's
@@ -129,11 +145,19 @@ data class RecoveryKitUiState(
     val stolenVisible: Boolean
         get() = status?.allowsStolen != false
 
-    /** Whether `identity-stolen-button` is armed — a SECOND condition beside
+    /** `identity-stolen-button`'s draft answer — the shared
+     *  `stolen_entry_possibility` (`ui/README.md` § Offer only what is
+     *  possible, rule 4's form case): a kit pasted, then the confirm field
+     *  holding the never-localized word. A SECOND condition beside
      *  [stolenVisible], since `allowsStolen` is unconditionally true: this gate
      *  is the only thing between a stray tap and a re-pointed account. */
+    val stolenAnswer: Possibility
+        get() = askForm { recoveryStolenEntryPossibility(phraseInput, stolenConfirmInput) }
+
+    /** Whether `identity-stolen-button` is armed: [stolenAnswer] possible and
+     *  no ceremony already in flight. */
     val stolenArmed: Boolean
-        get() = stolenConfirmInput == RecoveryKitVM.STOLEN_CONFIRM_WORD && !busy
+        get() = stolenAnswer.isPossible && !busy
 
     // `toString` never carries the secret, the URI that embeds it, or the
     // typed phrase — a logged state must not leak a root secret.
@@ -299,16 +323,14 @@ class RecoveryKitVM @Inject constructor(
     }
 
     /**
-     * Read the dead generations — and the shared confirm word beside them —
-     * from the account runtime, at hydrate (apple's `loadDeadGenerations`).
+     * Read the dead generations from the account runtime, at hydrate (apple's `loadDeadGenerations`).
      * The read never throws (`recovery_dead_generations` folds a missing
      * runtime or a failed read into the empty answer): a let-go that cannot be
      * shown is not offered.
      */
     suspend fun loadDeadGenerations() {
         val dead: FfiDeadGenerations? = api.recoveryDeadGenerations()
-        val word: String? = api.recoveryLetGoConfirmWord()
-        _state.update { it.copy(deadGenerations = dead, letGoConfirmWord = word) }
+        _state.update { it.copy(deadGenerations = dead) }
     }
 
     /**
@@ -376,8 +398,8 @@ class RecoveryKitVM @Inject constructor(
     fun letGo() {
         val s = _state.value
         if (s.busy) return
-        if (!s.letGoArmed) {
-            setError(context.getString(R.string.settings_recovery_kit_let_go_confirm_placeholder))
+        formRefusal(context, s.letGoAnswer)?.let { refusal ->
+            refusal.reason?.let { setError(it) }
             return
         }
         val ids = s.deadGenerations?.generationIds ?: return
@@ -441,9 +463,10 @@ class RecoveryKitVM @Inject constructor(
     /**
      * `identity-stolen-button` — the irreversible succession ceremony.
      *
-     * Both gates are re-checked HERE: the `SUCCEED` literal first (an armed
-     * render is not proof — a test agent driving the id reaches this handler),
-     * then the kit in hand.
+     * The draft answer the button is painted from ([RecoveryKitUiState.stolenAnswer])
+     * is asked again HERE — an armed render is not proof, a test agent driving
+     * the id reaches this handler — and refuses with its own line: the kit
+     * first, then the `SUCCEED` literal.
      *
      * On the persisted landed arm the account belongs to a new identity and this
      * session's bearers were revoked inside the nest's own transaction, so
@@ -457,12 +480,8 @@ class RecoveryKitVM @Inject constructor(
     fun succeedWithHeldKit(predecessorActorIdHex: String?, onSucceeded: (String) -> Unit) {
         val s = _state.value
         if (s.busy) return
-        if (s.stolenConfirmInput != STOLEN_CONFIRM_WORD) {
-            setError(context.getString(R.string.settings_recovery_kit_stolen_confirm_placeholder))
-            return
-        }
-        if (s.phraseInput.isEmpty()) {
-            setError(context.getString(R.string.settings_recovery_kit_kit_phrase_required))
+        formRefusal(context, s.stolenAnswer)?.let { refusal ->
+            setError(refusal.reason)
             return
         }
         _state.update { it.copy(busy = true) }

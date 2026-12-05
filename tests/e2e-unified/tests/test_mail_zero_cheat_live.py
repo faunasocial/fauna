@@ -76,7 +76,7 @@ import pytest
 
 from helpers.live_admin import (
     approve_pending_bridges,
-    enable_mail,
+    enable_mail_login,
     reach_admin_shell,
     wait_connected,
     wait_logged_in,
@@ -173,7 +173,9 @@ def test_live_mail_receive_ui_only(app):
     wait_connected(app)
 
     # 3) Enable mail (PLAIN password) via the mail-settings UI.
-    enable_mail(app, PASSWORD)
+    #    The re-claim restored the mailbox the first claim auto-minted
+    #    (generated password): PASSWORD's login may be the E2E credential.
+    login = enable_mail_login(app, ADDRESS, PASSWORD)
 
     # 4) Approve the co-located mail bridge via the admin UI, wait for IMAPS.
     approve_pending_bridges(app)
@@ -197,7 +199,7 @@ def test_live_mail_receive_ui_only(app):
     ctx = ssl.create_default_context()  # full verification — real ACME cert
     imap = imaplib.IMAP4_SSL(MAIL_HOST, IMAP_PORT, ssl_context=ctx)
     try:
-        imap.login(ADDRESS, PASSWORD)
+        imap.login(login, PASSWORD)
         typ, data = imap.append("INBOX", "", imaplib.Time2Internaldate(time.time()), raw)
         assert typ == "OK", f"IMAP APPEND failed: {typ} {data!r}"
     finally:

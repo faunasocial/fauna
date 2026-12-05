@@ -95,8 +95,12 @@
 //! address to the OS opener; the grant connects by itself and the step moves
 //! on to Scope with nothing more pressed. The Progress repaint tick also runs
 //! while a sign-in is in flight, so the code appears without a click. A
-//! platform without a registration paints the unavailable sentence and keeps
-//! the button inert (`MailImportSnapshot::microsoft_signin_available`).
+//! The Outlook source paints from ONE shared answer,
+//! `MailImportSnapshot::outlook_source_possibility()` (`ui/README.md` § Offer
+//! only what is possible, rules 2 and 6): a build with no sign-in transport
+//! leaves Outlook out of the source picker; a deployment without a
+//! registration paints the unavailable sentence and keeps the button inert,
+//! its reason on the tooltip.
 //!
 //! # The Entries ARE the draft buffers, committed at the transition
 //!
@@ -140,10 +144,11 @@ use std::sync::Arc;
 use adw::prelude::*;
 
 use fauna_client_mail_settings::{
-    DEFAULT_MAX_SIZE_MB, ImportPauseReason, ImportSessionState, ImportSourceKind, ImportStep,
-    ImportTlsMode, MailImportAction, MailImportMachine, MailImportSnapshot, MicrosoftSignInState,
-    SOURCE_KINDS, TLS_MODES, import_source_kind_label, import_tls_mode_label,
+    DEFAULT_MAX_SIZE_MB, ImportSessionState, ImportSourceKind, ImportStep, ImportTlsMode,
+    MailImportAction, MailImportMachine, MailImportSnapshot, MicrosoftSignInState, SOURCE_KINDS,
+    TLS_MODES, import_source_kind_label, import_tls_mode_label,
 };
+use fauna_core::possibility::Possibility;
 use fauna_core::secret::SecretString;
 
 use crate::async_helper::spawn_with_snapshot;
@@ -234,11 +239,23 @@ fn microsoft_sign_in_in_flight(snap: &MailImportSnapshot) -> bool {
 
 /// Paint one copy of the sign-in rows from `snap`; `shown` says whether the
 /// step hosting them is the one asking for Microsoft.
+///
+/// The button is painted through the seam (`crate::possible::paint`) from the
+/// shared Outlook answer: absent → the rows are not shown at all; blocked →
+/// inert with the reason on its tooltip and the unavailable sentence under it
+/// (the rows may sit on a hidden step, so the reason never rides a line the
+/// step hides); possible → live. A sign-in in flight only narrows it further.
 fn render_microsoft_rows(m: &MicrosoftRows, snap: &MailImportSnapshot, shown: bool) {
-    let available = snap.microsoft_signin_available;
+    let answer = snap.outlook_source_possibility();
+    let available = answer.is_possible();
+    let blocked = matches!(answer, Possibility::Blocked { .. });
+    let shown = shown && answer.is_shown();
     m.row.set_visible(shown);
-    m.button
-        .set_sensitive(available && !microsoft_sign_in_in_flight(snap));
+    crate::possible::paint(&m.button, None, answer);
+    if microsoft_sign_in_in_flight(snap) {
+        // Narrowing only: the answer already decided whether it may be live.
+        m.button.set_sensitive(false);
+    }
     let waiting = snap.microsoft_signin.as_ref().filter(|v| {
         shown && available && v.state == MicrosoftSignInState::Waiting && !v.user_code.is_empty()
     });
@@ -251,7 +268,7 @@ fn render_microsoft_rows(m: &MicrosoftRows, snap: &MailImportSnapshot, shown: bo
         crate::testid::set_test_attr_text(&m.code_label, "code", &v.user_code);
         crate::testid::set_test_attr_text(&m.code_label, "url", &v.verification_uri);
     }
-    let note = if shown && !available {
+    let note = if shown && blocked {
         Some(S::MICROSOFT_UNAVAILABLE)
     } else if waiting.is_some() {
         Some(S::MICROSOFT_WAITING)
@@ -272,6 +289,9 @@ struct ImportWidgets {
     // Step 1 — Source.
     source_group: adw::PreferencesGroup,
     source_picker: gtk::DropDown,
+    /// The source kinds the picker offers now, in picker order
+    /// ([`offered_source_kinds`]); the picker's positions index into it.
+    source_kinds: Rc<std::cell::RefCell<Vec<ImportSourceKind>>>,
     username_row: adw::ActionRow,
     username_input: gtk::Entry,
     app_password_row: adw::ActionRow,
@@ -297,9 +317,15 @@ struct ImportWidgets {
     date_from_input: gtk::Entry,
     max_size_input: gtk::Entry,
     import_duplicates_toggle: gtk::CheckButton,
+    /// The Scope step's `wizard-next-button` — painted from
+    /// `MailImportSnapshot::next_possibility` over the typed since-date draft
+    /// ([`paint_scope_answers`]).
+    scope_next: gtk::Button,
 
     // Step 3 — Confirm.
     confirm_group: adw::PreferencesGroup,
+    /// `mail-import-start-button` — painted from `start_possibility`.
+    start_button: gtk::Button,
     confirm_summary: gtk::Label,
 
     // Step 4 — Progress.
@@ -309,6 +335,13 @@ struct ImportWidgets {
     progress_controls_row: adw::ActionRow,
     restart_button: gtk::Button,
     dismiss_row: adw::ActionRow,
+    // The Progress step's other controls, painted from their shared answers in
+    // `render` (clones of the buttons `WizardButtons` wires).
+    pause_button: gtk::Button,
+    resume_button: gtk::Button,
+    cancel_button: gtk::Button,
+    dismiss_button: gtk::Button,
+    forget_button: gtk::Button,
     // The credential a session adopted after a restart asks for beside Resume
     // (`MailImportSnapshot::resume_needs_credentials`, § Resume protocol step
     // 2): the Source step's own fields for the session's provider, repainted
@@ -403,19 +436,46 @@ fn tls_mode_label(mode: ImportTlsMode) -> String {
     import_tls_mode_label(mode).resolve(crate::i18n::strings::lookup)
 }
 
-/// `ImportSourceKind` for a DropDown position. An out-of-range index keeps the
-/// ratified default (Gmail) rather than panicking — the
-/// `mail_export::format_at` contract.
-fn source_kind_at(index: u32) -> ImportSourceKind {
+/// The source kinds the picker offers for the shared Outlook answer: every
+/// kind, except Outlook when the answer is absent — a build with no Microsoft
+/// sign-in transport can never import from it (`ui/README.md` § Offer only
+/// what is possible, rule 2; tui's `source_kind_options`).
+fn offered_source_kinds(outlook: &Possibility) -> Vec<ImportSourceKind> {
     SOURCE_KINDS
+        .into_iter()
+        .filter(|kind| *kind != ImportSourceKind::Outlook || outlook.is_shown())
+        .collect()
+}
+
+/// `ImportSourceKind` for a DropDown position over the offered `kinds`. An
+/// out-of-range index keeps the ratified default (Gmail) rather than panicking
+/// — the `mail_export::format_at` contract.
+fn source_kind_at(kinds: &[ImportSourceKind], index: u32) -> ImportSourceKind {
+    kinds
         .get(index as usize)
         .copied()
         .unwrap_or(ImportSourceKind::Gmail)
 }
 
-/// DropDown position for an `ImportSourceKind`.
-fn source_kind_index(kind: ImportSourceKind) -> u32 {
-    SOURCE_KINDS.iter().position(|k| *k == kind).unwrap_or(0) as u32
+/// DropDown position for an `ImportSourceKind` over the offered `kinds`.
+fn source_kind_index(kinds: &[ImportSourceKind], kind: ImportSourceKind) -> u32 {
+    kinds.iter().position(|k| *k == kind).unwrap_or(0) as u32
+}
+
+/// Re-offer the picker's kinds when the shared Outlook answer changes what is
+/// offered (the caller holds the echo guard: replacing the model moves the
+/// selection).
+fn paint_source_options(w: &ImportWidgets, snap: &MailImportSnapshot) {
+    let kinds = offered_source_kinds(&snap.outlook_source_possibility());
+    if *w.source_kinds.borrow() == kinds {
+        return;
+    }
+    if let Some(model) = w.source_picker.model().and_downcast::<gtk::StringList>() {
+        let labels: Vec<String> = kinds.iter().copied().map(source_kind_label).collect();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        model.splice(0, model.n_items(), &refs);
+    }
+    *w.source_kinds.borrow_mut() = kinds;
 }
 
 /// `ImportTlsMode` for a DropDown position; out-of-range keeps Implicit.
@@ -481,7 +541,14 @@ fn build_page_parts() -> (adw::PreferencesPage, ImportWidgets, WizardButtons) {
         .title(S::SOURCE_TITLE)
         .build();
 
-    let source_options: Vec<String> = SOURCE_KINDS.into_iter().map(source_kind_label).collect();
+    // Every kind until the first snapshot answers for Outlook (rule 5: not
+    // known yet is not absent); `paint_source_options` re-offers from then on.
+    let source_kinds = offered_source_kinds(&Possibility::once_read(false));
+    let source_options: Vec<String> = source_kinds
+        .iter()
+        .copied()
+        .map(source_kind_label)
+        .collect();
     let source_refs: Vec<&str> = source_options.iter().map(String::as_str).collect();
     let source_picker = gtk::DropDown::from_strings(&source_refs);
     source_picker.set_valign(gtk::Align::Center);
@@ -831,6 +898,7 @@ fn build_page_parts() -> (adw::PreferencesPage, ImportWidgets, WizardButtons) {
         error_label,
         source_group,
         source_picker,
+        source_kinds: Rc::new(std::cell::RefCell::new(source_kinds)),
         username_row,
         username_input,
         app_password_row,
@@ -852,6 +920,8 @@ fn build_page_parts() -> (adw::PreferencesPage, ImportWidgets, WizardButtons) {
         mailboxes_placeholder,
         scope_group,
         date_from_input,
+        scope_next: scope_next.clone(),
+        start_button: start_button.clone(),
         max_size_input,
         import_duplicates_toggle,
         confirm_group,
@@ -862,6 +932,11 @@ fn build_page_parts() -> (adw::PreferencesPage, ImportWidgets, WizardButtons) {
         progress_controls_row,
         restart_button,
         dismiss_row,
+        pause_button: pause_button.clone(),
+        resume_button: resume_button.clone(),
+        cancel_button: cancel_button.clone(),
+        dismiss_button: dismiss_button.clone(),
+        forget_button: forget_button.clone(),
         resume_notice,
         quota_notice,
         quota_skip_rest_button,
@@ -901,6 +976,20 @@ fn build_page_parts() -> (adw::PreferencesPage, ImportWidgets, WizardButtons) {
 
 /// The interaction buttons threaded into `wire_machine` (kept out of
 /// `ImportWidgets`, which only holds widgets `render()` writes into).
+impl ImportWidgets {
+    /// The Progress step's controls, as [`apply_progress_controls`] paints them.
+    fn progress_controls(&self) -> ProgressControls<'_> {
+        ProgressControls {
+            controls_row: &self.progress_controls_row,
+            run_buttons: [&self.pause_button, &self.resume_button, &self.cancel_button],
+            restart_button: &self.restart_button,
+            dismiss_row: &self.dismiss_row,
+            dismiss_button: &self.dismiss_button,
+            skip_rest_button: &self.quota_skip_rest_button,
+        }
+    }
+}
+
 struct WizardButtons {
     connect_button: gtk::Button,
     scope_back: gtk::Button,
@@ -920,7 +1009,30 @@ struct WizardButtons {
 /// wire every interaction. Returns the page's context, for the push re-read;
 /// `None` (and a no-op) when no client is available (the unit test).
 fn wire_machine(widgets: ImportWidgets, b: WizardButtons) -> Option<Rc<ImportCtx>> {
-    let client = crate::settings::get_client()?;
+    let Some(client) = crate::settings::get_client() else {
+        // No machine: every gesture says so on `error-message` (rule 7:
+        // never silent) instead of doing nothing.
+        super::mail_gate::wire_unbuilt(
+            &widgets.error_label,
+            &[
+                &b.connect_button,
+                &b.scope_back,
+                &b.scope_next,
+                &b.confirm_back,
+                &b.start_button,
+                &b.pause_button,
+                &b.resume_button,
+                &b.cancel_button,
+                &b.forget_button,
+                &b.dismiss_button,
+                &b.view_imported_button,
+                &b.review_skipped_button,
+                &widgets.microsoft.button,
+                &widgets.resume_microsoft.button,
+            ],
+        );
+        return None;
+    };
     let machine = Arc::new(
         crate::mail_glue::build_mail_import_machine(&client)
             .with_source_memory(crate::account_runtime::mail_import_source_store()),
@@ -974,7 +1086,7 @@ fn wire_machine(widgets: ImportWidgets, b: WizardButtons) -> Option<Rc<ImportCtx
                 if ctx.syncing.get() {
                     return;
                 }
-                let kind = source_kind_at(dd.selected());
+                let kind = source_kind_at(&ctx.w.source_kinds.borrow(), dd.selected());
                 apply_source_visibility(&ctx.w, kind);
                 dispatch_actions(&ctx, vec![MailImportAction::SelectSourceKind { kind }]);
             });
@@ -1027,29 +1139,71 @@ fn wire_machine(widgets: ImportWidgets, b: WizardButtons) -> Option<Rc<ImportCtx
             }
         });
     }
-    // Step 2→3 — commit both Scope drafts, then advance.
+    // Step 2→3 — commit both Scope drafts, then advance. The press asks the
+    // answer the button painted from again (rule 6): blocked → its reason on
+    // `error-message`, nothing dispatched.
     {
         let ctx = Rc::clone(&ctx);
-        b.scope_next
-            .connect_clicked(move |_| dispatch_actions(&ctx, scope_next_actions(&ctx)));
+        b.scope_next.connect_clicked(move |_| {
+            if crate::form_gate::refuse(&scope_next_answer(&ctx), &ctx.w.error_label) {
+                return;
+            }
+            dispatch_actions(&ctx, scope_next_actions(&ctx));
+        });
+    }
+    // The since-date draft is committed only at Next, so Next repaints from the
+    // answer over it as it is typed.
+    {
+        let ctx = Rc::clone(&ctx);
+        ctx.w.date_from_input.clone().connect_changed(move |_| {
+            paint_scope_answers(&ctx, &ctx.machine.snapshot());
+        });
     }
 
     wire_dispatch(&ctx, &b.scope_back, MailImportAction::Back);
     wire_dispatch(&ctx, &b.confirm_back, MailImportAction::Back);
-    wire_dispatch(&ctx, &b.start_button, MailImportAction::Start);
-    wire_dispatch(&ctx, &b.pause_button, MailImportAction::Pause);
-    wire_dispatch(
+    {
+        let ctx = Rc::clone(&ctx);
+        b.start_button.connect_clicked(move |_| {
+            let answer = ctx.machine.snapshot().start_possibility();
+            if crate::form_gate::refuse(&answer, &ctx.w.error_label) {
+                return;
+            }
+            dispatch_actions(&ctx, vec![MailImportAction::Start]);
+        });
+    }
+    // Each Progress-step control asks its shared answer again at the press
+    // (rule 6): refused with the reason on `error-message`, nothing dispatched.
+    wire_asked(
+        &ctx,
+        &b.pause_button,
+        MailImportAction::Pause,
+        MailImportSnapshot::run_control_possibility,
+    );
+    wire_asked(
         &ctx,
         &ctx.w.restart_button,
         MailImportAction::RestartRebuiltMailboxes,
+        MailImportSnapshot::restart_possibility,
     );
-    wire_dispatch(
+    wire_asked(
         &ctx,
         &ctx.w.quota_skip_rest_button,
         MailImportAction::SkipRest,
+        MailImportSnapshot::skip_rest_possibility,
     );
-    wire_dispatch(&ctx, &b.forget_button, MailImportAction::ForgetSource);
-    wire_dispatch(&ctx, &b.dismiss_button, MailImportAction::Dismiss);
+    wire_asked(
+        &ctx,
+        &b.forget_button,
+        MailImportAction::ForgetSource,
+        MailImportSnapshot::forget_source_possibility,
+    );
+    wire_asked(
+        &ctx,
+        &b.dismiss_button,
+        MailImportAction::Dismiss,
+        MailImportSnapshot::dismiss_possibility,
+    );
     // The import-duplicates toggle dispatches the new value. The state marker is
     // re-applied SYNCHRONOUSLY for the reason spelled out on the mailbox rows.
     {
@@ -1074,8 +1228,13 @@ fn wire_machine(widgets: ImportWidgets, b: WizardButtons) -> Option<Rc<ImportCtx
     // was adopted after a restart (shared `resume_actions`).
     {
         let ctx = Rc::clone(&ctx);
-        b.resume_button
-            .connect_clicked(move |_| dispatch_actions(&ctx, resume_actions(&ctx)));
+        b.resume_button.connect_clicked(move |_| {
+            let answer = ctx.machine.snapshot().run_control_possibility();
+            if crate::form_gate::refuse(&answer, &ctx.w.error_label) {
+                return;
+            }
+            dispatch_actions(&ctx, resume_actions(&ctx));
+        });
     }
 
     // View imported has no machine action — it goes to Conversations, where
@@ -1103,7 +1262,12 @@ fn wire_machine(widgets: ImportWidgets, b: WizardButtons) -> Option<Rc<ImportCtx
         true,
         |_| {},
         |_| {},
-        move || dispatch_actions(&cancel_ctx, vec![MailImportAction::Cancel]),
+        move || {
+            let answer = cancel_ctx.machine.snapshot().run_control_possibility();
+            if !crate::form_gate::refuse(&answer, &cancel_ctx.w.error_label) {
+                dispatch_actions(&cancel_ctx, vec![MailImportAction::Cancel]);
+            }
+        },
     );
     Some(ctx)
 }
@@ -1112,6 +1276,25 @@ fn wire_machine(widgets: ImportWidgets, b: WizardButtons) -> Option<Rc<ImportCtx
 fn wire_dispatch(ctx: &Rc<ImportCtx>, button: &gtk::Button, action: MailImportAction) {
     let ctx = Rc::clone(ctx);
     button.connect_clicked(move |_| dispatch_actions(&ctx, vec![action.clone()]));
+}
+
+/// Wire a button whose press first asks `answer` of the machine's snapshot
+/// (the one its paint came from): not possible → refused with the reason on
+/// `error-message`, nothing dispatched.
+fn wire_asked(
+    ctx: &Rc<ImportCtx>,
+    button: &gtk::Button,
+    action: MailImportAction,
+    answer: fn(&MailImportSnapshot) -> Possibility,
+) {
+    let ctx = Rc::clone(ctx);
+    button.connect_clicked(move |_| {
+        let snap = ctx.machine.snapshot();
+        if crate::form_gate::refuse(&answer(&snap), &ctx.w.error_label) {
+            return;
+        }
+        dispatch_actions(&ctx, vec![action.clone()]);
+    });
 }
 
 /// Step 1→2: commit whichever Source-step fields the current kind actually
@@ -1123,7 +1306,7 @@ fn wire_dispatch(ctx: &Rc<ImportCtx>, button: &gtk::Button, action: MailImportAc
 /// here, before the shared fn ever sees a single resolved secret.
 fn connect_actions(ctx: &Rc<ImportCtx>) -> Vec<MailImportAction> {
     let w = &ctx.w;
-    let kind = source_kind_at(w.source_picker.selected());
+    let kind = source_kind_at(&w.source_kinds.borrow(), w.source_picker.selected());
     let secret = match kind {
         ImportSourceKind::Gmail | ImportSourceKind::ICloud => w.app_password_input.text(),
         _ => w.password_input.text(),
@@ -1147,6 +1330,29 @@ fn microsoft_start_actions(ctx: &Rc<ImportCtx>) -> Vec<MailImportAction> {
     } else {
         fauna_client_mail_settings::microsoft_sign_in_actions(&ctx.w.username_input.text())
     }
+}
+
+/// `wizard-next-button`'s answer on the Scope step: the machine's own over
+/// the typed since-date draft (`MailImportSnapshot::with_scope_draft`) —
+/// zero mailboxes, a malformed date (`mailbox-migration.md` § Wizard steps).
+fn scope_next_answer(ctx: &Rc<ImportCtx>) -> Possibility {
+    ctx.machine
+        .snapshot()
+        .with_scope_draft(&ctx.w.date_from_input.text())
+        .next_possibility()
+}
+
+/// Paint Next off Scope and the Start from the machine's answers (Next over
+/// the typed draft); blocked → insensitive with the reason on the tooltip.
+fn paint_scope_answers(ctx: &Rc<ImportCtx>, snap: &MailImportSnapshot) {
+    let w = &ctx.w;
+    crate::possible::paint(
+        &w.scope_next,
+        None,
+        snap.with_scope_draft(&w.date_from_input.text())
+            .next_possibility(),
+    );
+    crate::possible::paint(&w.start_button, None, snap.start_possibility());
 }
 
 /// Step 2→3: commit both Scope-step drafts, then advance. The wire-action
@@ -1191,7 +1397,7 @@ fn render_resume_credential(ctx: &Rc<ImportCtx>, snap: &MailImportSnapshot) {
     let w = &ctx.w;
     let asked = snap.resume_needs_credentials
         && snap.step == ImportStep::Progress
-        && snap.session_state != Some(ImportSessionState::Errored);
+        && snap.run_control_possibility().is_shown();
     if asked && !ctx.resume_asked.get() {
         w.resume_port_input.set_text(&snap.port.to_string());
     }
@@ -1218,21 +1424,33 @@ fn render_resume_credential(ctx: &Rc<ImportCtx>, snap: &MailImportSnapshot) {
     w.resume_password_row.set_visible(asked && generic);
 }
 
-/// A failed import paints Dismiss as the Progress step's one control and none of
-/// Pause / Resume / Restart / Cancel (`mailbox-migration.md` § A failed import is
-/// a record the wizard shows until the user moves on); a live one keeps the
-/// controls, with the restart offered only while a source mailbox the old
-/// provider rebuilt is pending (§ Resume protocol step 4).
-fn apply_progress_controls(
-    controls_row: &adw::ActionRow,
-    restart_button: &gtk::Button,
-    dismiss_row: &adw::ActionRow,
-    snap: &MailImportSnapshot,
-) {
-    let failed = snap.session_state == Some(ImportSessionState::Errored);
-    controls_row.set_visible(!failed);
-    dismiss_row.set_visible(failed);
-    restart_button.set_visible(!snap.rebuilt_mailboxes.is_empty());
+/// The Progress step's controls, each painted from its shared answer over the
+/// snapshot (`mailbox-migration.md` § A failed import is a record the wizard
+/// shows until the user moves on): Pause / Resume / Cancel from
+/// `run_control_possibility` (absent on a failed import), Dismiss from
+/// `dismiss_possibility` (its one control), Restart from `restart_possibility`
+/// (only while a rebuilt source mailbox is pending, § Resume protocol step 4)
+/// and the full-mailbox Skip-the-rest from `skip_rest_possibility`.
+struct ProgressControls<'a> {
+    controls_row: &'a adw::ActionRow,
+    run_buttons: [&'a gtk::Button; 3],
+    restart_button: &'a gtk::Button,
+    dismiss_row: &'a adw::ActionRow,
+    dismiss_button: &'a gtk::Button,
+    skip_rest_button: &'a gtk::Button,
+}
+
+fn apply_progress_controls(c: &ProgressControls<'_>, snap: &MailImportSnapshot) {
+    let run = snap.run_control_possibility();
+    for button in c.run_buttons {
+        crate::possible::paint(button, None, run.clone());
+    }
+    c.controls_row.set_visible(run.is_shown());
+    let dismiss = snap.dismiss_possibility();
+    c.dismiss_row.set_visible(dismiss.is_shown());
+    crate::possible::paint(c.dismiss_button, None, dismiss);
+    crate::possible::paint(c.restart_button, None, snap.restart_possibility());
+    crate::possible::paint(c.skip_rest_button, None, snap.skip_rest_possibility());
 }
 
 fn hydrate_and_render(ctx: &Rc<ImportCtx>) {
@@ -1511,12 +1729,14 @@ fn render(ctx: &Rc<ImportCtx>, snap: &MailImportSnapshot) {
     if snap.step != ImportStep::Done {
         ctx.show_skipped.set(false);
     }
+    paint_scope_answers(ctx, snap);
 
     // Pickers (echo-guarded).
     ctx.syncing.set(true);
-    if w.source_picker.selected() != source_kind_index(snap.source_kind) {
-        w.source_picker
-            .set_selected(source_kind_index(snap.source_kind));
+    paint_source_options(w, snap);
+    let source_index = source_kind_index(&w.source_kinds.borrow(), snap.source_kind);
+    if w.source_picker.selected() != source_index {
+        w.source_picker.set_selected(source_index);
     }
     if w.tls_mode_picker.selected() != tls_mode_index(snap.tls_mode) {
         w.tls_mode_picker
@@ -1529,7 +1749,10 @@ fn render(ctx: &Rc<ImportCtx>, snap: &MailImportSnapshot) {
     ctx.syncing.set(false);
 
     apply_source_visibility(w, snap.source_kind);
-    w.forget_row.set_visible(snap.source_remembered);
+    // The remembered source's forget control, from the shared answer.
+    let forget = snap.forget_source_possibility();
+    w.forget_row.set_visible(forget.is_shown());
+    crate::possible::paint(&w.forget_button, None, forget);
     if w.import_duplicates_toggle.is_active() != snap.import_duplicates {
         ctx.syncing.set(true);
         w.import_duplicates_toggle
@@ -1591,12 +1814,8 @@ fn render(ctx: &Rc<ImportCtx>, snap: &MailImportSnapshot) {
     w.confirm_summary.set_text(&confirm_text(snap));
 
     // Progress fields.
-    apply_progress_controls(
-        &w.progress_controls_row,
-        &w.restart_button,
-        &w.dismiss_row,
-        snap,
-    );
+    let skip_rest = snap.skip_rest_possibility();
+    apply_progress_controls(&w.progress_controls(), snap);
     render_resume_credential(ctx, snap);
     w.progress_summary.set_text(&progress_text(snap));
     let frac =
@@ -1607,10 +1826,7 @@ fn render(ctx: &Rc<ImportCtx>, snap: &MailImportSnapshot) {
     crate::testid::set_test_attr_text(&w.progress_bar, "fraction", &format!("{frac:.4}"));
     // The full-mailbox notice: ask the admin then Resume, Skip the rest or
     // Cancel (the same condition tui paints it on).
-    let mailbox_full = snap.pause_reason == Some(ImportPauseReason::MailboxFull)
-        && snap.session_state == Some(ImportSessionState::Paused);
-    w.quota_notice.set_visible(mailbox_full);
-    w.quota_skip_rest_button.set_visible(mailbox_full);
+    w.quota_notice.set_visible(skip_rest.is_shown());
     w.error_log.set_text(&snap.error_log.join("\n"));
     {
         let mut rows = w.mailbox_progress_rows.borrow_mut();
@@ -1882,6 +2098,69 @@ pub(super) mod tests {
         });
     }
 
+    /// The Outlook source paints from the shared answer
+    /// (`MailImportSnapshot::outlook_source_possibility`): possible → offered
+    /// and live; blocked (no registration) → offered, the button inert with the
+    /// reason on its tooltip beside the unavailable sentence; absent (no
+    /// sign-in transport on this build) → left out of the picker and no
+    /// sign-in rows at all (`ui/README.md` § Offer only what is possible, rule
+    /// 2). Red-verify by offering every kind in `offered_source_kinds`.
+    #[test]
+    fn the_outlook_source_paints_from_its_shared_answer() {
+        crate::testid::run_on_gtk_thread(|| {
+            let _ = adw::init();
+            let (_page, w, _buttons) = build_page_parts();
+            let picker_labels = |w: &ImportWidgets| -> Vec<String> {
+                let model = w
+                    .source_picker
+                    .model()
+                    .and_downcast::<gtk::StringList>()
+                    .expect("a string-list model");
+                (0..model.n_items())
+                    .filter_map(|i| model.string(i).map(|s| s.to_string()))
+                    .collect()
+            };
+            let outlook = source_kind_label(ImportSourceKind::Outlook);
+            let mut snap = a_mail_import_snapshot(ImportStep::Source);
+            snap.source_kind = ImportSourceKind::Outlook;
+
+            // Possible.
+            snap.microsoft_signin_transport = true;
+            snap.microsoft_signin_available = true;
+            paint_source_options(&w, &snap);
+            render_microsoft_rows(&w.microsoft, &snap, true);
+            assert!(picker_labels(&w).contains(&outlook));
+            assert!(w.microsoft.row.is_visible() && w.microsoft.button.is_sensitive());
+
+            // Blocked: offered, inert, the reason on the tooltip.
+            snap.microsoft_signin_available = false;
+            paint_source_options(&w, &snap);
+            render_microsoft_rows(&w.microsoft, &snap, true);
+            assert!(picker_labels(&w).contains(&outlook));
+            assert!(w.microsoft.row.is_visible() && !w.microsoft.button.is_sensitive());
+            assert_eq!(
+                w.microsoft.button.tooltip_text().as_deref(),
+                Some(S::MICROSOFT_UNAVAILABLE)
+            );
+            assert!(w.microsoft.note.is_visible());
+
+            // Absent: not offered, no rows.
+            snap.microsoft_signin_transport = false;
+            paint_source_options(&w, &snap);
+            render_microsoft_rows(&w.microsoft, &snap, true);
+            assert!(!picker_labels(&w).contains(&outlook));
+            assert_eq!(picker_labels(&w).len(), SOURCE_KINDS.len() - 1);
+            assert!(!w.microsoft.row.is_visible() && !w.microsoft.button.is_visible());
+            assert!(!w.microsoft.note.is_visible());
+            // The positions index the offered kinds, not the full list.
+            let kinds = w.source_kinds.borrow().clone();
+            assert!(!kinds.contains(&ImportSourceKind::Outlook));
+            for (i, kind) in kinds.iter().enumerate() {
+                assert_eq!(source_kind_at(&kinds, i as u32), *kind);
+            }
+        });
+    }
+
     use crate::testid::widget_names;
     use fauna_client_mail_settings::SourceMailboxOption;
     use fauna_client_mail_settings::testing::a_mail_import_snapshot;
@@ -2130,12 +2409,15 @@ pub(super) mod tests {
     #[test]
     fn picker_index_maps_round_trip() {
         for kind in SOURCE_KINDS {
-            assert_eq!(source_kind_at(source_kind_index(kind)), kind);
+            assert_eq!(
+                source_kind_at(&SOURCE_KINDS, source_kind_index(&SOURCE_KINDS, kind)),
+                kind
+            );
         }
         for mode in TLS_MODES {
             assert_eq!(tls_mode_at(tls_mode_index(mode)), mode);
         }
-        assert_eq!(source_kind_at(99), ImportSourceKind::Gmail);
+        assert_eq!(source_kind_at(&SOURCE_KINDS, 99), ImportSourceKind::Gmail);
         assert_eq!(tls_mode_at(99), ImportTlsMode::Implicit);
     }
 
@@ -2147,25 +2429,44 @@ pub(super) mod tests {
         crate::testid::run_on_gtk_thread(|| {
             let _ = adw::init();
             let controls = adw::ActionRow::new();
-            let dismiss = adw::ActionRow::new();
-            let restart = gtk::Button::new();
+            let dismiss_row = adw::ActionRow::new();
+            let buttons: Vec<gtk::Button> = (0..6).map(|_| gtk::Button::new()).collect();
+            let c = ProgressControls {
+                controls_row: &controls,
+                run_buttons: [&buttons[0], &buttons[1], &buttons[2]],
+                restart_button: &buttons[3],
+                dismiss_row: &dismiss_row,
+                dismiss_button: &buttons[4],
+                skip_rest_button: &buttons[5],
+            };
+            let (pause, restart, dismiss, skip) =
+                (&buttons[0], &buttons[3], &buttons[4], &buttons[5]);
             let mut snap = a_mail_import_snapshot(ImportStep::Progress);
 
             snap.session_state = Some(ImportSessionState::Errored);
-            apply_progress_controls(&controls, &restart, &dismiss, &snap);
-            assert!(!controls.is_visible() && dismiss.is_visible());
+            apply_progress_controls(&c, &snap);
+            assert!(!controls.is_visible() && dismiss_row.is_visible());
+            assert!(!pause.is_visible(), "absent on a failed import");
+            assert!(dismiss.is_visible() && dismiss.is_sensitive());
 
             snap.session_state = Some(ImportSessionState::Running);
-            apply_progress_controls(&controls, &restart, &dismiss, &snap);
-            assert!(controls.is_visible() && !dismiss.is_visible());
+            apply_progress_controls(&c, &snap);
+            assert!(controls.is_visible() && !dismiss_row.is_visible());
+            assert!(pause.is_visible() && pause.is_sensitive());
             assert!(
                 !restart.is_visible(),
                 "no rebuilt mailbox, no restart offer"
             );
+            assert!(!skip.is_visible(), "not paused on a full mailbox");
 
             snap.rebuilt_mailboxes = vec!["INBOX".into()];
-            apply_progress_controls(&controls, &restart, &dismiss, &snap);
-            assert!(restart.is_visible());
+            apply_progress_controls(&c, &snap);
+            assert!(restart.is_visible() && restart.is_sensitive());
+
+            snap.session_state = Some(ImportSessionState::Paused);
+            snap.pause_reason = Some(fauna_client_mail_settings::ImportPauseReason::MailboxFull);
+            apply_progress_controls(&c, &snap);
+            assert!(skip.is_visible() && skip.is_sensitive());
         });
     }
 

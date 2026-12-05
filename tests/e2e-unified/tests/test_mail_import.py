@@ -44,6 +44,7 @@ from drivers import create_driver
 from helpers import budgets
 from helpers.app_surface import require_surface
 from helpers.connection import wait_until_online
+from helpers.mail_client_ui import turn_mail_on
 from helpers.mail_dedicated_nest import (
     alias_admin_to_address,
     dedicated_node_url,
@@ -65,6 +66,7 @@ from helpers.mail_import_ui import (
     type_until_it_takes,
 )
 from helpers.relaunch import relaunch, require_relaunchable
+from helpers.use_case_walk import assert_use_case_walked, setup_gestures
 from helpers.waiting import wait_until
 from i18n.strings import S
 
@@ -237,6 +239,7 @@ def _walk_to_a_started_import(app, handle, request, source: FakeImapSource) -> M
 @pytest.mark.feature("mailbox-import")
 def test_the_import_wizard_is_reachable_and_opens_on_the_source_step(logged_in_app):
     """The page exists, is routable from Settings, and renders step 1."""
+    turn_mail_on(logged_in_app)
     wizard = MailImportActions(logged_in_app.driver)
     wizard.navigate()
     assert wizard.is_page_visible(), (
@@ -266,6 +269,7 @@ def test_selecting_a_source_kind_seeds_the_host_and_port_drafts(logged_in_app):
     next pick, Generic, keeps it. iCloud first, so a seed that never happened
     leaves iCloud's host painted — never a value that passes by accident.
     """
+    turn_mail_on(logged_in_app)
     wizard = MailImportActions(logged_in_app.driver)
     wizard.navigate()
     assert wizard.is_page_visible()
@@ -304,6 +308,7 @@ def test_a_status_size_source_is_estimated_without_reading_its_mailboxes(
     branch: a source without STATUS=SIZE, sized by enumeration.
     """
     with FakeImapSource(_mailboxes(), cert=session_cert(), status_size=True) as source:
+        turn_mail_on(logged_in_app)
         wizard = MailImportActions(logged_in_app.driver)
         wizard.navigate()
         assert wizard.is_page_visible()
@@ -352,6 +357,7 @@ def test_a_rejected_password_is_surfaced_and_the_user_retries_in_place(
     credential is the one field § Credential handling says lives only in client
     memory, so it is also the only one that *should* have to be retyped.
     """
+    turn_mail_on(logged_in_app)
     wizard = MailImportActions(logged_in_app.driver)
     wizard.navigate()
     assert wizard.is_page_visible()
@@ -403,6 +409,7 @@ def test_a_failed_connection_is_explained_in_plain_words_never_the_servers_reply
     this test proves tui paints, and outcome 16's test witnesses tui's picker
     writing the machine's kind — so this arm is the outcome's honest app proof.
     """
+    turn_mail_on(logged_in_app)
     wizard = MailImportActions(logged_in_app.driver)
     wizard.navigate()
     assert wizard.is_page_visible()
@@ -469,6 +476,7 @@ def test_discard_and_duplicate_mailboxes_start_unticked_and_are_never_hidden(
         for name, (role, _ticked) in offered.items()
     ]
     with FakeImapSource(mailboxes, cert=session_cert()) as source:
+        turn_mail_on(logged_in_app)
         wizard = MailImportActions(logged_in_app.driver)
         wizard.navigate()
         assert wizard.is_page_visible()
@@ -497,6 +505,7 @@ def test_discard_and_duplicate_mailboxes_start_unticked_and_are_never_hidden(
         assert wizard.is_page_visible(), "Back did not return to Source"
 
 
+@pytest.mark.use_case("bring-the-old-mailbox")
 @pytest.mark.feature("mailbox-import")
 def test_an_import_walks_source_to_done_and_really_reads_the_source(
     app, dedicated_mail_nest, imap_source, request
@@ -523,8 +532,13 @@ def test_an_import_walks_source_to_done_and_really_reads_the_source(
     login_as_nest_admin(app, handle.nest, dedicated_node_url(app, handle, request))
     enable_mail_so_the_nest_can_seal(app, handle)
 
+    # The use case (docs/use-cases/bring-the-old-mailbox.md) starts where a
+    # signed-in user does, the feed, and reaches the wizard by its clicks.
     wizard = MailImportActions(app.driver)
-    wizard.navigate()
+    app.feed.navigate()
+    app.settings.open_rail_row_by_click(
+        "settings-nav-row[mail-import]", "mail-import-source-picker"
+    )
     assert wizard.is_page_visible()
 
     fill_generic_source(wizard, imap_source, password=imap_source.password)
@@ -537,10 +551,13 @@ def test_an_import_walks_source_to_done_and_really_reads_the_source(
         f"error was {wizard.error_text()!r}",
     ) == ["INBOX", "Archive"]
 
-    # § Wizard steps 3: mailboxes default to ALL, and the user deselects.
+    # § Wizard steps 3: mailboxes default to ALL, and the user deselects. The
+    # use case keeps every mailbox ticked; the deselection is this test's own
+    # choice, which verdict 2 below needs, so it is declared as setup.
     assert wizard.mailbox_selected("INBOX"), "mailboxes must default to selected"
     assert wizard.mailbox_selected("Archive"), "mailboxes must default to selected"
-    wizard.toggle_mailbox("Archive")
+    with setup_gestures(app.driver):
+        wizard.toggle_mailbox("Archive")
     assert not wizard.mailbox_selected("Archive"), (
         "deselecting a mailbox did not take — the Scope step's central control "
         "does nothing"
@@ -601,6 +618,7 @@ def test_an_import_walks_source_to_done_and_really_reads_the_source(
     _assert_the_source_was_only_read(imap_source)
     # Verdict 4 (outcome 14): the old provider's password never reached the nest.
     assert_the_password_never_reached_the_nest(handle.nest, imap_source)
+    assert_use_case_walked(app.driver, "bring-the-old-mailbox")
 
 
 @pytest.mark.feature("mailbox-import")
@@ -794,11 +812,13 @@ def test_a_full_mailbox_pauses_and_resume_after_the_admin_makes_room_brings_the_
             diagnose=lambda: f"the paused import's Progress step did not come back; "
             f"error {wizard.error_text()!r}",
         )
-        # Leaving the page drops the apple apps' and windows' in-memory import
-        # (the page owns it: windows rebuilds its machine per panel), so the page
-        # adopts the paused session cold and asks for the password again
-        # (§ Resume protocol step 2); the other apps keep it.
-        if app.driver.is_macos() or app.driver.is_ios() or app.driver.is_windows():
+        # Leaving the page drops the apple apps' in-memory import (the page owns
+        # it), so the page adopts the paused session cold and asks for the
+        # password again (§ Resume protocol step 2); the other apps keep it —
+        # windows too, whose machine is held for the app session
+        # (`MailImportMachineHolder`), so its return is the same machine's
+        # hydrate, which keeps the credential.
+        if app.driver.is_macos() or app.driver.is_ios():
             assert wait_until(
                 lambda: wizard.offers("mail-import-source-password") or None,
                 budgets.UI_SETTLE_S,
@@ -828,6 +848,7 @@ def test_the_app_never_offers_an_unencrypted_connection(logged_in_app):
     """Outcome 19 (§ The two TLS modes): the connection-security picker offers
     implicit TLS and STARTTLS and nothing else — read from every option the app
     paints, so a plaintext option added anywhere in the list is caught."""
+    turn_mail_on(logged_in_app)
     wizard = MailImportActions(logged_in_app.driver)
     wizard.navigate()
     assert wizard.is_page_visible()
@@ -852,6 +873,7 @@ def test_an_unverifiable_certificate_stops_before_the_password_is_sent(logged_in
     # No `cert=`: the instance mints its own chain, which no app was launched
     # trusting.
     with FakeImapSource(_mailboxes(), password=SOURCE_PASSWORD) as source:
+        turn_mail_on(logged_in_app)
         wizard = MailImportActions(logged_in_app.driver)
         wizard.navigate()
         assert wizard.is_page_visible()
@@ -880,6 +902,7 @@ def test_a_refused_starttls_stops_before_the_password_is_sent(logged_in_app):
         tls_mode="starttls",
         refuse_starttls=True,
     ) as source:
+        turn_mail_on(logged_in_app)
         wizard = MailImportActions(logged_in_app.driver)
         wizard.navigate()
         assert wizard.is_page_visible()
@@ -2210,6 +2233,7 @@ def test_a_provider_that_needs_an_app_password_says_so_and_where_to_make_one(
     sign-in on — and names the provider's page where it is made. Generic IMAP
     takes the server's own password and shows no app-password field."""
     _tui_first(logged_in_app, also_apple=True, also_windows=True)
+    turn_mail_on(logged_in_app)
     wizard = MailImportActions(logged_in_app.driver)
     wizard.navigate()
     assert wizard.is_page_visible()

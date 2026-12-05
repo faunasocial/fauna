@@ -36,7 +36,7 @@ class RestoreActionContentTest {
 
     private fun render(
         snapshots: List<FfiSnapshotSummary> = listOf(snap()),
-        hasDestinations: Boolean = false,
+        destinationCount: Int = 0,
         progress: RestoreProgress = RestoreProgress.IDLE,
         configAbsent: Boolean = false,
         onRestore: (Long, String) -> Unit = { _, _ -> },
@@ -44,7 +44,7 @@ class RestoreActionContentTest {
         composeTestRule.setContent {
             LocalRestoreContent(
                 snapshots = snapshots,
-                hasDestinations = hasDestinations,
+                destinationCount = destinationCount,
                 progress = progress,
                 configAbsent = configAbsent,
                 onRestore = onRestore,
@@ -54,13 +54,13 @@ class RestoreActionContentTest {
 
     @Test
     fun sourceSelect_disabledAtZeroDestinations() {
-        render(hasDestinations = false)
+        render(destinationCount = 0)
         composeTestRule.onNodeWithTag("restore-source-select").assertIsNotEnabled()
     }
 
     @Test
     fun sourceSelect_enabledWhenDestinationsExist() {
-        render(hasDestinations = true)
+        render(destinationCount = 2)
         composeTestRule.onNodeWithTag("restore-source-select").assertIsEnabled()
     }
 
@@ -101,7 +101,9 @@ class RestoreActionContentTest {
     fun emptySnapshots_pickerDisabled_andConfirmStaysDisabled() {
         render(snapshots = emptyList())
         composeTestRule.onNodeWithTag("restore-snapshot-select").assertIsNotEnabled()
-        composeTestRule.onNodeWithTag("restore-confirm-input").performTextInput("42")
+        // Nothing to re-type until a snapshot exists (the shared
+        // `restore_inputs_possibility`): the friction bar paints disabled too.
+        composeTestRule.onNodeWithTag("restore-confirm-input").assertIsNotEnabled()
         composeTestRule.onNodeWithTag("restore-confirm-button").assertIsNotEnabled()
     }
 

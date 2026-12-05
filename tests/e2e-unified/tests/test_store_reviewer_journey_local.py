@@ -68,6 +68,7 @@ from helpers.staging_box import (
     witness_tester_localpart,
 )
 from helpers.store_reviewer_walk import ACCOUNTS, Nest, run_reviewer_journey
+from helpers.use_case_walk import assert_use_case_walked
 
 pytestmark = [pytest.mark.tier_3, pytest.mark.real_conversations]
 
@@ -120,12 +121,18 @@ def seeded_reviewers(request, app, self_signed_nest):
     return accounts, nest
 
 
+@pytest.mark.use_case("sign-in-with-the-review-account")
 @pytest.mark.parametrize("reviewer", REVIEWER_ACCOUNTS)
 def test_a_store_reviewer_can_do_what_a_reviewer_checks_on_a_seeded_nest(
     app, seeded_reviewers, reviewer
 ):
     accounts, nest = seeded_reviewers
     run_reviewer_journey(app, accounts, reviewer, nest)
+    # The walk's step 1 is the prepared account's sign-in on a fresh install
+    # (`sign-in-with-the-review-account`): import the key, type the handle,
+    # check it (Welcome back), read the terms notice, Continue. Every leg of
+    # the walk signs in that way, the reviewer's own included.
+    assert_use_case_walked(app.driver, "sign-in-with-the-review-account")
 
 
 def test_a_witness_tester_admitted_by_public_key_alone_signs_in(request, app, self_signed_nest):

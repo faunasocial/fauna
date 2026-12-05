@@ -45,36 +45,6 @@ export function takeOpening(html: string): Opening {
   return { heading: h1[1], lead: lead ? lead[1] : '', illustration, rest };
 }
 
-/**
- * Split a deck into its slides: a `---` line in the copy (a thematic break —
- * blank lines above and below, or markdown reads it as an underline) ends
- * one slide and starts the next. A page without one is a single slide.
- */
-export function splitSlides(html: string): string[] {
-  return html.split(/<hr\s*\/?>/).filter((chunk) => chunk.trim());
-}
-
-/** The trailing `> blockquote` of a body — the last one, and only when the
- *  body ends on it. */
-const CLOSING = /<blockquote>(?:(?!<\/blockquote>)[\s\S])*<\/blockquote>\s*$/;
-
-export interface Closing {
-  /** The body with its closing blockquote removed. */
-  body: string;
-  /** The closing blockquote's HTML, or `''` when the body does not end on one. */
-  closing: string;
-}
-
-/**
- * Peel the closing boxed aside off a body, for a layout that places it apart
- * from the prose — the talk slides put it on its own line above the meadow.
- * The story pages leave it in place, where CSS boxes it in document order.
- */
-export function takeClosing(html: string): Closing {
-  const m = html.match(CLOSING);
-  return m ? { body: html.slice(0, m.index), closing: m[0] } : { body: html, closing: '' };
-}
-
 export interface Section {
   /** Inner HTML of the `##` heading. */
   title: string;

@@ -64,7 +64,7 @@ Stamped 2026-11-07 at 6a0ded1015.
 | App | Status | Stamp |
 |---|---|---|
 | web | — absent | |
-| linux | ⚠ partial | 0.1.5-dev+c9e7fe5d standalone |
+| linux | ✅ full | 0.1.5-dev+c9e7fe5d standalone |
 | windows | ⚠ partial | 0.1.2-dev+6d8dc256.dirty standalone |
 | macos | ✅ full | 0.1.5-dev+c9e7fe5d standalone |
 | ios | ✅ full | 0.1.5-dev+c9e7fe5d standalone |
@@ -78,8 +78,8 @@ Stamped 2026-11-07 at 6a0ded1015.
 | 1 | app | `tests/e2e-unified/tests/test_search_local_index.py::test_received_mail_is_found_by_search_via_the_local_index` — requires `dm-message-timestamp-selected` (test harness) (not built: web, ios, ios-kids) | linux (linux): passed, windows (windows): passed, macos (macos): passed, tui (linux): passed, tui (windows): passed |
 | 1 | app | `tests/e2e-unified/tests/test_search_local_index_phone.py::test_a_phone_finds_a_received_mail_in_the_index_a_desktop_seat_built` | ios (macos): passed |
 | 2 | app | `tests/e2e-unified/tests/test_conversations_selected_message.py::test_select_thread_and_message_marks_and_scrolls_the_named_message` | linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (windows): passed |
-| 3 | app | `tests/e2e-unified/tests/test_search.py::test_activating_a_contact_search_result_navigates_to_its_card` | web (linux): skipped, linux (linux): passed, macos (macos): passed, tui (linux): passed, tui (windows): passed |
-| 3 | app | `tests/e2e-unified/tests/test_search.py::test_activating_a_file_search_result_navigates_to_its_media_detail` | web (linux): skipped, linux (linux): passed, macos (macos): passed, tui (linux): passed, tui (windows): passed |
+| 3 | app | `tests/e2e-unified/tests/test_search.py::test_activating_a_contact_search_result_navigates_to_its_card` | web (linux): skipped, linux (linux): passed, macos (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
+| 3 | app | `tests/e2e-unified/tests/test_search.py::test_activating_a_file_search_result_navigates_to_its_media_detail` | web (linux): skipped, linux (linux): passed, macos (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
 | 3 | app | `tests/e2e-unified/tests/test_search.py::test_a_phone_opens_a_contact_result_a_desktop_seat_indexed` | macos (macos): passed, ios (macos): passed |
 | 3 | app | `tests/e2e-unified/tests/test_search.py::test_a_phone_opens_a_file_result_a_desktop_seat_indexed` | macos (macos): passed, ios (macos): passed |
 | 4 | app | `tests/e2e-unified/tests/test_search_private_index.py::test_a_conversation_message_a_post_and_a_draft_of_your_own_are_found_by_their_contents` | linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): skipped, tui (linux): passed, tui (macos): passed, tui (windows): passed |
@@ -95,8 +95,8 @@ Stamped 2026-11-07 at 6a0ded1015.
 | 9 | app | `tests/e2e-unified/tests/test_search_private_index.py::test_a_phone_opens_a_draft_a_desktop_seat_indexed_into_the_composer_holding_it` | ios (macos): passed |
 | 10 | app | `tests/e2e-unified/tests/test_search_private_index.py::test_a_post_found_by_both_the_private_index_and_the_nest_is_listed_once` | linux (linux): passed, macos (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
 | 10 | app | `tests/e2e-unified/tests/test_search_private_index.py::test_a_phone_lists_once_a_post_both_a_desktop_seats_index_and_the_nest_find` | ios (macos): passed |
-| 11 | app | `tests/e2e-unified/tests/test_search_private_index.py::test_mail_indexed_before_a_mail_key_rotation_is_still_found_after_it` | macos (macos): passed, tui (linux): passed, tui (windows): passed |
+| 11 | app | `tests/e2e-unified/tests/test_search_private_index.py::test_mail_indexed_before_a_mail_key_rotation_is_still_found_after_it` | linux (linux): passed, macos (macos): passed, tui (linux): passed, tui (windows): passed |
 | 11 | app | `tests/e2e-unified/tests/test_search_private_index.py::test_a_phone_finds_mail_a_desktop_seat_indexed_and_still_after_a_mail_key_rotation` | ios (macos): passed |
-| 12 | app | `tests/e2e-unified/tests/test_search_private_index.py::test_an_event_on_your_calendar_is_found_by_search_and_still_after_a_mail_key_rotation` | macos (macos): passed, tui (linux): passed, tui (windows): passed |
+| 12 | app | `tests/e2e-unified/tests/test_search_private_index.py::test_an_event_on_your_calendar_is_found_by_search_and_still_after_a_mail_key_rotation` | linux (linux): passed, macos (macos): passed, tui (linux): passed, tui (windows): passed |
 | 12 | app | `tests/e2e-unified/tests/test_search_private_index.py::test_a_phone_finds_and_opens_an_event_a_desktop_seat_indexed_and_still_after_a_mail_key_rotation` | ios (macos): passed |
 <!-- features-render:end -->

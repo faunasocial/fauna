@@ -1,0 +1,3 @@
+Version: any
+
+fediverse,activitypub,atproto,nostr,email,calendar,contacts,encrypted,messaging,sync,backup

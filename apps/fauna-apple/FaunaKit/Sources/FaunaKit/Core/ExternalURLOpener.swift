@@ -30,7 +30,7 @@ public enum ExternalURLOpener {
     }
 
     #if DEBUG
-    private static func recordForHarness(_ url: URL) {
+    static func recordForHarness(_ url: URL) {
         guard let path = E2eEnv.openedUrlsRecord else { return }
         let line = Data((url.absoluteString + "\n").utf8)
         if let handle = FileHandle(forWritingAtPath: path) {

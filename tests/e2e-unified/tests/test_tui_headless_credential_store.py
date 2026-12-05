@@ -21,8 +21,8 @@ The journey (one test on purpose — every stage depends on the artifacts of
 the previous one, and the point IS the arc):
 
 1. Fresh headless launch → the CREATE surface (passphrase + confirm inputs).
-2. Mismatched entries → the mismatch error paints in ``error-message``; still
-   on the surface (nothing created).
+2. Mismatched entries → the submit is not offered: disabled, the mismatch
+   painted as its reason; still on the surface (nothing created).
 3. Matching entries → the store is created; launch routing runs; the wizard
    appears (fresh install ⇒ identity_choice).
 4. A real UI claim of the fresh nest (import identity → claim-code submit)
@@ -113,13 +113,11 @@ def test_headless_store_create_claim_relaunch_unlock(
             "keyring — that notice is the KeyringLocked cause's alone"
         )
 
-        # 2. Mismatch → error, still on the surface, nothing created.
-        submit_passphrase(driver, PASSPHRASE, confirm="something-else")
-        err = driver.get_text("error-message")
-        assert err, "a mismatched confirm must paint error-message"
-        assert driver.is_visible(CONFIRM_INPUT), (
-            "a mismatch must stay on the create surface"
-        )
+        # 2. Mismatch → not offered: the submit is disabled with the mismatch
+        # as its reason, and Enter (the same submit, asked again) refuses on
+        # error-message; still on the surface, nothing created.
+        hs.mismatch_refused(driver, PASSPHRASE, "something-else", "a mismatched confirm")
+        assert not hs.sealed_path(config).exists(), "a refused create must write no sealed file"
 
         # 3. Matching entries → store created → launch routing → the wizard's
         # fresh-install entry (identity_choice).

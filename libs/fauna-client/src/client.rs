@@ -371,6 +371,14 @@ impl NestClient {
             .map(SupervisorStop::error)
     }
 
+    /// Whether [`Self::disconnect`] tore this client down and no later
+    /// [`Self::connect`] brought it back: no connection will come on its own,
+    /// so a caller waiting for one — a run started for the session this client
+    /// served — is over.
+    pub fn is_torn_down(&self) -> bool {
+        self.torn_down.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Watch reconnects. The returned receiver's value increments on every
     /// reconnect — a `Connected` transition after an earlier connection, or
     /// after failed dials before the first one ([`derive_reconnects`]). A first
@@ -866,6 +874,11 @@ impl NestClient {
                 Ok(Ok(())) => {}
                 Ok(Err(no_connection_can_come)) => return Err(no_connection_can_come),
                 Err(_elapsed) => {
+                    // No `mark_outlasted` here: a request with a short deadline
+                    // outlasts a gap a page's read still waits through, and the
+                    // mark made every later request in that passing gap fail at
+                    // the next refused dial — an error on each page entered
+                    // during it (`transport.md` § Request lifecycle step 3).
                     return Err(NestClientError::RpcDisconnected {
                         was_in_flight: false,
                     });
@@ -1016,9 +1029,26 @@ impl NestClient {
     /// retried within the initial ceiling instead of after the grown backoff,
     /// which after a few seconds' gap is already longer than a read's whole
     /// deadline (`transport-connection.md` § Connection lifecycle).
+    ///
+    /// In a gap marked outlasted
+    /// ([`DialDemand::outlasted`](fauna_ws_substrate::DialDemand)), the wait
+    /// ends at the next refused dial too — `RpcDisconnected { was_in_flight:
+    /// false }` — rather than at the caller's deadline. This client never sets
+    /// the mark: set client-wide, it turned a passing gap's page reads into
+    /// errors once any shorter request had outlasted it.
     async fn wait_for_connected(&self) -> Result<(), NestClientError> {
-        let _waiting = self.dial_demand.begin_wait();
         let mut rx = self.connection_state_tx.subscribe();
+        let outlasted = self.dial_demand.outlasted();
+        let refusals = self.dial_demand.refusal_count();
+        let _waiting = self.dial_demand.begin_wait();
+        let refused = async {
+            if outlasted {
+                self.dial_demand.refused_since(refusals).await;
+            } else {
+                core::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(refused);
         loop {
             if self.torn_down.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(NestClientError::RpcDisconnected {
@@ -1031,10 +1061,19 @@ impl NestClient {
             if *rx.borrow_and_update() == ConnectionState::Connected {
                 return Ok(());
             }
-            if rx.changed().await.is_err() {
-                return Err(NestClientError::RpcDisconnected {
-                    was_in_flight: false,
-                });
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Err(NestClientError::RpcDisconnected {
+                            was_in_flight: false,
+                        });
+                    }
+                }
+                () = &mut refused => {
+                    return Err(NestClientError::RpcDisconnected {
+                        was_in_flight: false,
+                    });
+                }
             }
         }
     }
@@ -1096,6 +1135,9 @@ impl fauna_protocol::RpcRequester for NestClient {
                 .kind_registry
                 .meta("fauna.nest.info")
                 .map_or(std::time::Duration::from_secs(5), |m| m.default_deadline);
+            // No `mark_outlasted` on elapse either: an account pass's 5 s
+            // wait elapsing inside a passing gap would fail every page read
+            // the user makes in it (see `request_inner`'s note).
             let _ = tokio::time::timeout(within, self.wait_for_connected()).await;
         }
         NestClient::live_connection(self)
@@ -1270,6 +1312,66 @@ mod tests {
         assert!(
             !client.dial_demand.is_waiting(),
             "a request that stopped waiting must stop counting"
+        );
+    }
+
+    /// **A gap a shorter request outlasted is still waited through by the
+    /// next one.** With the nest down, a request with a short deadline waits
+    /// its whole deadline and fails; a later request — a page's read, issued
+    /// in the same gap — still waits its own whole deadline for the nest to
+    /// come back, rather than failing at the next refused dial: a passing gap
+    /// raises no error on the pages the user enters during it
+    /// (`transport.md` § Request lifecycle step 3). A client-wide outlasted
+    /// mark broke this, so the client does not set one.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_in_a_gap_a_shorter_request_outlasted_still_waits_its_deadline() {
+        let client = unreachable_bearer_only_client();
+        client
+            .connect()
+            .await
+            .expect("connect (the auth is static)");
+        let read = |deadline| {
+            client.request_with_deadline::<NoPayload, fauna_protocol::Value>(
+                "fauna.nest.info",
+                NoPayload {},
+                deadline,
+            )
+        };
+
+        let short = std::time::Duration::from_secs(2);
+        let started = tokio::time::Instant::now();
+        let first = read(short).await.expect_err("no nest answers");
+        assert!(
+            matches!(
+                first,
+                NestClientError::RpcDisconnected {
+                    was_in_flight: false
+                }
+            ),
+            "got {first:?}"
+        );
+        assert!(
+            started.elapsed() >= short,
+            "the first request in a gap must wait its whole deadline, waited {:?}",
+            started.elapsed()
+        );
+
+        let page_read = std::time::Duration::from_secs(5);
+        let started = tokio::time::Instant::now();
+        let second = read(page_read).await.expect_err("no nest answers");
+        assert!(
+            matches!(
+                second,
+                NestClientError::RpcDisconnected {
+                    was_in_flight: false
+                }
+            ),
+            "got {second:?}"
+        );
+        assert!(
+            started.elapsed() >= page_read,
+            "a request in a gap a shorter request outlasted waited only {:?}; it must wait its own deadline for the nest to come back",
+            started.elapsed()
         );
     }
 

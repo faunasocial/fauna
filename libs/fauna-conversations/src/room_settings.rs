@@ -12,9 +12,24 @@
 //! (`conversation-rooms.md` § Roles and authorization; priority #2).
 
 use crate::address::TypedAddress;
+use crate::capabilities::ThreadCapabilities;
 use crate::room::{HistoryPolicy, JoinRule, RoomRole};
 use crate::snapshot::ThreadDetail;
+use crate::thread_controls::ThreadControl;
+use fauna_core::localized::LocalizedText;
+use fauna_core::possibility::Possibility;
 use serde::{Deserialize, Serialize};
+
+/// `room-admin-toggle[i]` / `room-owner-transfer-button[i]` on the owner's own
+/// row: the owner already holds the room.
+pub const ROW_IS_OWNER_KEY: &str = "conversations.unified.room_row_is_owner";
+/// The same two controls on a member seated after the editor opened: the draft
+/// holds no seed to stage them against.
+pub const ROW_JOINED_SINCE_KEY: &str = "conversations.unified.room_row_joined_since";
+/// The same two controls on a participant who is not a Fauna member.
+pub const ROW_NOT_MEMBER_KEY: &str = "conversations.unified.room_row_not_member";
+/// `room-labeler-toggle[i]` on an unnamed labeler once the set is full.
+pub const LABELERS_FULL_KEY: &str = "conversations.unified.room_labelers_full";
 
 /// One staged change of the room policy editor, in the manager's own terms.
 ///
@@ -361,6 +376,96 @@ impl RoomSettingsDraft {
         self.slot_of(index, participants)
             .and_then(|slot| self.eligible.get(slot).copied())
             .unwrap_or(false)
+    }
+
+    /// Why neither per-row control may act on the person at **live** index
+    /// `index`, or `None` when it may — [`Self::is_eligible`] with its reason:
+    /// the owner's own row, a member seated after the editor opened, or a
+    /// participant who is not a Fauna member (a room role is a user's).
+    fn row_blocked_reason(
+        &self,
+        index: usize,
+        participants: &[TypedAddress],
+    ) -> Option<LocalizedText> {
+        if self.is_eligible(index, participants) {
+            return None;
+        }
+        let key = if self.is_owner_at(index, participants) {
+            ROW_IS_OWNER_KEY
+        } else if participants
+            .get(index)
+            .is_some_and(|p| matches!(p, TypedAddress::Fauna { .. }))
+            && self.slot_of(index, participants).is_none()
+        {
+            ROW_JOINED_SINCE_KEY
+        } else {
+            ROW_NOT_MEMBER_KEY
+        };
+        Some(LocalizedText::key(key))
+    }
+
+    /// `room-admin-toggle[i]`'s answer (`docs/goal/ui/README.md` § Offer only
+    /// what is possible, rule 6): the viewer's role term
+    /// ([`ThreadControl::AppointAdmins`] — absent for anyone but the owner)
+    /// folded with this row's eligibility, blocked with its reason on a row
+    /// the control can never stage (greyed, never hidden, so `[i]` stays the
+    /// chip's index — `ui/conversations.md` § Architectural rules 5).
+    /// [`Self::toggle_admin`] stages nothing where this is not possible.
+    pub fn admin_toggle_possibility(
+        &self,
+        capabilities: &ThreadCapabilities,
+        my_role: Option<RoomRole>,
+        index: usize,
+        participants: &[TypedAddress],
+    ) -> Possibility {
+        capabilities
+            .possibility(ThreadControl::AppointAdmins, my_role)
+            .and(Possibility::from_blocked_reason(
+                self.row_blocked_reason(index, participants),
+            ))
+    }
+
+    /// `room-owner-transfer-button[i]`'s answer: the
+    /// [`ThreadControl::TransferOwnership`] role term folded with the same
+    /// per-row eligibility as [`Self::admin_toggle_possibility`].
+    pub fn owner_transfer_possibility(
+        &self,
+        capabilities: &ThreadCapabilities,
+        my_role: Option<RoomRole>,
+        index: usize,
+        participants: &[TypedAddress],
+    ) -> Possibility {
+        capabilities
+            .possibility(ThreadControl::TransferOwnership, my_role)
+            .and(Possibility::from_blocked_reason(
+                self.row_blocked_reason(index, participants),
+            ))
+    }
+
+    /// `room-labeler-toggle[i]`'s answer: the [`ThreadControl::SetPolicy`]
+    /// role term, then absent where the draft has no set to stage (the whole
+    /// section is), then [`Self::labeler_toggle_live`] — a full set blocks only
+    /// the rows it does not name, saying how many a room may name.
+    pub fn labeler_toggle_possibility(
+        &self,
+        capabilities: &ThreadCapabilities,
+        my_role: Option<RoomRole>,
+        labeler: &str,
+    ) -> Possibility {
+        let row = if self.labelers.is_none() {
+            Possibility::Absent
+        } else if self.labeler_toggle_live(labeler) {
+            Possibility::Possible
+        } else {
+            Possibility::blocked(LocalizedText::key_arg(
+                LABELERS_FULL_KEY,
+                "max",
+                fauna_mls::room_policy::MAX_ROOM_LABELERS.to_string(),
+            ))
+        };
+        capabilities
+            .possibility(ThreadControl::SetPolicy, my_role)
+            .and(row)
     }
 
     /// The staged admin flag to PAINT at **live** index `index` —
@@ -1311,5 +1416,126 @@ mod tests {
         assert!(room_may_name_labeler_kind("text-model".into()));
         assert!(!room_may_name_labeler_kind("list".into()));
         assert!(!room_may_name_labeler_kind("".into()));
+    }
+
+    fn owner_caps() -> ThreadCapabilities {
+        ThreadCapabilities {
+            can_appoint_admins: true,
+            can_transfer_ownership: true,
+            can_set_policy: true,
+            ..derive_capabilities(Rail::FaunaMls, ThreadFlavor::MlsGroup)
+        }
+    }
+
+    fn reason_key(p: &Possibility) -> Option<&str> {
+        p.reason().map(|r| r.key.as_str())
+    }
+
+    #[test]
+    fn the_per_row_role_controls_say_why_a_row_is_dead() {
+        let detail = governed(
+            vec![fauna("alice"), fauna("bob")],
+            vec![Some(RoomRole::Owner), Some(RoomRole::Member)],
+        );
+        let draft = RoomSettingsDraft::seed(&detail).expect("a governed room seeds");
+        let caps = owner_caps();
+        let owner = Some(RoomRole::Owner);
+        let live = &detail.participants;
+        for answer in [
+            draft.admin_toggle_possibility(&caps, owner, 1, live),
+            draft.owner_transfer_possibility(&caps, owner, 1, live),
+        ] {
+            assert_eq!(answer, Possibility::Possible);
+        }
+        for answer in [
+            draft.admin_toggle_possibility(&caps, owner, 0, live),
+            draft.owner_transfer_possibility(&caps, owner, 0, live),
+        ] {
+            assert_eq!(reason_key(&answer), Some(ROW_IS_OWNER_KEY));
+        }
+        // Seated after the editor opened: no seed to stage against.
+        let grown = vec![fauna("alice"), fauna("bob"), fauna("carol")];
+        assert_eq!(
+            reason_key(&draft.admin_toggle_possibility(&caps, owner, 2, &grown)),
+            Some(ROW_JOINED_SINCE_KEY)
+        );
+        // Not a Fauna member at all.
+        let bridged = vec![
+            fauna("alice"),
+            TypedAddress::Email {
+                email_address: "far@example.test".into(),
+            },
+        ];
+        assert_eq!(
+            reason_key(&draft.owner_transfer_possibility(&caps, owner, 1, &bridged)),
+            Some(ROW_NOT_MEMBER_KEY)
+        );
+        for key in [ROW_IS_OWNER_KEY, ROW_JOINED_SINCE_KEY, ROW_NOT_MEMBER_KEY] {
+            assert!(fauna_i18n::strings::lookup(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_per_row_role_controls_are_absent_without_the_role() {
+        let detail = governed(
+            vec![fauna("alice"), fauna("bob")],
+            vec![Some(RoomRole::Owner), Some(RoomRole::Member)],
+        );
+        let draft = RoomSettingsDraft::seed(&detail).expect("a governed room seeds");
+        let caps = ThreadCapabilities {
+            can_appoint_admins: false,
+            can_transfer_ownership: false,
+            ..owner_caps()
+        };
+        let admin = Some(RoomRole::Admin);
+        // Absent wins over a dead row's reason: the whole column is not shown.
+        for index in [0, 1] {
+            assert_eq!(
+                draft.admin_toggle_possibility(&caps, admin, index, &detail.participants),
+                Possibility::Absent
+            );
+            assert_eq!(
+                draft.owner_transfer_possibility(&caps, admin, index, &detail.participants),
+                Possibility::Absent
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_labeler_set_blocks_only_the_rows_it_does_not_name() {
+        let detail = governed(
+            vec![fauna("alice"), fauna("bob")],
+            vec![Some(RoomRole::Owner), Some(RoomRole::Member)],
+        );
+        let mut draft = RoomSettingsDraft::seed(&detail).expect("a governed room seeds");
+        let caps = owner_caps();
+        let owner = Some(RoomRole::Owner);
+        // No set to stage: the section is absent.
+        draft.labelers = None;
+        assert_eq!(
+            draft.labeler_toggle_possibility(&caps, owner, "aa"),
+            Possibility::Absent
+        );
+        let full: Vec<String> = (0..fauna_mls::room_policy::MAX_ROOM_LABELERS)
+            .map(|i| format!("l{i}"))
+            .collect();
+        draft.labelers = Some(full);
+        assert_eq!(
+            draft.labeler_toggle_possibility(&caps, owner, "l0"),
+            Possibility::Possible,
+            "un-naming stays live"
+        );
+        let blocked = draft.labeler_toggle_possibility(&caps, owner, "other");
+        assert_eq!(reason_key(&blocked), Some(LABELERS_FULL_KEY));
+        assert!(fauna_i18n::strings::lookup(LABELERS_FULL_KEY).is_some());
+        // Without the policy role the row is not a control at all.
+        let member = ThreadCapabilities {
+            can_set_policy: false,
+            ..caps
+        };
+        assert_eq!(
+            draft.labeler_toggle_possibility(&member, Some(RoomRole::Member), "l0"),
+            Possibility::Absent
+        );
     }
 }

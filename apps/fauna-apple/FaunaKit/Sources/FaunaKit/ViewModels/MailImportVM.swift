@@ -38,10 +38,96 @@ public final class MailImportVM {
     static let progressTickMs: UInt64 = 400
 
     /// Latest snapshot; `nil` until `configure`.
-    public private(set) var snapshot: MailImportSnapshot?
+    public internal(set) var snapshot: MailImportSnapshot?
     /// Page-level error surface (`error-message`).
     public var errorMessage: String?
+
+    /// The Outlook source's shared answer
+    /// (`MailImportSnapshot::outlook_source_possibility`, `mailbox-migration.md`
+    /// § Microsoft sign-in — the device-code grant): absent on a build with no
+    /// sign-in transport (the picker leaves Outlook out), blocked while no
+    /// registration is saved, possible otherwise; before the first snapshot it
+    /// is not known yet (rule 5) — tui's `outlook_answer`.
+    public var outlookAnswer: Possibility {
+        guard let snapshot else { return readPossibility(read: .pending) }
+        return mailImportOutlookSourcePossibility(snapshot: snapshot)
+    }
     public private(set) var isLoading = false
+
+    /// `wizard-next-button`'s shared answer (`mailbox-migration.md` § *Next
+    /// and Start offer only an import that can start*): on Scope it is
+    /// blocked, with its reason, while no mailbox is selected or the typed
+    /// since date is malformed — asked over `dateFrom`, the Scope page's draft,
+    /// folded in by the shared face exactly as tui folds it. Before the first
+    /// snapshot it is not known yet (rule 5).
+    public func nextAnswer(dateFrom: String) -> Possibility {
+        guard let snapshot else { return readPossibility(read: .pending) }
+        return mailImportNextPossibility(snapshot: snapshot, dateFrom: dateFrom)
+    }
+
+    /// `mail-import-start-button`'s shared answer: the scope's, re-asked.
+    public var startAnswer: Possibility {
+        guard let snapshot else { return readPossibility(read: .pending) }
+        return mailImportStartPossibility(snapshot: snapshot)
+    }
+
+    /// Scope's Next press: asks what the paint asked over the same draft and
+    /// refuses on `error-message` with the reason (`ui/README.md` § Offer only
+    /// what is possible, rule 7); otherwise commits both drafts and advances
+    /// (`scopeNextActions` owns the unparseable-max-size fallback).
+    public func pressScopeNext(dateFrom: String, maxSizeInput: String) async {
+        if refusePress(nextAnswer(dateFrom: dateFrom), errorMessage: &errorMessage) { return }
+        await dispatchSequence(scopeNextActions(dateFrom: dateFrom, maxSizeInput: maxSizeInput))
+    }
+
+    /// The Start press, refused with ``startAnswer``'s reason the same way.
+    public func pressStart() async {
+        if refusePress(startAnswer, errorMessage: &errorMessage) { return }
+        await dispatch(.start)
+    }
+
+    // ── The Progress step's controls, each painted from its shared answer ──
+    // (`ui/README.md` § Offer only what is possible, rule 6.) Before the first
+    // snapshot the run controls are *still loading*; the controls that exist
+    // only on a state the read reveals (Dismiss, restart, Skip the rest,
+    // Forget) are absent — tui's answers over the pre-hydrate empty snapshot.
+
+    /// Pause / Resume / Cancel — the shared `mail_import_run_control_possibility`:
+    /// absent on a failed import, whose one control is Dismiss.
+    public var runControlAnswer: Possibility {
+        guard let snapshot else { return readPossibility(read: .pending) }
+        return mailImportRunControlPossibility(snapshot: snapshot)
+    }
+
+    /// `mail-import-dismiss-button` — `mail_import_dismiss_possibility`.
+    public var dismissAnswer: Possibility {
+        snapshot.map { mailImportDismissPossibility(snapshot: $0) } ?? .absent
+    }
+
+    /// `mail-import-restart-button` — `mail_import_restart_possibility`.
+    public var restartAnswer: Possibility {
+        snapshot.map { mailImportRestartPossibility(snapshot: $0) } ?? .absent
+    }
+
+    /// `mail-import-quota-skip-rest-button` — `mail_import_skip_rest_possibility`.
+    public var skipRestAnswer: Possibility {
+        snapshot.map { mailImportSkipRestPossibility(snapshot: $0) } ?? .absent
+    }
+
+    /// `mail-import-source-forget-button` — `mail_import_forget_source_possibility`.
+    public var forgetSourceAnswer: Possibility {
+        snapshot.map { mailImportForgetSourcePossibility(snapshot: $0) } ?? .absent
+    }
+
+    /// A press on one of the controls above: refused with `answer`'s reason,
+    /// as the paint was (rule 7); otherwise `action` is dispatched. `true` when
+    /// it went ahead.
+    @discardableResult
+    public func press(_ answer: Possibility, _ action: MailImportAction) async -> Bool {
+        if refusePress(answer, errorMessage: &errorMessage) { return false }
+        await dispatch(action)
+        return true
+    }
 
     private var machine: MailImportMachine?
     /// The `APIClient` the cached ``machine`` was built from — re-vend on a
@@ -149,7 +235,14 @@ public final class MailImportVM {
     /// `connectActions` / `scopeNextActions`; this side only locates its own
     /// field values.
     public func dispatchSequence(_ actions: [MailImportAction]) async {
-        guard let machine, !actions.isEmpty else { return }
+        guard !actions.isEmpty else { return }
+        // A gesture on a page whose machine was never built says so
+        // (`mail-settings.md` § Errors & edge cases, *The in-page predicates*;
+        // rule 7) — never a silent return.
+        guard let machine else {
+            errorMessage = mailUsableUnbuilt().refusal
+            return
+        }
         isLoading = true
         defer { isLoading = false }
         // The one list every app asks (`import_action_starts_run`), so a new

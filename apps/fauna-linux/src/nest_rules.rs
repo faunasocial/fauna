@@ -400,6 +400,14 @@ pub fn paint_settings(rows: &gtk::Box) {
     let Some(summary) = summary.filter(NestRulesSummary::is_shown) else {
         return;
     };
+    rows.append(&settings_section(&summary));
+}
+
+/// The Settings rules section painted from `summary`. Each rule is one
+/// `settings-nest-rules-item` CONTAINING its own not-applied note, so the
+/// note answers `scope="settings-nest-rules-item[i]"` as tui's does; the whole
+/// document's note sits unscoped after the version.
+fn settings_section(summary: &NestRulesSummary) -> gtk::Box {
     let section = gtk::Box::new(gtk::Orientation::Vertical, 4);
     section.set_margin_top(12);
     crate::testid::set_test_id(&section, ids::SETTINGS_NEST_RULES_SECTION);
@@ -419,15 +427,25 @@ pub fn paint_settings(rows: &gtk::Box) {
         section.append(&line(ids::SETTINGS_NEST_RULES_INERT_NOTICE, &resolve(why)));
     }
     for rule in &summary.rules {
-        section.append(&line(ids::SETTINGS_NEST_RULES_ITEM, &rule_line(rule)));
+        let text = rule_line(rule);
+        let item = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        crate::testid::set_test_id(&item, ids::SETTINGS_NEST_RULES_ITEM);
+        // The item reads as its rule line, never the note under it.
+        crate::testid::set_test_text(&item, &text);
+        let label = gtk::Label::new(Some(&text));
+        label.set_halign(gtk::Align::Start);
+        label.set_wrap(true);
+        label.set_xalign(0.0);
+        item.append(&label);
         if let Some(inert) = &rule.inert {
-            section.append(&line(
+            item.append(&line(
                 ids::SETTINGS_NEST_RULES_INERT_NOTICE,
                 &resolve(inert),
             ));
         }
+        section.append(&item);
     }
-    rows.append(&section);
+    section
 }
 
 // ── the joining surface ─────────────────────────────────────────────────────
@@ -617,6 +635,47 @@ mod tests {
         clear_session();
         assert!(nest_verdict(&verdict("zzcasino")).is_none());
         assert_eq!(changed_notice(), None);
+    }
+
+    /// A rule this device cannot apply carries its not-applied note INSIDE
+    /// its own Settings item — the note a scoped read of that item finds — and
+    /// an applied rule's item carries none (`test_nest_rules` on linux read
+    /// none while the note was the item's sibling).
+    #[test]
+    fn a_settings_rule_item_holds_its_own_not_applied_note() {
+        crate::testid::run_on_gtk_thread(|| {
+            use fauna_core::localized::LocalizedText;
+            let note = LocalizedText::key("nest_rules.not_applied_on_this_device");
+            let rule = |reason: &str, inert: Option<LocalizedText>| NestRuleLine {
+                verdict: LocalizedText::key("x"),
+                level: None,
+                reason: reason.to_string(),
+                inert,
+            };
+            let summary = NestRulesSummary {
+                domain: DOMAIN.to_string(),
+                sequence: 1,
+                issued_at: 1_700_000_001,
+                rules: vec![
+                    rule("prompt rule", Some(note.clone())),
+                    rule("keywords rule", None),
+                ],
+                not_applied: None,
+                not_applied_sentence: None,
+            };
+            let section = settings_section(&summary).upcast::<gtk::Widget>();
+            let items = find(&section, ids::SETTINGS_NEST_RULES_ITEM);
+            assert_eq!(items.len(), 2);
+            let inert = find(&items[0], ids::SETTINGS_NEST_RULES_INERT_NOTICE);
+            assert_eq!(inert.len(), 1, "the inert rule's note sits in its item");
+            assert_eq!(text(&inert[0]), resolve(&note));
+            assert!(find(&items[1], ids::SETTINGS_NEST_RULES_INERT_NOTICE).is_empty());
+            assert_eq!(
+                find(&section, ids::SETTINGS_NEST_RULES_INERT_NOTICE).len(),
+                1
+            );
+            assert!(crate::automation::find::text_of(&items[0]).contains("prompt rule"));
+        });
     }
 
     /// A newer grammar's document decodes to no rules here, and joining still

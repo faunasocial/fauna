@@ -411,6 +411,51 @@ struct SessionSeatSlot {
     record: Arc<SessionRecord>,
 }
 
+/// The last handle to a sign-in's slot going — a sign-out or switch dropping
+/// the session's seat with no [`SessionSeat::unbind`] first (each host's
+/// teardown simply lets its slot go) — still closes a bound seat's endpoint
+/// rather than only dropping it, for [`SessionSeat::unbind`]'s reason. A drop
+/// cannot wait, so the close is handed to the tokio runtime the drop runs on;
+/// dropped where no runtime is entered, the endpoint can only be dropped, and
+/// the drop says so.
+impl Drop for SessionSeatSlot {
+    fn drop(&mut self) {
+        let bound = self
+            .bound
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some((seat, _)) = bound else { return };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move { close_seat(&seat).await });
+            }
+            Err(_) => tracing::warn!(
+                "[offline-share] the session's seat was dropped outside a runtime — its \
+                 endpoint is dropped without a close"
+            ),
+        }
+    }
+}
+
+/// How long a seat's let-go waits for its endpoint's graceful close before
+/// dropping it anyway — the peer leg's `CLOSE_BUDGET` twin, a budget a green
+/// run never pays: a close sends one frame per connection and returns.
+const SEAT_CLOSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Close `seat`'s endpoint under [`SEAT_CLOSE_BUDGET`].
+async fn close_seat(seat: &CeremonySeat) {
+    if tokio::time::timeout(SEAT_CLOSE_BUDGET, seat.node.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "[offline-share] the seat's endpoint did not close within {SEAT_CLOSE_BUDGET:?} — \
+             dropping it; its connected peers learn of it only from their idle timers"
+        );
+    }
+}
+
 /// The bind refusal while the device's own switch is off — the string the
 /// offline-share panel paints through its error prefix.
 pub const PARTICIPATION_OFF: &str = "peer transfers are off on this device (Settings → Devices)";
@@ -440,13 +485,24 @@ impl SessionSeat {
         *self.0.participation.read().unwrap()
     }
 
-    /// Drop the bound seat, if any: the listener and every inbound channel
-    /// end with the last handle (the driver drops its own clone beside this
-    /// call; a panel mid-ceremony keeps only a dead node until it re-reads
-    /// [`Self::seat`]). Returns whether a seat was bound.
+    /// Take the bound seat down, if any: its endpoint is CLOSED, never only
+    /// dropped ([`CeremonyNode::close`] under [`SEAT_CLOSE_BUDGET`]), so every
+    /// peer connected to it is told the connection is over, and the listener
+    /// ends with it. The driver drops its own clone beside this call; a panel
+    /// mid-ceremony keeps only a dead node until it re-reads [`Self::seat`].
+    /// The close runs under the bind lock, so no bind brings this NodeId up
+    /// again until the old endpoint has said goodbye. Returns whether a seat
+    /// was bound.
     pub async fn unbind(&self) -> bool {
         let _serialized = self.0.bind_lock.lock().await;
-        self.0.bound.write().unwrap().take().is_some()
+        let taken = self.0.bound.write().unwrap().take();
+        match taken {
+            Some((seat, _)) => {
+                close_seat(&seat).await;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Lend the session seat its ceremony record — the account runtime's host
@@ -1615,6 +1671,142 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+    }
+
+    /// `MemTransport`, counting every graceful close it is asked for.
+    struct CountsCloses {
+        inner: fauna_transport::testing::MemTransport,
+        closes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl fauna_transport::PeerTransport for CountsCloses {
+        async fn dial(
+            &self,
+            peer: fauna_transport::EndpointKey,
+            candidates: fauna_transport::PathCandidates,
+        ) -> Result<Box<dyn fauna_transport::PeerConn>, fauna_transport::TransportError> {
+            self.inner.dial(peer, candidates).await
+        }
+
+        async fn listen(
+            &self,
+        ) -> Result<fauna_transport::IncomingConns, fauna_transport::TransportError> {
+            self.inner.listen().await
+        }
+
+        fn local_identity(&self) -> fauna_transport::EndpointKey {
+            self.inner.local_identity()
+        }
+
+        async fn close(&self) {
+            self.closes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A transport factory whose every transport reports its closes to
+    /// `closes`.
+    fn close_counting_transport(
+        closes: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> CeremonyTransportFactory {
+        let closes = Arc::clone(closes);
+        Arc::new(move |inputs: CeremonyTransportInputs| {
+            let (secret, relay_url) = (inputs.secret, inputs.relay_url);
+            let closes = Arc::clone(&closes);
+            Box::pin(async move {
+                Ok(CeremonyBinding {
+                    transport: Arc::new(CountsCloses {
+                        inner: fauna_transport::testing::MemTransport {
+                            me: fauna_transport::EndpointKey::from_bytes(
+                                ActorKeypair::from_secret(secret).actor_id().0,
+                            ),
+                            listeners: fauna_transport::testing::listeners(),
+                        },
+                        closes,
+                    }),
+                    bound_addrs: vec![],
+                    relay_url,
+                })
+            })
+        })
+    }
+
+    /// **An unbind closes the seat's endpoint, never only drops it**
+    /// (`p2p.md` § Implementation status today). Every peer connected to the
+    /// seat — a counterpart mid-ceremony, a member pulling a shared set — must
+    /// be told the connection is over when the participation switch or a
+    /// stopped plane takes the seat down: an endpoint only dropped leaves them
+    /// sending into its dead port, and on windows the port-unreachable that
+    /// answers leaves their own socket receiving nothing more. Causal: the
+    /// close is counted by the time `unbind` returns, whatever other handle
+    /// to the seat is still held. Red-verified by an unbind that only takes
+    /// the seat out of the slot: the count then stays 0.
+    #[tokio::test]
+    async fn an_unbind_closes_the_seats_endpoint() {
+        let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let session = SessionSeat::default();
+        let (held_by_a_panel, _) = bind_share_plane_seat(
+            &session,
+            &secret_hex(),
+            "fauna-test",
+            brake_open(),
+            &no_members(),
+            &no_group_roster(),
+            &close_counting_transport(&closes),
+        )
+        .await
+        .expect("binds");
+
+        assert!(session.unbind().await, "a seat was bound");
+        assert_eq!(
+            closes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the unbind closed the seat's endpoint once, before it returned"
+        );
+        drop(held_by_a_panel);
+        assert!(!session.unbind().await, "nothing left to unbind");
+        assert_eq!(
+            closes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "an empty slot closes nothing"
+        );
+    }
+
+    /// **The sign-in's last handle going closes a still-bound seat too.** A
+    /// host's teardown lets its slot go with no unbind first (tui's sign-out,
+    /// the ffi's `reset_session_seat`); the slot's drop hands the close to
+    /// the runtime it runs on, so the seat's peers are told, never left to
+    /// send into its dead port. No call returns on it, so the count is read
+    /// under a bound a green run never pays. Red-verified by a slot with no
+    /// drop-time close: the count then stays 0.
+    #[tokio::test]
+    async fn dropping_the_session_seat_closes_a_bound_seats_endpoint() {
+        let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let session = SessionSeat::default();
+        let (bound, _) = bind_share_plane_seat(
+            &session,
+            &secret_hex(),
+            "fauna-test",
+            brake_open(),
+            &no_members(),
+            &no_group_roster(),
+            &close_counting_transport(&closes),
+        )
+        .await
+        .expect("binds");
+        drop(bound);
+
+        drop(session);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while closes.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the session's seat dropped and its endpoint was never closed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// The device's own switch (`p2p.md` § Per-device participation) at the

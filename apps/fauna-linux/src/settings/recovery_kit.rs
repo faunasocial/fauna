@@ -54,12 +54,10 @@ use std::sync::Mutex;
 use crate::i18n::strings::common;
 use crate::i18n::strings::settings::recovery_kit as rk;
 use fauna_client_recovery::RecoveryKitStatus;
-use fauna_client_recovery::ceremony::{STOLEN_CONFIRM_WORD, SweepStatus};
+use fauna_client_recovery::ceremony::SweepStatus;
 use fauna_client_recovery::owed_nests::{OwedNestKey, OwedNestsView, dismiss_failed_copy};
 use fauna_core::qr_matrix::QrMatrix;
-use fauna_sync_engine::generation_let_go::{
-    DeadGeneration, LET_GO_CONFIRM_WORD, unreadable_status,
-};
+use fauna_sync_engine::generation_let_go::{DeadGeneration, let_go_possibility, unreadable_status};
 
 /// The landed succession's group sweep, parked so it outlives the account
 /// switch the ceremony ends with.
@@ -468,8 +466,8 @@ impl LetGoWidgets {
     }
 
     /// The shared projection's `Some` is the one render gate, so no shell
-    /// re-derives it from the list; the button arms on the confirm word alone
-    /// (tui's `let_go_elements`).
+    /// re-derives it from the list; the button paints from the shared
+    /// `let_go_possibility` (tui's `let_go_elements`).
     fn repaint(&self, dead: &[DeadGeneration], busy: bool) {
         let line = unreadable_status(dead, fauna_core::format::format_unix_local_date_ms)
             .map(|line| line.resolve(crate::i18n::strings::lookup));
@@ -477,8 +475,9 @@ impl LetGoWidgets {
         set_optional_line(&self.status_label, line);
         self.confirm_row.set_visible(shown);
         self.button.set_visible(shown);
-        self.button
-            .set_sensitive(!busy && self.confirm_row.text() == LET_GO_CONFIRM_WORD);
+        self.button.set_sensitive(
+            !busy && let_go_possibility(dead, &self.confirm_row.text()).is_possible(),
+        );
     }
 }
 
@@ -1109,6 +1108,12 @@ pub fn build_recovery_kit_group(error_label: &gtk::Label) -> (adw::PreferencesGr
         let widgets = widgets.clone();
         move |_| repaint(&state.borrow(), &widgets)
     });
+    // The kit is the stolen draft's first field, so it re-arms it too.
+    phrase_row.connect_changed({
+        let state = state.clone();
+        let widgets = widgets.clone();
+        move |_| repaint(&state.borrow(), &widgets)
+    });
 
     stolen_btn.connect_clicked({
         let state = state.clone();
@@ -1120,21 +1125,15 @@ pub fn build_recovery_kit_group(error_label: &gtk::Label) -> (adw::PreferencesGr
             // gesture, but a test agent driving the id reaches this handler, and
             // an irreversible ceremony must refuse out loud rather than run —
             // or, worse, drop the command silently (convention 11).
-            if widgets.stolen_confirm_row.text() != STOLEN_CONFIRM_WORD {
-                super::render_account_error_label(
-                    &widgets.error_label,
-                    Some(rk::STOLEN_CONFIRM_PLACEHOLDER),
-                );
-                return;
-            }
-            // The kit is the whole authorization, so the phrase is the second
-            // refusal — and both are checked before anything is torn down.
+            // The shared draft answer the button is painted from (kit first,
+            // then the word), asked again before anything is torn down.
             let phrase = widgets.phrase_row.text().to_string();
-            if phrase.trim().is_empty() {
-                super::render_account_error_label(
-                    &widgets.error_label,
-                    Some(rk::KIT_PHRASE_REQUIRED),
-                );
+            let draft = fauna_client_recovery::ceremony::stolen_entry_possibility(
+                &phrase,
+                &widgets.stolen_confirm_row.text(),
+            );
+            if let Some(reason) = crate::possible::reason_text(&draft) {
+                super::render_account_error_label(&widgets.error_label, Some(&reason));
                 return;
             }
             super::render_account_error_label(&widgets.error_label, None);
@@ -1402,7 +1401,12 @@ fn read_dead_generations(state: &Rc<RefCell<RecoveryState>>, widgets: &Rc<Widget
 /// a generation that became readable again is named as kept, never silently
 /// skipped (tui's `Outcome::RecoveryLetGoDone` fold).
 fn do_let_go(state: &Rc<RefCell<RecoveryState>>, widgets: &Rc<Widgets>) {
-    if widgets.let_go.confirm_row.text() != LET_GO_CONFIRM_WORD {
+    if !let_go_possibility(
+        &state.borrow().dead_generations,
+        &widgets.let_go.confirm_row.text(),
+    )
+    .is_possible()
+    {
         super::render_account_error_label(
             &widgets.error_label,
             Some(rk::LET_GO_CONFIRM_PLACEHOLDER),
@@ -1577,11 +1581,22 @@ fn repaint(state: &RecoveryState, widgets: &Widgets) {
     // the KIT, never the status: `succeed_with_held_kit` does no status re-read
     // of its own, because a chain read there is a round trip a locked-out owner
     // can fail. The confirm word is the only real gate.
-    widgets.stolen_btn.set_sensitive(
-        !state.busy
-            && status.is_none_or(RecoveryKitStatus::allows_stolen)
-            && widgets.stolen_confirm_row.text() == STOLEN_CONFIRM_WORD,
-    );
+    // Painted from the shared draft answer (`ui/README.md` § Offer only what
+    // is possible, rule 4's form case): the kit pasted, then the confirm word,
+    // and no ceremony already on its way.
+    let stolen_answer = if status.is_none_or(RecoveryKitStatus::allows_stolen) {
+        fauna_client_recovery::ceremony::stolen_entry_possibility(
+            &widgets.phrase_row.text(),
+            &widgets.stolen_confirm_row.text(),
+        )
+        .and(fauna_core::possibility::Possibility::for_write(
+            fauna_core::possibility::ReadState::Resolved,
+            !state.busy,
+        ))
+    } else {
+        fauna_core::possibility::Possibility::Absent
+    };
+    crate::possible::paint(&widgets.stolen_btn, None, stolen_answer);
 
     // The kit-in-hand entry serves every ceremony that takes a kit the user
     // holds (`settings.md` § Recovery kit → *Kit-in-hand entry*) — replace,
@@ -1895,6 +1910,12 @@ mod tests {
             widgets
                 .stolen_confirm_row
                 .set_text(fauna_client_recovery::ceremony::STOLEN_CONFIRM_WORD);
+            repaint(&never_created, &widgets);
+            assert!(
+                !widgets.stolen_btn.is_sensitive(),
+                "the shared draft asks for the kit first: no phrase, no ceremony"
+            );
+            widgets.phrase_row.set_text("any kit text");
             repaint(&never_created, &widgets);
             assert!(
                 widgets.stolen_btn.is_sensitive(),
@@ -2771,7 +2792,9 @@ mod tests {
                 !let_go.button.is_sensitive(),
                 "the confirm word is a fixed literal, not a case-insensitive match"
             );
-            let_go.confirm_row.set_text(LET_GO_CONFIRM_WORD);
+            let_go
+                .confirm_row
+                .set_text(fauna_sync_engine::generation_let_go::LET_GO_CONFIRM_WORD);
             let_go.repaint(&dead, false);
             assert!(let_go.button.is_sensitive(), "the confirm word arms it");
             let_go.repaint(&dead, true);

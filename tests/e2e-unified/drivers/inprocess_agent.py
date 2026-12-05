@@ -208,11 +208,27 @@ class InProcessAgentDriver(HttpBridgeDriver):
 
     def in_viewport(self, element_id: str, *, index: int = 0,
                     scope: str | None = None) -> bool:
-        """Found is in view here: the registry publishes only the slots SwiftUI
-        has realized on screen (`AutomationRegistry.visibleSlots`), so a lazy
-        list's rows outside the viewport are not counted at all and indices
-        are on-screen order. A row the caller could not find is not in view."""
-        return self.count(element_id, scope=scope) > index
+        """The agent's ``in-viewport`` attribute (`AutomationRegistry.swift`,
+        ``SentinelGeometry.isInView``) — linux's rule: the element's centre
+        inside its nearest scroll view's visible band and inside the window.
+        Presence alone cannot say: an eager ``ScrollView { VStack }`` keeps
+        below-the-fold rows registered (``isOnScreen`` ignores vertical
+        position so the driver can act on them). The same measurement rides
+        each ``GET /registry`` record as ``in_view``, so this read and the
+        frame record's frame (:meth:`visible_ids`) agree.
+
+        A slot with no realized sentinel answers null — unmeasured, read as in
+        view exactly as :meth:`visible_ids` reads it (a lazy list registers
+        only realized rows). A row the caller could not find is not in view."""
+        if self.count(element_id, scope=scope) <= index:
+            return False
+        value = self.get_attr(element_id, "in-viewport", index, scope=scope)
+        return value != "false"
+
+    # `GET /registry` records carry the agent's `in_view` (the `in-viewport`
+    # rule above, measured in the same walk), so `visible_ids` answers the
+    # frame record's frame from that one read (`http_bridge.py::visible_ids`).
+    _registry_measures_in_view = True
 
     def get_clipboard_text(self) -> str | None:
         """The OS pasteboard's plain text, read in-process by the app's own

@@ -14,5 +14,5 @@ is the specification — how it is meant to work. The two never restate each oth
 page points at the goal section that owns its mechanism, and the goal docs describe
 mechanisms, never coverage.
 
-The format, the coverage-contract grammar and the six lint rules are owned by
+The format, the coverage-contract grammar and the seven lint rules are owned by
 [`../goal/architecture/feature-catalog.md`](../goal/architecture/feature-catalog.md).
