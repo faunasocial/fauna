@@ -12,7 +12,7 @@
 
 use fauna_client_mail_settings::{
     CredentialKind, MailBurnOutcome, MailSettingsAction, MailSettingsMachine, SecretBytes,
-    burn_mail_after_succession,
+    burn_mail_after_succession, burn_mail_after_succession_retrying,
 };
 use fauna_core::identity::ActorId;
 
@@ -207,6 +207,110 @@ async fn a_second_pass_burns_nothing_and_spares_the_successors_own_new_credentia
         "the successor's own post-burn credential is not predecessor-era material"
     );
     assert!(!fresh.secret.as_ref().is_empty());
+}
+
+/// **A burn whose key half was stopped finishes at the next pass** — the
+/// shape of 0.1.7's red 92. Step 1 records the burn before any nest write, so
+/// a burn stopped in step 3 (the rotation's awaited publish refused: the nest
+/// offline, or a row's coordinate refused while the app's sync agent holds
+/// the engine role) leaves every predecessor recorded as burned beside a
+/// standing rotation sentinel. The next pass then owed no predecessor and
+/// answered `NothingToBurn` — the failed line vanished while the MSEK the
+/// predecessor's seed holder read stayed the key the nest seals to, until
+/// the user happened on the mail page's Resume. The next pass resumes it.
+#[tokio::test]
+async fn a_burn_stopped_at_its_rotation_publish_finishes_at_the_next_pass() {
+    let common::Fixture {
+        machine,
+        nest,
+        config: _,
+        mail,
+    } = common::fixture();
+    enable_mail_with(&machine, "default", 0xAA).await;
+    add_credential(&machine, "iPhone", 0xBB).await;
+    let predecessors = [PREDECESSOR];
+    let stolen_msek = mail.current().msek.unwrap();
+
+    mail.refuse_next_publishes(1);
+    burn_mail_after_succession(&machine, &predecessors)
+        .await
+        .expect_err("the rotation's publish is refused: the burn did not finish");
+    assert_eq!(
+        mail.current().msek.unwrap(),
+        stolen_msek,
+        "fixture: the stop left the predecessor-era key standing"
+    );
+
+    let outcome = burn_mail_after_succession(&machine, &predecessors)
+        .await
+        .expect("the next pass finishes the stopped burn");
+
+    assert_eq!(outcome, MailBurnOutcome::Burned { credentials: 2 });
+    let fresh_msek = mail.current().msek.unwrap();
+    assert_ne!(
+        fresh_msek, stolen_msek,
+        "the MSEK the predecessor's seed holder read must not survive the finished burn"
+    );
+    let (actor, pubkey, _, _) = nest
+        .state()
+        .provision_recipient_pubkey
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(actor, ACTOR);
+    let (_, expected) = fauna_mls::wrapped_blob::derive_recipient_hpke_keypair(&fresh_msek);
+    assert_eq!(
+        pubkey, expected,
+        "the registered pubkey derives from the fresh MSEK"
+    );
+
+    // Finished means finished: a third pass is the ordinary no-op.
+    assert_eq!(
+        burn_mail_after_succession(&machine, &predecessors)
+            .await
+            .unwrap(),
+        MailBurnOutcome::NothingToBurn
+    );
+}
+
+/// **The burn is retried within the session, bounded** — a security burn
+/// that a transient refusal stopped must not wait for the next sign-in,
+/// which may be days away. The aftermath runs the retrying form; its ladder
+/// is the caller's, so this pin passes zero waits.
+#[tokio::test]
+async fn the_retrying_burn_finishes_a_transiently_refused_burn_in_the_same_call() {
+    let common::Fixture {
+        machine,
+        nest: _,
+        config: _,
+        mail,
+    } = common::fixture();
+    enable_mail_with(&machine, "default", 0xAA).await;
+    let predecessors = [PREDECESSOR];
+    let stolen_msek = mail.current().msek.unwrap();
+    let no_wait = [std::time::Duration::ZERO; 2];
+
+    mail.refuse_next_publishes(2);
+    let outcome = burn_mail_after_succession_retrying(&machine, &predecessors, &no_wait)
+        .await
+        .expect("two refusals, two retries: the third attempt finishes the burn");
+    assert_eq!(outcome, MailBurnOutcome::Burned { credentials: 1 });
+    assert_ne!(mail.current().msek.unwrap(), stolen_msek);
+
+    // Bounded: a refusal outlasting the ladder answers the last error, and
+    // the next pass (the next store-ready) finishes it.
+    let common::Fixture { machine, mail, .. } = common::fixture();
+    enable_mail_with(&machine, "default", 0xAA).await;
+    mail.refuse_next_publishes(3);
+    burn_mail_after_succession_retrying(&machine, &predecessors, &no_wait)
+        .await
+        .expect_err("three refusals outlast a two-step ladder");
+    assert_eq!(
+        burn_mail_after_succession(&machine, &predecessors)
+            .await
+            .unwrap(),
+        MailBurnOutcome::Burned { credentials: 1 }
+    );
 }
 
 /// The arm that is easiest to get wrong by skipping: a successor with mail

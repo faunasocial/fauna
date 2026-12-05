@@ -29,6 +29,34 @@ use fauna_protocol::pending_actions::PendingActionSummary;
 
 use crate::{FfiError, stringify};
 
+/// The admin entry points — the `admin-tab` sidebar row, the Bridges page's
+/// hosted-plugin section: [`fauna_client_account::admin_entry_possibility`]
+/// over the `am_i_admin` gate's answer (`false` until it answers or on any
+/// error) — possible for an admin, absent otherwise (`admin.md` § Errors &
+/// edge cases, *Role and state gates answer one `Possibility` too*). Gated
+/// `value-format` for the bare-`fauna_core`-type reason
+/// [`crate::offline::offline_possibility`] gives.
+#[cfg(feature = "value-format")]
+#[uniffi::export]
+pub fn admin_entry_possibility(is_admin: bool) -> fauna_core::possibility::Possibility {
+    fauna_client_account::admin_entry_possibility(is_admin)
+}
+
+/// `settings-delete-account-button`'s answer (`docs/goal/ui/README.md`
+/// § Offer only what is possible, rules 4 and 6): the FFI door to
+/// [`fauna_client_account::delete_account_possibility`] over what
+/// `settings-delete-confirm-field` holds — possible once it holds the
+/// never-localized word, else blocked with the prompt naming it. The app
+/// paints the button from it and its delete action asks it again before
+/// `fauna.account.delete` is sent, so no app compares the word itself. Gated
+/// `value-format` for the bare-`fauna_core`-type reason
+/// [`crate::offline::offline_possibility`] gives.
+#[cfg(feature = "value-format")]
+#[uniffi::export]
+pub fn account_delete_possibility(confirm_word: String) -> fauna_core::possibility::Possibility {
+    fauna_client_account::delete_account_possibility(&confirm_word)
+}
+
 // ── UsageBytes mirror ──────────────────────────────────────────────────
 
 /// FFI mirror of [`fauna_protocol::account::UsageBytes`] — a `{used, max}`
@@ -462,6 +490,26 @@ impl FfiAccountClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The delete door forwards the shared answer untouched: blocked with the
+    /// prompt until the field holds exactly the word, case included.
+    #[cfg(feature = "value-format")]
+    #[test]
+    fn delete_door_forwards_the_shared_answer() {
+        for typed in ["", "delete", "DELETE ", "DELET"] {
+            assert_eq!(
+                account_delete_possibility(typed.into())
+                    .reason()
+                    .map(|r| r.key.as_str()),
+                Some("settings.delete_confirm_placeholder"),
+                "{typed:?} does not arm the delete"
+            );
+        }
+        assert!(
+            account_delete_possibility(fauna_client_account::DELETE_CONFIRM_WORD.into())
+                .is_possible()
+        );
+    }
 
     fn usage(used: i64, max: i64) -> UsageBytes {
         UsageBytes {

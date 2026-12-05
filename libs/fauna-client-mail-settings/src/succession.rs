@@ -178,8 +178,9 @@ pub async fn burn_mail_after_succession(
         .collect();
     if owed.is_empty() {
         // Every ordinary identity lands here — it has no predecessor at all —
-        // as does every sign-in after a completed burn.
-        return Ok(MailBurnOutcome::NothingToBurn);
+        // as does every sign-in after a completed burn. A burn recorded but
+        // stopped before its nest half finished is finished here.
+        return finish_stopped_burn(machine, predecessors, &mail).await;
     }
 
     // ── Step 1: mark the rows, then record the burn, BEFORE any nest write ──
@@ -255,25 +256,15 @@ pub async fn burn_mail_after_succession(
     // the one case where the holder is known hostile. Both deletes are
     // idempotent `DELETE`s on nest, so a retry after a partial pass is free.
     // Each row's generation is cleared once its deletes land.
-    for credential in &live {
-        machine
-            .nest()
-            .revoke_wrapped_mls_blob(machine.actor_id(), credential.credential_id.clone())
-            .await?;
-        machine
-            .nest()
-            .revoke_wrapped_submission_token(machine.actor_id(), credential.credential_id.clone())
-            .await?;
-        machine
-            .mail_store()
-            .put_credential(MailCredential {
-                secret: Vec::new().into(),
-                burned: Some(mark.clone()),
-                wrapped_under: None,
-                ..credential.clone()
-            })
-            .await?;
-    }
+    let marked: Vec<MailCredential> = live
+        .iter()
+        .map(|credential| MailCredential {
+            secret: Vec::new().into(),
+            burned: Some(mark.clone()),
+            ..credential.clone()
+        })
+        .collect();
+    delete_burned_blobs(machine, &marked).await?;
     let burned = live.len();
 
     // ── Step 3: the degenerate rotation ──────────────────────────────────
@@ -294,4 +285,138 @@ pub async fn burn_mail_after_succession(
     Ok(MailBurnOutcome::Burned {
         credentials: burned,
     })
+}
+
+/// Step 2's body: both blob kinds deleted for each burned row, then the row's
+/// generation cleared — the marker that says its deletes are still owed.
+/// `rows` are already marked (secret emptied, `burned` set).
+async fn delete_burned_blobs(
+    machine: &MailSettingsMachine,
+    rows: &[MailCredential],
+) -> Result<(), DispatchError> {
+    for row in rows {
+        machine
+            .nest()
+            .revoke_wrapped_mls_blob(machine.actor_id(), row.credential_id.clone())
+            .await?;
+        machine
+            .nest()
+            .revoke_wrapped_submission_token(machine.actor_id(), row.credential_id.clone())
+            .await?;
+        machine
+            .mail_store()
+            .put_credential(MailCredential {
+                wrapped_under: None,
+                ..row.clone()
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+/// **The stopped burn's finish** — the pass that finds every attested
+/// predecessor recorded as burned. Step 1 records the burn before any nest
+/// write, so a burn stopped in step 2 or 3 (the nest offline, a blob delete
+/// refused, the rotation's awaited publish refused — 0.1.7's red 92, a row's
+/// coordinate refused while the app's sync agent held the engine role) owes
+/// no predecessor any more, and before this finish its next pass answered
+/// [`MailBurnOutcome::NothingToBurn`]: the failed line vanished while the
+/// MSEK the predecessor's seed holder read stayed the key the nest seals to.
+///
+/// What it reads, each a durable trace of a stopped step: a row burned for
+/// one of `predecessors` that still names a generation owes step 2's deletes
+/// (the step clears it once they land); a standing rotation sentinel is step
+/// 3 stopped after its first write, resumed — never replaced (`ui/mail-settings.md`
+/// § Architectural rules 5). Owed deletes with no sentinel mean step 3 never
+/// began, so it begins. Nothing owed → `NothingToBurn`, the ordinary answer.
+///
+/// A sentinel standing on a successor device with nothing burned owed is
+/// resumed too: that may be a rotation the successor started later and that
+/// stopped, and resuming a stopped rotation is right whoever started it — the
+/// mail page's banner would offer the same Resume. A stop in step 3 before its
+/// sentinel lands (a custody read failing) leaves no trace and is not
+/// finished here; that window is one local read wide.
+async fn finish_stopped_burn(
+    machine: &MailSettingsMachine,
+    predecessors: &[ActorId],
+    mail: &fauna_core::data::MailConfig,
+) -> Result<MailBurnOutcome, DispatchError> {
+    if predecessors.is_empty() {
+        return Ok(MailBurnOutcome::NothingToBurn);
+    }
+    let burned_here = |c: &MailCredential| {
+        c.burned
+            .as_ref()
+            .is_some_and(|b| predecessors.contains(&b.predecessor))
+    };
+    let owed_deletes: Vec<MailCredential> = mail
+        .credentials
+        .iter()
+        .filter(|c| burned_here(c) && c.wrapped_under.is_some())
+        .cloned()
+        .collect();
+    let sentinel = mail.pending_rotation.is_some();
+    if owed_deletes.is_empty() && !sentinel {
+        return Ok(MailBurnOutcome::NothingToBurn);
+    }
+    tracing::info!(
+        owed_deletes = owed_deletes.len(),
+        sentinel,
+        "the mail burn was recorded but stopped before its nest half finished — finishing it"
+    );
+    delete_burned_blobs(machine, &owed_deletes).await?;
+    if sentinel {
+        rotation::resume_rotation(machine).await?;
+    } else if mail.msek.is_some() {
+        rotation::start_rotation(machine, &[]).await?;
+    }
+    Ok(MailBurnOutcome::Burned {
+        credentials: mail.credentials.iter().filter(|c| burned_here(c)).count(),
+    })
+}
+
+/// The waits between the aftermath's in-session attempts at the burn — three
+/// retries after the first, about 21 s at worst. A burn a transient refusal
+/// stopped (the nest offline for a moment, a refused coordinate the walk has
+/// not yet read, a busy pass parking the awaited publish) finishes within the
+/// sign-in that started it rather than at the next store-ready, which may be
+/// days later while the predecessor-era MSEK stays the key the nest seals to.
+/// Bounded, because the pass runs its config-stage re-read and the custody
+/// cut after this leg: a refusal that outlasts the ladder is the `Failed`
+/// line, and the next store-ready's pass finishes it
+/// ([`burn_mail_after_succession`]'s stopped-burn finish).
+pub const MAIL_BURN_RETRY_LADDER: [core::time::Duration; 3] = [
+    core::time::Duration::from_secs(1),
+    core::time::Duration::from_secs(5),
+    core::time::Duration::from_secs(15),
+];
+
+/// [`burn_mail_after_succession`], retried within the call: after each error
+/// it waits the ladder's next step and runs again, and answers the last error
+/// once the ladder is spent. Every attempt is the whole leg — the stopped-burn
+/// finish makes a re-run after a partial pass resume, never repeat, what
+/// landed. The aftermath passes [`MAIL_BURN_RETRY_LADDER`]; a test passes
+/// zero waits.
+pub async fn burn_mail_after_succession_retrying(
+    machine: &MailSettingsMachine,
+    predecessors: &[ActorId],
+    ladder: &[core::time::Duration],
+) -> Result<MailBurnOutcome, DispatchError> {
+    let mut waits = ladder.iter();
+    loop {
+        match burn_mail_after_succession(machine, predecessors).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(e) => {
+                let Some(wait) = waits.next() else {
+                    return Err(e);
+                };
+                tracing::info!(
+                    error = %e,
+                    retry_in_ms = wait.as_millis() as u64,
+                    "the mail burn did not finish; retrying within this sign-in"
+                );
+                fauna_sleep::sleep(*wait).await;
+            }
+        }
+    }
 }

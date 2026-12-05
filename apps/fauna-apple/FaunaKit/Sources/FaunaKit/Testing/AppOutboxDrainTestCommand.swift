@@ -2,8 +2,9 @@ import Foundation
 
 // Compiled out of release artifacts (testing.md convention 15): the UniFFI
 // export it drives (`appOutboxDrainNowForTest`) exists only in the
-// `test-helpers` flavor.
-#if DEBUG
+// `test-helpers` flavor — and only beside the feed manager (`feed-manager`),
+// which the kids flavor drops, so the kids build compiles this out too.
+#if DEBUG && !FAUNA_KIDS
 
 /// Shared handler for the cross-app `app_outbox_drain_now` TestAgent command
 /// (`fauna_e2e_agent::APP_OUTBOX_DRAIN_NOW`, which owns the contract; tui's arm

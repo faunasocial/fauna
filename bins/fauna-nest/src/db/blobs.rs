@@ -192,11 +192,21 @@ impl CacheDb {
     /// Delete blob metadata entries by hash. Returns count deleted.
     pub async fn delete_blob_metadata_batch(&self, hashes: &[Vec<u8>]) -> Result<u64> {
         let conn = self.conn.lock().await;
-        let mut count = 0u64;
-        let mut stmt = conn.prepare("DELETE FROM blob_metadata WHERE hash = ?1")?;
-        for hash in hashes {
-            count += stmt.execute(rusqlite::params![hash])? as u64;
-        }
-        Ok(count)
+        delete_blob_metadata_rows(&conn, hashes)
     }
+}
+
+/// [`CacheDb::delete_blob_metadata_batch`] on a connection the caller already
+/// holds — the GC's delete phase deletes each blob's row in the same hold as
+/// its bytes (`backup-restore.md` § 9 step 5b).
+pub(crate) fn delete_blob_metadata_rows(
+    conn: &rusqlite::Connection,
+    hashes: &[Vec<u8>],
+) -> Result<u64> {
+    let mut count = 0u64;
+    let mut stmt = conn.prepare("DELETE FROM blob_metadata WHERE hash = ?1")?;
+    for hash in hashes {
+        count += stmt.execute(rusqlite::params![hash])? as u64;
+    }
+    Ok(count)
 }

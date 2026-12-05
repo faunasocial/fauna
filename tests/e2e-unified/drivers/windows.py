@@ -204,7 +204,14 @@ def _ensure_bridge_built() -> None:
     docs/goal/architecture/build-system.md § Test fixtures ("fixtures trust
     just to handle freshness — they don't do their own mtime comparisons").
     Mirrors conftest's `just web-test` / `just windows-debug` invocations.
+
+    A hosted runner's run builds nothing: it was handed the bridge's build output
+    (`windows_installer.HANDOVER_FLAUI_BRIDGE`), so this only checks it is there.
     """
+    from helpers import windows_installer
+
+    if windows_installer.handed(windows_installer.HANDOVER_FLAUI_BRIDGE_EXE) is not None:
+        return
     result = subprocess.run(
         ["just", "windows-flaui-bridge"],
         cwd=str(_REPO_ROOT),
@@ -219,6 +226,20 @@ def _ensure_bridge_built() -> None:
         raise RuntimeError(
             f"`just windows-flaui-bridge` succeeded but exe not found at {_BRIDGE_EXE}."
         )
+
+
+def bridge_command() -> list[str]:
+    """How the FlaUI bridge is started: `dotnet run --no-build` on the project
+    (fast startup over the build `_ensure_bridge_built` keeps fresh), or — in a
+    hosted runner's run, which has the .NET runtime but neither the SDK's build of
+    this tree nor its restore — the handed build output's own apphost
+    (`windows_installer.HANDOVER_FLAUI_BRIDGE_EXE`)."""
+    from helpers import windows_installer
+
+    handed = windows_installer.handed(windows_installer.HANDOVER_FLAUI_BRIDGE_EXE)
+    if handed is not None:
+        return [handed]
+    return ["dotnet", "run", "--project", str(_BRIDGE_DIR), "--no-build"]
 
 
 class WindowsBridgeDriver(HttpBridgeDriver):
@@ -240,6 +261,12 @@ class WindowsBridgeDriver(HttpBridgeDriver):
     # UI thread, so on a long list the per-element loop dominates a test's
     # entire wall time.
     _supports_bulk_reads = True
+
+    # The flaui-bridge serves POST /element/select-text and /page/selection
+    # (Actions.cs SelectText/PageSelection): the TextBlock's own selection,
+    # made through its UIA TextPattern (e2e-conventions.md § Driver primitives
+    # → *Reading whether text can be selected*).
+    _serves_select_text = True
 
     #: How long `recover()` waits for the relaunched app to publish state (i.e.
     #: its TestAgent poll loop is live). Named + generous per convention 14: a
@@ -855,7 +882,7 @@ class WindowsBridgeDriver(HttpBridgeDriver):
         # `{}` by construction, which makes the SECOND call below the whole
         # mechanism (e2e-conventions.md § point 9).
         self._bridge_proc = subprocess.Popen(
-            ["dotnet", "run", "--project", str(_BRIDGE_DIR), "--no-build"],
+            bridge_command(),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1325,6 +1352,19 @@ class WindowsBridgeDriver(HttpBridgeDriver):
             "FAUNA_E2E_CUSTODY_HOLD_FILE",
             os.path.join(self._local_appdata, "custody-hold"),
         )
+        # The e2e outbox drain hold (`fauna_account_plane::outbox`'s
+        # `outbox_drain_held`, the compile-gated `FAUNA_E2E_OUTBOX_DRAIN_HOLD_FILE`
+        # seam), as linux/tui/apple set it: a path in this launch's scratch dir that
+        # does not exist, so the outbox drains as usual until a test creates the file
+        # (`helpers/outbox_drain.py::hold_outbox_drain`). A file, not the in-process
+        # flag, because on windows the account pump may run in the spawned
+        # `fauna-sync-agent.exe`, which inherits this environment, as well as in the
+        # app, whose MLS drain the same file holds. A caller-supplied override wins.
+        # Read back via `outbox_drain_hold_file()`.
+        env.setdefault(
+            "FAUNA_E2E_OUTBOX_DRAIN_HOLD_FILE",
+            os.path.join(self._local_appdata, "outbox-drain-hold"),
+        )
         #: Same contract as `_resolved_credential_dir` above — windows is the one
         #: client whose `launch_config` also has to carry a data dir (its relaunch
         #: is a same-device restart), so an attaching helper needs to read it back.
@@ -1567,6 +1607,13 @@ class WindowsBridgeDriver(HttpBridgeDriver):
         `launch()`. Driven through `helpers/folder_content.py::hold_custody_reread`."""
         env = (self._session_body or {}).get("environment", {})
         return env.get("FAUNA_E2E_CUSTODY_HOLD_FILE")
+
+    def outbox_drain_hold_file(self) -> str | None:
+        """The file whose existence holds this launch's outbox drain
+        (`FAUNA_E2E_OUTBOX_DRAIN_HOLD_FILE`, set in `launch()`); None before
+        `launch()`. Driven through `helpers/outbox_drain.py`."""
+        env = (self._session_body or {}).get("environment", {})
+        return env.get("FAUNA_E2E_OUTBOX_DRAIN_HOLD_FILE")
 
     def launch_environment(self) -> dict | None:
         """This driver launches — and relaunches — by POSTing ``_session_body``,

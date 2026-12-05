@@ -1,0 +1,41 @@
+# The fixed forms of a patch release's public texts — the grammar and the fields the
+# release tool fills. Owner: docs/goal/architecture/patch-release.md § The owner's part.
+#
+# The texts are the .txt files beside this one, each a public text (inventory ids
+# patch-commit-message: commit-message.txt and update-lines.txt; patch-release-body:
+# release-body.txt and update-lines.txt; patch-store-whats-new: store-whats-new.txt;
+# patch-expedited-review: expedited-review.txt). Their wording changes only by a request
+# in the public-texts queue, never by the session running a patch release.
+#
+# Grammar. A .txt file holds variants, each opened by a line `=== <variant> ===` and
+# running to the next such line or the end of the file, trimmed. `{name}` is a field,
+# filled from the patch attempt's record; `[fields]` says what each holds. The tool picks
+# a variant by `[variants]`, fills the fields and composes, shortens or translates nothing.
+
+[variants]
+dependency = "a hole in a dependency whose advisory names a fixed version"
+dependency-no-fix = "a hole in a dependency whose advisory names no fixed version, closed in our own code or by holding the package back (patch-release.md § The dependency round); a file without this variant uses `dependency`"
+dependency-exploited = "expedited-review.txt only: a dependency hole for which the patch record carries the advisory cache's exploited fact"
+own-code = "a hole in our own code, named by the owner's word"
+nest = "update-lines.txt: the line for the nest image"
+desktop = "update-lines.txt: the line for a self-installed desktop or terminal app"
+servers = "update-lines.txt: the line for the server programs attached to the release, which a person downloads and runs themselves (the Linux and Mac server binaries)"
+store = "update-lines.txt: the line for a store app"
+unchanged-some = "update-lines.txt: the closing line when the version leaves an artifact unshipped"
+unchanged-none = "update-lines.txt: the closing line when it ships every artifact"
+
+[fields]
+version = "the patch release's version, three numeric parts (0.1.8)"
+base_version = "the released version it is based on (0.1.7)"
+advisory_ids = "every advisory id the patch record names for the hole, its aliases included, joined with ', ' (GHSA-xxxx-xxxx-xxxx, CVE-2026-00000)"
+package = "the advised package, as its ecosystem names it"
+old_version = "the package's version at the base"
+new_version = "the package's version at the patch tip"
+what_was_changed = "dependency-no-fix: one sentence on how this version closes the hole (the affected use removed or turned off, or the package held back to an earlier version), with no detail that helps an attacker, ending with a full stop"
+component = "own-code: the part of Fauna the fix is in, in a reader's words, with its article (the server's mail handling, the Windows app)"
+what_could_be_done = "own-code: the rest of the sentence that begins 'In <component>,', saying what an attacker could have done, with no detail that helps one, ending with a full stop (written in the patch record, read by the owner in the one message)"
+shipped = "one update-lines.txt line per artifact this version ships (nest, servers, desktop or store), each with its `name`"
+unchanged = "the artifacts this version does not ship, by their reader names, joined with ', '"
+unchanged_line = "update-lines.txt's unchanged-some (with `unchanged`) or unchanged-none"
+name = "an artifact's reader name, with no article (Server, Linux server programs, Mac server programs, Linux desktop app, Windows installer, Mac app, Terminal app, Android app, iPhone and iPad app, Microsoft Store app)"
+build = "expedited-review.txt: the store build number of the version, as the store shows it"

@@ -82,14 +82,18 @@ def atproto_far_end():
 
 
 @pytest.fixture
-def succession_bluesky_nest(request, nest_mode, tmp_path_factory, atproto_far_end):
+def succession_bluesky_nest(bluesky_nest_binary, tmp_path_factory, atproto_far_end):
     """A `bluesky` nest claimed onto a public domain (Bluesky OAuth derives
-    its client from it), its OAuth client pointed at the fake far end."""
-    from conftest import _start_dedicated_nest
+    its client from it), its OAuth client pointed at the fake far end.
 
-    nest, cleanup = _start_dedicated_nest(
-        request, nest_mode, tmp_path_factory, "succession-bluesky-nest",
-        binary="bluesky_nest_binary",
+    Always the locally compiled `test-hooks` nest, as `bluesky_feed_nest` and
+    `bluesky_nest` are: the far-end seam `FAUNA_TEST_ATPROTO_FAR_END` exists only
+    in that build, and an image (docker, live) would publish to the real network
+    and is refused the seam."""
+    from conftest import _make_nest
+
+    nest, cleanup = _make_nest(
+        bluesky_nest_binary, tmp_path_factory, "succession-bluesky-nest",
         claim_domain=BLUESKY_DOMAIN,
         extra_env={"FAUNA_TEST_ATPROTO_FAR_END": atproto_far_end.url},
     )

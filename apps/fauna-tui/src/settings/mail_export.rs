@@ -82,12 +82,13 @@
 //! sibling `mail-import` wizard landed 2026-08-28. `actions/mail_export.py`'s
 //! `next()`/`back()`/`mailbox_names()`/`toggle_mailbox()` methods drive them.
 
+use fauna_core::possibility::Possibility;
 use fauna_ui_ids as ids;
 use std::sync::Arc;
 
 use fauna_client_mail_settings::{
-    ExportFormat, ExportSessionState, ExportStep, MailExportAction, MailExportMachine,
-    MailExportSnapshot, export_format_label,
+    ExportFormat, ExportStep, MailExportAction, MailExportMachine, MailExportSnapshot,
+    export_format_label,
 };
 use fauna_i18n::strings::mail_export as t;
 
@@ -185,6 +186,36 @@ impl MailExportState {
             },
             MailExportAction::Next,
         ]
+    }
+
+    /// The machine's snapshot with the scope step's date drafts folded in —
+    /// what the machine will hold once Next commits them, so the painted
+    /// answer is the one the machine then asks.
+    fn projected(&self) -> Option<MailExportSnapshot> {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.with_scope_drafts(&self.date_from_input, &self.date_to_input))
+    }
+
+    /// `wizard-next-button`'s answer (`MailExportSnapshot::next_possibility`);
+    /// not possible before the machine's first snapshot (rule 5).
+    pub(crate) fn next_answer(&self) -> Possibility {
+        self.projected()
+            .map_or_else(|| Possibility::once_read(false), |s| s.next_possibility())
+    }
+
+    /// `mail-export-start-button`'s answer (`start_possibility`).
+    pub(crate) fn start_answer(&self) -> Possibility {
+        self.projected()
+            .map_or_else(|| Possibility::once_read(false), |s| s.start_possibility())
+    }
+
+    /// The progress step's Pause, Resume and Cancel (`run_control_possibility`):
+    /// offered before any snapshot, as the pre-session page paints them.
+    pub(crate) fn run_control_answer(&self) -> Possibility {
+        self.snapshot
+            .as_ref()
+            .map_or(Possibility::Possible, |s| s.run_control_possibility())
     }
 }
 
@@ -354,12 +385,17 @@ fn scope_step_elements(e: &MailExportState, snapshot: Option<&MailExportSnapshot
         true,
         Gesture::Settings(Action::MailExportBack),
     ));
-    els.push(Element::gesture_button(
-        ids::WIZARD_NEXT_BUTTON,
-        t::NEXT,
-        true,
-        Gesture::Settings(Action::MailExportNext),
-    ));
+    // The machine's own answer over the drafts (zero mailboxes, a bad range):
+    // the seam disables Next with its reason (`mail-export.md` § UX shape).
+    els.push(
+        Element::gesture_button(
+            ids::WIZARD_NEXT_BUTTON,
+            t::NEXT,
+            true,
+            Gesture::Settings(Action::MailExportNext),
+        )
+        .possible(e.next_answer()),
+    );
     els
 }
 
@@ -418,7 +454,12 @@ fn confirm_step_elements(
             t::START_BUTTON,
             true,
             Gesture::Settings(Action::MailExportStart),
-        ),
+        )
+        // The scope's answer, re-asked at Start by the machine.
+        .possible(snapshot.map_or_else(
+            || fauna_core::possibility::Possibility::once_read(false),
+            MailExportSnapshot::start_possibility,
+        )),
     ]);
     els
 }
@@ -466,8 +507,9 @@ fn progress_step_elements(
         )
         .attr("fraction", format!("{fraction:.4}")),
     ];
-    let failed = snapshot.and_then(|s| s.session_state) == Some(ExportSessionState::Errored);
-    if failed {
+    // The shared `run_control_possibility`: absent on a failed export.
+    let run = e.run_control_answer();
+    if !run.is_shown() {
         // A failed export is a record, not a run (`mail-export.md` § A failed
         // export is a record the wizard shows until the user moves on): none
         // of the three controls applies, and its one control is the Done
@@ -485,13 +527,15 @@ fn progress_step_elements(
                 t::PAUSE_BUTTON,
                 true,
                 Gesture::Settings(Action::MailExportPause),
-            ),
+            )
+            .possible(run.clone()),
             Element::gesture_button(
                 ids::MAIL_EXPORT_RESUME_BUTTON,
                 t::RESUME_BUTTON,
                 true,
                 Gesture::Settings(Action::MailExportResume),
-            ),
+            )
+            .possible(run.clone()),
             // Two-click inline confirm: the relabel is the gate's only visible
             // affordance, and the shared action drives it as click-then-click
             // (`actions/mail_export.py::cancel`).
@@ -504,7 +548,8 @@ fn progress_step_elements(
                 },
                 true,
                 Gesture::Settings(Action::MailExportCancel),
-            ),
+            )
+            .possible(run),
         ]);
     }
     els.extend([
@@ -645,6 +690,7 @@ fn done_step_elements(snapshot: Option<&MailExportSnapshot>, format: ExportForma
 mod tests {
     use super::*;
     use crate::settings::SubPage;
+    use fauna_client_mail_settings::ExportSessionState;
     use fauna_client_mail_settings::{MailboxOption, MailboxProgressView};
 
     fn a_snapshot(step: ExportStep) -> MailExportSnapshot {

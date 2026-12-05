@@ -67,6 +67,7 @@ use fauna_client_mail_settings::{
     AliasKind, AliasView, ImportAliasStatusView, MailAliasesAction, MailAliasesMachine,
     MailAliasesSnapshot,
 };
+use fauna_core::possibility::Possibility;
 
 use crate::async_helper::spawn_with_snapshot;
 use crate::i18n::strings::mail_aliases as S;
@@ -97,6 +98,16 @@ impl SheetKind {
             AliasKind::Wildcard => Self::Wildcard,
             AliasKind::Disposable => Self::Disposable,
             _ => Self::Exact,
+        }
+    }
+
+    /// The alias kind this sheet kind submits — what the shared
+    /// `submit_possibility` reads.
+    fn alias_kind(self) -> AliasKind {
+        match self {
+            Self::Exact => AliasKind::Exact,
+            Self::Wildcard => AliasKind::Wildcard,
+            Self::Disposable => AliasKind::Disposable,
         }
     }
 
@@ -178,6 +189,13 @@ struct AliasesCtx {
 /// the settings shell calls on the navigation edge (mirrors
 /// `build_mail_lists_page`).
 pub fn build_mail_aliases_page() -> (adw::PreferencesPage, Rc<dyn Fn()>) {
+    let (page, widgets) = build_page_parts();
+    let refresh = wire_machine(widgets);
+    (page, refresh)
+}
+
+/// The page and its widget handles, unwired (the tests paint them directly).
+fn build_page_parts() -> (adw::PreferencesPage, AliasesWidgets) {
     let page = adw::PreferencesPage::builder()
         .title(S::TITLE)
         .icon_name("mail-message-new-symbolic")
@@ -446,9 +464,11 @@ pub fn build_mail_aliases_page() -> (adw::PreferencesPage, Rc<dyn Fn()>) {
         import_cancel,
         import_result,
     };
-    let refresh = wire_machine(widgets);
+    // Not known before the first snapshot (rule 5): every create path waits.
+    paint_create(&widgets, &Possibility::once_read(false));
+    crate::possible::paint(&widgets.submit_button, None, Possibility::once_read(false));
 
-    (page, refresh)
+    (page, widgets)
 }
 
 /// Connect the page to the shared `MailAliasesMachine`, hydrate on mount, and
@@ -458,9 +478,16 @@ pub fn build_mail_aliases_page() -> (adw::PreferencesPage, Rc<dyn Fn()>) {
 fn wire_machine(widgets: AliasesWidgets) -> Rc<dyn Fn()> {
     let client = match crate::settings::get_client() {
         Some(c) => c,
-        // No client (unit test / pre-auth): the page stays at its placeholder,
-        // so becoming visible later has nothing to refresh.
-        None => return Rc::new(|| {}),
+        // No client (unit test / pre-auth): no machine, so every create path
+        // — the page's only machine gestures before a list exists — is
+        // blocked with the unbuilt reason (rule 7: never silent). Becoming
+        // visible later has nothing to refresh.
+        None => {
+            let unbuilt = fauna_client_mail_settings::mail_usable_unbuilt();
+            paint_create(&widgets, &unbuilt);
+            crate::possible::paint(&widgets.submit_button, None, unbuilt);
+            return Rc::new(|| {});
+        }
     };
     let machine = Arc::new(crate::mail_glue::build_mail_aliases_machine(&client));
 
@@ -508,6 +535,15 @@ fn wire_machine(widgets: AliasesWidgets) -> Rc<dyn Fn()> {
             let next = ctx.sheet_kind.get().next();
             ctx.sheet_kind.set(next);
             apply_sheet_kind(&ctx.w, next, false);
+            paint_submit(&ctx, &ctx.machine.snapshot());
+        });
+    }
+
+    // The pattern is part of the submit's draft: repaint as it is typed.
+    {
+        let ctx = Rc::clone(&ctx);
+        ctx.w.pattern_input.clone().connect_changed(move |_| {
+            paint_submit(&ctx, &ctx.machine.snapshot());
         });
     }
 
@@ -556,7 +592,7 @@ fn wire_machine(widgets: AliasesWidgets) -> Rc<dyn Fn()> {
     // The settings shell's on-visible hook (`views/settings_shell.rs`), which
     // eight sibling pages already use and which tui applies to this very page.
     // Without it this page DEADLOCKED: `render` gates add, generate AND import
-    // on `snap.default_domain.is_some()`, and `default_domain`'s only writer is
+    // on the create answer (`snap.default_domain`), and `default_domain`'s only writer is
     // the shared machine's `refresh` — reached from the list round trip those
     // very buttons perform. So a client that enabled mail after login (the page
     // having hydrated once here at settings-shell build time) had every control
@@ -588,6 +624,40 @@ fn apply_sheet_kind(w: &AliasesWidgets, kind: SheetKind, editing: bool) {
     w.uses_input.set_visible(minting);
 }
 
+/// Paint every create path — add, import, the disposable mint and the import
+/// sheet's submit — from the shared `MailAliasesSnapshot::create_possibility`
+/// answer (`ui/README.md` § Offer only what is possible, rule 6), through the
+/// seam: blocked → inert with the reason on the tooltip (the page's own line
+/// also says why); possible → live. The add/edit sheet's own submit paints
+/// from its draft answer ([`paint_submit`]).
+fn paint_create(w: &AliasesWidgets, create: &Possibility) {
+    for button in [
+        &w.add_button,
+        &w.import_button,
+        &w.generate_button,
+        &w.import_submit,
+    ] {
+        crate::possible::paint(button, None, create.clone());
+    }
+}
+
+/// The add/edit sheet's submit answer: the shared
+/// `MailAliasesSnapshot::submit_possibility` over the sheet's kind and the
+/// typed pattern (a create waits on the domain; an exact or wildcard pattern
+/// must be typed, create or edit; a disposable create needs none).
+fn submit_answer(ctx: &AliasesCtx, snap: &MailAliasesSnapshot) -> Possibility {
+    snap.submit_possibility(
+        ctx.form_mode.get() == FormMode::Edit,
+        ctx.sheet_kind.get().alias_kind(),
+        &ctx.w.pattern_input.text(),
+    )
+}
+
+/// Paint the sheet's submit from its answer over the machine's snapshot.
+fn paint_submit(ctx: &AliasesCtx, snap: &MailAliasesSnapshot) {
+    crate::possible::paint(&ctx.w.submit_button, None, submit_answer(ctx, snap));
+}
+
 /// Open the add/edit sheet in `Add` mode, resetting it to an empty exact alias.
 fn open_add_sheet(ctx: &Rc<AliasesCtx>) {
     ctx.form_mode.set(FormMode::Add);
@@ -609,6 +679,9 @@ fn open_add_sheet(ctx: &Rc<AliasesCtx>) {
     w.spam_threshold_input.set_text("");
     w.rate_per_hour_input.set_text("");
     w.submit_button.set_label(S::SUBMIT);
+    let snap = ctx.machine.snapshot();
+    paint_create(w, &snap.create_possibility());
+    paint_submit(ctx, &snap);
     super::render_error_label(&w.error_label, None);
     w.sheet_group.set_visible(true);
 }
@@ -625,6 +698,7 @@ fn open_edit_sheet(ctx: &Rc<AliasesCtx>, view: &AliasView) {
     );
     let w = &ctx.w;
     w.import_sheet.set_visible(false);
+    ctx.sheet_kind.set(SheetKind::from_alias(view.kind));
     apply_sheet_kind(w, SheetKind::from_alias(view.kind), true);
     w.kind_picker.set_sensitive(false);
     w.pattern_input.set_text(&view.pattern);
@@ -642,6 +716,9 @@ fn open_edit_sheet(ctx: &Rc<AliasesCtx>, view: &AliasView) {
             .unwrap_or_default(),
     );
     w.submit_button.set_label(S::SUBMIT);
+    let snap = ctx.machine.snapshot();
+    paint_create(w, &snap.create_possibility());
+    paint_submit(ctx, &snap);
     super::render_error_label(&w.error_label, None);
     w.sheet_group.set_visible(true);
 }
@@ -649,6 +726,11 @@ fn open_edit_sheet(ctx: &Rc<AliasesCtx>, view: &AliasView) {
 /// Read the sheet, build the Create/Update action, dispatch, then render.
 fn submit_sheet(ctx: &Rc<AliasesCtx>) {
     let w = &ctx.w;
+    // The press asks the answer the submit was painted from, and refuses with
+    // its reason on `error-message`; the typed draft stays as it is.
+    if crate::form_gate::refuse(&submit_answer(ctx, &ctx.machine.snapshot()), &w.error_label) {
+        return;
+    }
     let pattern = w.pattern_input.text().trim().to_string();
     let label = w.label_input.text().trim().to_string();
     let spam_threshold_override = fauna_core::format::parse_count(&w.spam_threshold_input.text());
@@ -789,15 +871,14 @@ fn render(ctx: &Rc<AliasesCtx>, snap: &MailAliasesSnapshot) {
 
     super::render_error_label(&w.error_label, snap.error.as_deref());
 
-    // Create/generate require a canonical exact alias (default_domain); without
-    // one the nest would reject, so disable the add controls + say why.
-    let has_domain = snap.default_domain.is_some();
-    w.add_button.set_sensitive(has_domain);
-    w.generate_button.set_sensitive(has_domain);
-    // Import creates exact aliases too, so it needs mail enabled just like
-    // add/generate (same gate as windows' `ImportButton.IsEnabled = CanManage`).
-    w.import_button.set_sensitive(has_domain);
-    if !has_domain && snap.error.is_none() {
+    // Every create path (add, import — which creates exact aliases too — and
+    // the disposable mint) needs a domain to create on: all paint from the
+    // shared `MailAliasesSnapshot::create_possibility` answer, never an
+    // app-side derivation, and the page says why while it is blocked.
+    let create = snap.create_possibility();
+    paint_create(w, &create);
+    paint_submit(ctx, snap);
+    if !create.is_possible() && snap.error.is_none() {
         super::render_error_label(&w.error_label, Some(S::NO_DEFAULT_DOMAIN));
     }
 
@@ -972,7 +1053,11 @@ fn build_alias_row(
     // (`mail-aliases.md` § Aliases UX). This closes the live-found disable-trap
     // at the UI layer; the nest guard backs it for every app. The history
     // disclosure stays (mail history of the primary address).
-    if view.is_canonical {
+    // The four mutating controls paint from the shared
+    // `AliasView::row_controls_possibility` (absent on the canonical row); each
+    // press asks it again.
+    let controls = view.row_controls_possibility();
+    if !controls.is_shown() {
         let primary_badge = gtk::Label::new(Some(S::PRIMARY_ADDRESS_BADGE));
         primary_badge.add_css_class("dim-label");
         primary_badge.set_valign(gtk::Align::Center);
@@ -1019,7 +1104,14 @@ fn build_alias_row(
     {
         let ctx = Rc::clone(ctx);
         let alias_id_hex = view.alias_id_hex.clone();
+        let controls = controls.clone();
+        let syncing = Cell::new(false);
         disabled_toggle.connect_active_notify(move |sw| {
+            if syncing.get()
+                || crate::possible::refused_toggle(sw, &controls, &ctx.w.error_label, &syncing)
+            {
+                return;
+            }
             // ON → Enable (re-enable); OFF → Revoke (soft-off). On rebuild the
             // switch is constructed with its state before this handler is
             // connected, so a snapshot refresh never re-fires it.
@@ -1051,7 +1143,12 @@ fn build_alias_row(
     {
         let ctx = Rc::clone(ctx);
         let view = view.clone();
-        edit_button.connect_clicked(move |_| open_edit_sheet(&ctx, &view));
+        let controls = controls.clone();
+        edit_button.connect_clicked(move |_| {
+            if !crate::form_gate::refuse(&controls, &ctx.w.error_label) {
+                open_edit_sheet(&ctx, &view);
+            }
+        });
     }
     row.add_suffix(&edit_button);
 
@@ -1066,6 +1163,7 @@ fn build_alias_row(
     {
         let ctx = Rc::clone(ctx);
         let alias_id_hex = view.alias_id_hex.clone();
+        let controls = controls.clone();
         super::wire_two_click(
             &revoke_button,
             S::REVOKE,
@@ -1080,6 +1178,9 @@ fn build_alias_row(
                 btn.add_css_class("flat");
             },
             move || {
+                if crate::form_gate::refuse(&controls, &ctx.w.error_label) {
+                    return;
+                }
                 dispatch_action(
                     &ctx,
                     MailAliasesAction::Revoke {
@@ -1103,6 +1204,7 @@ fn build_alias_row(
     {
         let ctx = Rc::clone(ctx);
         let alias_id_hex = view.alias_id_hex.clone();
+        let controls = controls.clone();
         super::wire_two_click(
             &overflow_menu,
             S::DELETE,
@@ -1117,6 +1219,9 @@ fn build_alias_row(
                 btn.add_css_class("flat");
             },
             move || {
+                if crate::form_gate::refuse(&controls, &ctx.w.error_label) {
+                    return;
+                }
                 dispatch_action(
                     &ctx,
                     MailAliasesAction::Delete {
@@ -1127,10 +1232,28 @@ fn build_alias_row(
         );
     }
     row.add_suffix(&overflow_menu);
+    paint_row_controls(
+        &controls,
+        [
+            disabled_toggle.upcast_ref(),
+            edit_button.upcast_ref(),
+            revoke_button.upcast_ref(),
+            overflow_menu.upcast_ref(),
+        ],
+    );
 
     add_audit_disclosure(ctx, &row, view, audit);
 
     row
+}
+
+/// Paint a row's four mutating controls (the Active toggle, Edit, Revoke and
+/// the overflow Delete) from the one shared
+/// `AliasView::row_controls_possibility` answer.
+fn paint_row_controls(controls: &Possibility, widgets: [&gtk::Widget; 4]) {
+    for widget in widgets {
+        crate::possible::paint(widget, None, controls.clone());
+    }
 }
 
 /// The history disclosure (`mail-aliases.md` § Per-alias-hit audit list):
@@ -1235,6 +1358,178 @@ mod tests {
     use super::*;
 
     use crate::testid::widget_names;
+
+    /// Every create path paints from the shared create answer: before the
+    /// first snapshot it waits (rule 5); without a canonical alias it is
+    /// blocked with the domain reason; with one it is live; with no machine
+    /// it is blocked with the unbuilt reason. The edit sheet's submit needs no
+    /// domain. Red-verify by making `paint_create` a no-op.
+    #[test]
+    fn every_create_path_paints_from_the_shared_answer() {
+        crate::testid::run_on_gtk_thread(|| {
+            let _ = adw::init();
+            // Online, so the offline gate (which only ever narrows) leaves
+            // the page's own painting to be read.
+            crate::offline_gate::reset_for_test("connected");
+            let (_page, w) = build_page_parts();
+            let creates = [
+                &w.add_button,
+                &w.import_button,
+                &w.generate_button,
+                &w.import_submit,
+            ];
+            let reason =
+                |a: &Possibility| a.reason().map(|r| r.resolve(crate::i18n::strings::lookup));
+
+            // Before the first snapshot: waiting, with its reason.
+            let waiting = Possibility::once_read(false);
+            for b in creates {
+                // `get_visible`: the widget's own property — the sheets'
+                // submits sit inside a sheet hidden until it opens.
+                assert!(
+                    b.get_visible() && !b.is_sensitive(),
+                    "{}: shown {} sensitive {}",
+                    b.widget_name(),
+                    b.get_visible(),
+                    b.is_sensitive()
+                );
+                assert_eq!(b.tooltip_text().map(|t| t.to_string()), reason(&waiting));
+            }
+
+            // Blocked: no canonical alias, so no domain (the shared answer's
+            // own reason, `MailAliasesSnapshot::create_possibility`).
+            let blocked = Possibility::blocked(fauna_core::localized::LocalizedText::key(
+                "mail_aliases.no_default_domain",
+            ));
+            paint_create(&w, &blocked);
+            for b in creates {
+                assert!(!b.is_sensitive());
+                assert_eq!(
+                    b.tooltip_text().as_deref(),
+                    Some(S::NO_DEFAULT_DOMAIN),
+                    "the domain reason rides the control"
+                );
+            }
+            // Possible once the canonical alias gives a domain.
+            paint_create(&w, &Possibility::Possible);
+            for b in creates {
+                assert!(b.is_sensitive());
+            }
+
+            // No machine: blocked with the unbuilt reason (rule 7).
+            let unbuilt = fauna_client_mail_settings::mail_usable_unbuilt();
+            paint_create(&w, &unbuilt);
+            for b in creates {
+                assert!(!b.is_sensitive());
+                assert_eq!(b.tooltip_text().map(|t| t.to_string()), reason(&unbuilt));
+            }
+            crate::offline_gate::reset_for_test("disconnected");
+        });
+    }
+
+    /// A row's four mutating controls paint from the one shared answer:
+    /// absent on the canonical row (none shown), live on any other.
+    #[test]
+    fn row_controls_paint_absent_on_the_canonical_row_and_live_otherwise() {
+        crate::testid::run_on_gtk_thread(|| {
+            let _ = adw::init();
+            crate::offline_gate::reset_for_test("connected");
+            let toggle = gtk::Switch::new();
+            let edit = gtk::Button::new();
+            let revoke = gtk::Button::new();
+            let overflow = gtk::Button::new();
+            let paint = |answer: &Possibility| {
+                paint_row_controls(
+                    answer,
+                    [
+                        toggle.upcast_ref(),
+                        edit.upcast_ref(),
+                        revoke.upcast_ref(),
+                        overflow.upcast_ref(),
+                    ],
+                )
+            };
+            let mut view = fauna_client_mail_settings::AliasView {
+                alias_id_hex: "a1".into(),
+                local_domain: "example.net".into(),
+                kind: AliasKind::Exact,
+                pattern: "shop".into(),
+                address: "shop@example.net".into(),
+                label: String::new(),
+                disabled: false,
+                is_canonical: true,
+                hit_count: 0,
+                last_hit_at_ms: None,
+                spam_threshold_override: None,
+                rate_limit_per_hour: None,
+                rate_limit_per_day: None,
+                uses_remaining: None,
+                expires_at_ms: None,
+            };
+            paint(&view.row_controls_possibility());
+            for w in [
+                toggle.upcast_ref::<gtk::Widget>(),
+                edit.upcast_ref(),
+                revoke.upcast_ref(),
+                overflow.upcast_ref(),
+            ] {
+                assert!(!w.is_visible(), "absent on the canonical row");
+            }
+            view.is_canonical = false;
+            paint(&view.row_controls_possibility());
+            for w in [
+                toggle.upcast_ref::<gtk::Widget>(),
+                edit.upcast_ref(),
+                revoke.upcast_ref(),
+                overflow.upcast_ref(),
+            ] {
+                assert!(w.is_visible() && w.is_sensitive(), "live on another row");
+            }
+            crate::offline_gate::reset_for_test("disconnected");
+        });
+    }
+
+    /// The sheet's submit paints from `submit_possibility` over its draft:
+    /// blocked on an empty exact pattern with `mail_aliases.pattern_required`,
+    /// live once typed, live for a disposable mint without one, and an edit
+    /// needs no domain but still a pattern.
+    #[test]
+    fn the_sheet_submit_paints_from_its_draft_answer() {
+        let snap = MailAliasesSnapshot {
+            aliases: Vec::new(),
+            default_domain: Some("example.net".into()),
+            last_minted_address: None,
+            last_import_result: None,
+            status: fauna_client_mail_settings::AliasesStatus::Idle,
+            error: None,
+            audit: None,
+        };
+        let required = |a: Possibility| a.reason().map(|r| r.key.to_string());
+        let answer = snap.submit_possibility(false, AliasKind::Exact, "");
+        assert_eq!(
+            required(answer),
+            Some("mail_aliases.pattern_required".to_string())
+        );
+        assert!(
+            snap.submit_possibility(false, AliasKind::Exact, "shop")
+                .is_possible()
+        );
+        assert!(
+            snap.submit_possibility(false, AliasKind::Disposable, "")
+                .is_possible()
+        );
+        crate::testid::run_on_gtk_thread(move || {
+            let _ = adw::init();
+            crate::offline_gate::reset_for_test("connected");
+            let button = gtk::Button::new();
+            let paint = |a: Possibility| crate::possible::paint(&button, None, a);
+            paint(snap.submit_possibility(true, AliasKind::Exact, ""));
+            assert!(!button.is_sensitive(), "an edit still needs its pattern");
+            paint(snap.submit_possibility(true, AliasKind::Exact, "shop"));
+            assert!(button.is_sensitive());
+            crate::offline_gate::reset_for_test("disconnected");
+        });
+    }
 
     /// The Aliases page exposes every static ui.yaml ID for the `mail-aliases`
     /// page + the add-sheet fields. The indexed `mail-aliases-list-item*` rows

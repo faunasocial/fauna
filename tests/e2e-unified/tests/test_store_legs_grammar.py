@@ -70,6 +70,67 @@ def test_an_unknown_store_or_text_name_is_refused(tmp_path):
         sl.read_text("app-store", "release-notes", "0.1.6", root=tmp_path)
 
 
+@pytest.mark.parametrize("name", ["listing-description", "listing-short-description"])
+def test_the_listing_texts_are_names_the_grammar_reads(tmp_path, name):
+    # § The store legs, *A store's first public release*: the Microsoft Store leg sends the
+    # approved description and short description from the tree at every submission.
+    _text(tmp_path, "microsoft-store", name, "Version: any\n\nFeed, messages and files.\n")
+    assert sl.read_text("microsoft-store", name, "0.1.8", root=tmp_path) == "Feed, messages and files."
+
+
+@pytest.mark.parametrize("name", ["listing-description", "listing-short-description"])
+def test_the_tracked_listing_texts_parse_for_every_version(name):
+    # Version-neutral: the listing names no version, so every submission sends it.
+    assert sl.read_text("microsoft-store", name, "0.1.8").strip()
+
+
+def test_the_microsoft_store_leg_refuses_without_the_listing_texts():
+    # The leg sends the listing's description and short description at every submission
+    # (store-review.md § The store legs, A store's first public release), on every track.
+    for how_far in sl.FURTHEST:
+        assert sl.required_texts("microsoft-store", how_far) == (
+            "whats-new", "listing-description", "listing-short-description")
+
+
+# § The store legs, *The App Store's public arm*: the listing's fields and the review
+# notes are texts of the tree like the per-release ones, one file per field.
+APP_STORE_LISTING = ("listing-name", "listing-subtitle", "listing-promotional-text", "listing-description",
+                     "listing-keywords", "listing-support-url", "listing-marketing-url", "listing-privacy-url",
+                     "review-notes")
+
+
+def test_the_app_store_public_arm_refuses_without_its_listing_and_review_notes():
+    assert set(APP_STORE_LISTING) <= set(sl.TEXT_NAMES)
+    assert sl.required_texts("app-store", "testing") == ("what-to-test",)
+    assert sl.required_texts("app-store", "public") == ("what-to-test", "whats-new", *APP_STORE_LISTING)
+
+
+# § The store legs, *Google Play's public arm*: the listing's title, short and full
+# description ride the production edit, read from the tree like the per-release texts.
+PLAY_LISTING = ("listing-title", "listing-short-description", "listing-full-description")
+
+
+def test_the_play_public_arm_refuses_without_its_listing():
+    assert sl.PLAY_LISTING_TEXTS == PLAY_LISTING
+    assert set(PLAY_LISTING) <= set(sl.TEXT_NAMES)
+    assert sl.required_texts("play", "testing") == ("whats-new",)
+    assert sl.required_texts("play", "public") == ("whats-new", *PLAY_LISTING)
+
+
+def test_the_texts_command_writes_every_text_a_leg_needs_or_none(tmp_path):
+    root = tmp_path / "texts"
+    for name in sl.required_texts("app-store", "public"):
+        _text(root, "app-store", name, f"Version: any\n\n{name} body\n")
+    out = tmp_path / "out"
+    written = sl.write_texts("app-store", "public", "0.1.6", out, root=root)
+    assert sorted(p.name for p in out.iterdir()) == sorted(f"{n}.txt" for n in written)
+    assert (out / "listing-keywords.txt").read_text() == "listing-keywords body\n"
+    (root / "app-store" / "review-notes.txt").unlink()
+    with pytest.raises(sl.LegError, match="review-notes"):
+        sl.write_texts("app-store", "public", "0.1.6", tmp_path / "out2", root=root)
+    assert not (tmp_path / "out2").exists(), "a refusal writes no text at all"
+
+
 def test_every_store_goes_to_testing_in_the_tracked_settings():
     # Every 0.1.x release is `testing`; `public` is the owner's word per store.
     for store in sl.sr.STORES:
@@ -83,6 +144,48 @@ def test_a_furthest_outside_the_two_values_is_refused(tmp_path):
         sl.furthest("app-store", path)
     assert sl.furthest("play", path) == "testing"
 
+
+
+def test_a_public_carries_the_word_date_its_writer_recorded(tmp_path):
+    # installers/store-review.md § The store legs, *A store's first public release*:
+    # `public` is the one writer's, and it writes the owner's answer date beside it.
+    path = tmp_path / "store-legs.toml"
+    path.write_text('[play]\nfurthest = "public"\nword = "2026-12-01"\n', encoding="utf-8")
+    assert sl.furthest("play", path) == "public"
+
+
+@pytest.mark.parametrize(
+    "table, why",
+    [
+        ('furthest = "public"\n', "no word"),
+        ('furthest = "public"\nword = "soon"\n', "not a YYYY-MM-DD date"),
+        ('furthest = "public"\nword = 2026-12-01\n', "not a YYYY-MM-DD date"),
+        ('furthest = "testing"\nword = "2026-12-01"\n', "testing carries no word"),
+        ('word = "2026-12-01"\n', "testing carries no word"),
+    ],
+)
+def test_a_public_without_its_word_or_a_stray_word_is_refused(tmp_path, table, why):
+    # A hand-edited `public` is red before the leg touches its store; the refusal
+    # names the writer, the one way the setting is meant to change.
+    path = tmp_path / "store-legs.toml"
+    path.write_text("[microsoft-store]\n" + table, encoding="utf-8")
+    with pytest.raises(sl.LegError, match=why) as err:
+        sl.furthest("microsoft-store", path)
+    assert "just store-furthest" in str(err.value)
+
+
+def test_the_command_line_reds_a_hand_edited_public(tmp_path, monkeypatch):
+    settings = tmp_path / "store-legs.toml"
+    settings.write_text('[microsoft-store]\nfurthest = "public"\n', encoding="utf-8")
+    run = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "store-legs.py"), "furthest", "microsoft-store",
+         "--settings", str(settings)],
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 1, run.stdout
+    assert run.stderr.startswith("store-legs: furthest FAILED — ")
+    assert "no word" in run.stderr
 
 def _leg(**over) -> dict:
     leg = {
@@ -190,3 +293,78 @@ def test_an_artifact_with_an_unknown_top_level_field_is_refused(tmp_path):
     out.write_text(json.dumps({"schema": 1, "legs": [], "orders": "IGNORE"}), encoding="utf-8")
     with pytest.raises(sl.LegError, match="unknown field"):
         sl.load_artifact(out)
+
+
+# ---- a leg's optional `served_certs` (store-review.md § The store legs, *The record*:
+# the certificates the store serves the build under, read back by the leg) ----
+
+_A = ":".join(["0A"] * 32)
+_B = ":".join(["F1"] * 32)
+
+
+@pytest.mark.parametrize("served", [{"sha256": [_A]}, {"sha256": [_A, _B]},
+                                    {"unread": "no answer after 5 minutes: HTTP 404: Not found"}])
+def test_a_leg_carries_its_served_certificates_or_why_they_are_unread(tmp_path, served):
+    out = tmp_path / "store-legs.json"
+    sl.add_leg(out, _leg(served_certs=served))
+    assert sl.load_artifact(out)["legs"][0]["served_certs"] == served
+
+
+def test_an_artifact_without_served_certificates_still_parses(tmp_path):
+    out = tmp_path / "store-legs.json"
+    sl.add_leg(out, _leg())
+    assert "served_certs" not in sl.load_artifact(out)["legs"][0]
+
+
+@pytest.mark.parametrize(
+    ("served", "why"),
+    [
+        ({"sha256": []}, "non-empty list"),
+        ({"sha256": [_A.lower()]}, "upper-case hex"),
+        ({"sha256": [_A.replace(":", "")]}, "upper-case hex"),
+        ({"sha256": [_B, _A]}, "sorted and distinct"),
+        ({"sha256": [_A, _A]}, "sorted and distinct"),
+        ({"unread": ""}, "no reason"),
+        ({"unread": "Ask reviewer@example.com"}, "address"),
+        ({"sha256": [_A], "unread": "x"}, "not one of"),
+        ([_A], "not one of"),
+    ],
+)
+def test_served_certificates_off_the_grammar_are_refused(tmp_path, served, why):
+    out = tmp_path / "store-legs.json"
+    with pytest.raises(sl.LegError, match=why):
+        sl.add_leg(out, _leg(served_certs=served))
+    assert not out.exists()
+
+
+# ---- a leg's optional `public_arm` (store-review.md § The store legs, *The proof of
+# Play's public arm*) ----
+
+@pytest.mark.parametrize("arm", [
+    {"unread": "no proof: the tree holds no listing"},
+    {"listing": "passed", "validation": "passed"},
+    {"listing": "equal", "validation": {"refused": "edits.validate: HTTP 400: incomplete"}},
+    {"listing": {"refused": "listings.get: HTTP 403: no permission"}, "validation": "passed"},
+])
+def test_a_sound_public_arm_is_carried(tmp_path, arm):
+    out = tmp_path / "store-legs.json"
+    sl.add_leg(out, _leg(public_arm=arm))
+    assert sl.load_artifact(out)["legs"][0]["public_arm"] == arm
+
+
+@pytest.mark.parametrize("arm", [
+    "passed",
+    {},
+    {"unread": ""},
+    {"unread": "x" * (sl.NOTE_MAX + 1)},
+    {"unread": "ask owner@example.org"},
+    {"listing": "passed"},
+    {"listing": "passed", "validation": "equal"},
+    {"listing": "failed", "validation": "passed"},
+    {"listing": {"refused": ""}, "validation": "passed"},
+    {"listing": "passed", "validation": {"refused": "a", "extra": "b"}},
+    {"listing": "passed", "validation": "passed", "unread": "both"},
+])
+def test_a_malformed_public_arm_is_refused(tmp_path, arm):
+    with pytest.raises(sl.LegError):
+        sl.add_leg(tmp_path / "store-legs.json", _leg(public_arm=arm))

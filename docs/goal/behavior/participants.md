@@ -120,10 +120,13 @@ Rationale: "capability" is 3-way overloaded internally (per-device `DeviceAuthor
 - **[`../architecture/capability-grants.md`](../architecture/capability-grants.md) § Capability tiering** — owns the grant mechanism (mint/fetch/renew/revoke, GrantBlob; ratified owner 2026-07-10 — the 2026-07-04 superpowers spec is frozen provenance). The re-score drain plane → [`../architecture/content-scoring.md`](../architecture/content-scoring.md).
 - **[`../architecture/key-material-hierarchy.md`](../architecture/key-material-hierarchy.md)** — rule #7 (identity never grantable/delegable), rule #4 (nest holds no content key).
 - **`docs/goal/behavior/devices.md`** — owns device identity/enrollment/sync-channel; `DeviceAuthorization.capabilities` (the per-device action allowlist) is a *different* concept from content-processing trust and stays there.
+- **[`../architecture/collective.md`](../architecture/collective.md)** — the generic component for sharing work across a set of machines. Ruled 2026-11-23 (its § Rulings, 2): it absorbs § Task delegation here — the heavy kinds become task kinds, the heartbeat lease and the client-side picker give way to its offers and its verifiable plan — once it has run binding on the maintainers' machines. Until then task delegation stands exactly as this doc states and is built on; no slice here waits on that component.
 
 ## Implementation status today
 
 > Read first when scoping a slice against this doc.
+
+- **The absorption of task delegation by the generic component (`../architecture/collective.md` § Rulings, 2) is not built and not started**; nothing below changes for it.
 
 **Landed (one line per slice; mechanism → symbol → proof):**
 

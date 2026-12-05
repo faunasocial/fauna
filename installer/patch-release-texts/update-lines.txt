@@ -1,0 +1,17 @@
+=== nest ===
+- {name}: a nest that follows the Stable channel picks up this version within the hour of its release, and installs it. A nest installed another way is updated the way it was installed.
+
+=== desktop ===
+- {name}: once this version is released, the app tells you it is out when you ask it to check, and by itself when you sign in once your nest has learned of the release, which can take up to a day. Download it from the Fauna {version} release.
+
+=== servers ===
+- {name}: once this version is released, download them (`fauna-nest` and its companions) from the Fauna {version} release, replace the copies you run, and restart them.
+
+=== store ===
+- {name}: your store installs this version the way it installs every update.
+
+=== unchanged-some ===
+Everything else stays at the version it had: {unchanged}.
+
+=== unchanged-none ===
+This version ships every part of Fauna.

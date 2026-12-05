@@ -19,6 +19,7 @@ ignore = [
     "libs/fauna-i18n/src/strings.rs",
     "libs/fauna-provisioning/src/providers_generated.rs",
     "libs/fauna-ui-ids/src/lib.rs",
+    "libs/fauna-ui-ids/src/placement.rs",
     "libs/uniffi-bindgen-cs",
     "libs/ksni",
 ]

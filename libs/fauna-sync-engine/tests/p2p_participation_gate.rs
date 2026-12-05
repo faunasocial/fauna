@@ -500,3 +500,103 @@ async fn a_yield_to_the_agent_takes_the_listener_down_before_it_releases_the_rol
     drop(presence);
     app.shutdown().await;
 }
+
+// ── The runtime ending: its peer leg's transport is closed, never dropped ──
+
+/// A runtime started over [`witnessed_factory`], listening, with the witness
+/// it reports to.
+async fn witnessed_runtime(
+    base: &Path,
+    net: &Listeners,
+) -> (AccountStoreHandle, Arc<LockAtListenerDrop>) {
+    let node = premint(base, "a");
+    let witness = Arc::new(LockAtListenerDrop {
+        store_dir: store_root_for(base, "a")
+            .store_dir(&root().actor_id_hex())
+            .expect("store dir"),
+        held: Mutex::new(Vec::new()),
+        closed: Mutex::new(Vec::new()),
+    });
+    let handle = AccountStoreRuntime::start(AccountRuntimeParams {
+        peer_transport: Some(witnessed_factory(net, &witness)),
+        ..params(base, "a", net)
+    })
+    .await
+    .expect("start");
+    await_listening(net, &node).await;
+    assert!(
+        handle.is_engine_holder(),
+        "alone, the runtime holds and listens"
+    );
+    (handle, witness)
+}
+
+/// **A shutdown closes the peer leg's transport before its receipt**
+/// (`account-runtime-roles.md` § Multi-instance concurrency → *The agent holds
+/// the role when present*, part 3; `p2p.md` § Implementation status today). An
+/// agent or app stopping its runtime — a sign-out, an account switch, a
+/// superseded mount — must tell every sibling connected to its endpoint that
+/// the connection is over: an endpoint only dropped leaves them sending into
+/// its dead port, and on windows the port-unreachable that answers leaves the
+/// sibling's own socket receiving nothing more, every other connection of it
+/// dying too (the `3seat` placeholder test's red on windows).
+///
+/// And closed while `engine.lock` is still held, in the yield's order: the
+/// next holder binds the machine's one NodeId only once it holds that lock, so
+/// the endpoint must be gone before the lock is (the one-NodeId-per-machine
+/// invariant the yield witness above pins).
+///
+/// Causal: `shutdown()` returns on the runtime's receipt, which the store
+/// thread sends only after the legs are stood down, so the close probe has
+/// spoken by then. Red-verified two ways: by a store thread that only drops
+/// its legs on the way out (the close probe then never speaks), and by a
+/// stand-down run after the serve returned, as it was first built (the probe
+/// then finds the lock already free).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_closes_the_peer_legs_transport_before_its_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let net = listeners();
+    let (app, witness) = witnessed_runtime(tmp.path(), &net).await;
+
+    app.shutdown().await;
+    assert_eq!(
+        *witness.closed.lock().unwrap(),
+        vec![true],
+        "the shutdown closed the peer leg's transport once, before its receipt and while \
+         engine.lock was still held; a transport only dropped leaves every connected sibling \
+         sending into its dead port"
+    );
+}
+
+/// **A plain quit — every handle dropped, no shutdown — closes the transport
+/// too.** A host that drops its runtime without calling
+/// [`AccountStoreHandle::shutdown`] ends the store thread through the
+/// driver's closed command channel (`ServeEnd::Closed`); its peer leg is
+/// stood down on the way out exactly as a shutdown's is — closed, and while
+/// `engine.lock` is still held — so its siblings are told, never left to send
+/// into its dead port. No receipt exists to wait on, so the probe is read
+/// under a bound a green run never pays. Red-verified as the shutdown witness
+/// above: a store thread that only drops its legs never lets the close probe
+/// speak.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_every_handle_closes_the_peer_legs_transport() {
+    let tmp = tempfile::tempdir().unwrap();
+    let net = listeners();
+    let (app, witness) = witnessed_runtime(tmp.path(), &net).await;
+
+    drop(app);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while witness.closed.lock().unwrap().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the runtime's last handle dropped and its peer leg's transport was never \
+             closed; every connected sibling is left sending into its dead port"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        *witness.closed.lock().unwrap(),
+        vec![true],
+        "closed once, while engine.lock was still held"
+    );
+}

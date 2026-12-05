@@ -375,8 +375,9 @@ fn build_held_card(held: &HeldCustodyView, draft: &str, on: &OnGesture) -> gtk::
     } else {
         strings::devices::CUSTODY_STOP
     });
-    stop.set_sensitive(!held.stopped);
     set_test_id(&stop, ids::CUSTODY_HELD_STOP_BUTTON);
+    // The shared answer: a stopped hold has nothing left to stop.
+    crate::possible::paint(&stop, None, held.stop_possibility());
     {
         let on = Rc::clone(on);
         let grant_id = held.grant_id.clone();
@@ -453,7 +454,12 @@ fn build_offer_card(
     // The host-side choice (the nest-custodian identity fact): present ONLY
     // for an offer a nest can hold, with a pinned nest identity in hand — absent
     // otherwise, never disabled. Index 0 = this device, 1 = my nest.
-    let target = (offer.nest_can_hold && nest_pinned).then(|| {
+    let target = fauna_client_capabilities::custody_view::custody_offer_target_possibility(
+        offer.nest_can_hold,
+        nest_pinned,
+    )
+    .is_shown()
+    .then(|| {
         let label = gtk::Label::builder()
             .label(strings::devices::CUSTODY_OFFER_TARGET_LABEL)
             .halign(gtk::Align::Start)
@@ -518,6 +524,7 @@ fn build_offer_card(
 /// an EXISTING 1:1 conversation, so the options are those conversations.
 pub struct MintFlow {
     pub container: gtk::Box,
+    open: gtk::Button,
     flow: gtk::Box,
     host_select: gtk::DropDown,
     confirm: gtk::Button,
@@ -533,6 +540,13 @@ impl MintFlow {
         let open = gtk::Button::with_label(strings::devices::CUSTODY_MINT_BUTTON);
         open.set_halign(gtk::Align::Start);
         set_test_id(&open, ids::CUSTODY_MINT_BUTTON);
+        // Not enabled before the page has read the candidates
+        // (`paint_entry`): unknown is not possible.
+        crate::form_gate::paint_submit(
+            &open,
+            &fauna_client_conversations::custody_mint_possibility::<CustodyMintCandidateView>(None),
+            None,
+        );
         {
             let on = Rc::clone(on);
             open.connect_clicked(move |_| on(CustodyGesture::MintOpen));
@@ -567,12 +581,14 @@ impl MintFlow {
         set_test_id(&cancel, ids::CUSTODY_MINT_CANCEL_BUTTON);
 
         let candidates: Rc<std::cell::RefCell<Vec<CustodyMintCandidateView>>> = Rc::default();
-        // Index 0 is the placeholder: confirm is live only once a real host is
-        // chosen (a control that cannot succeed is not offered).
+        // Index 0 is the placeholder: confirm paints from the shared
+        // `custody_mint_confirm_possibility` — blocked with its reason until a
+        // real host is chosen (`ui/devices.md` § Errors & edge cases).
+        paint_mint_confirm(&confirm, false);
         {
             let confirm = confirm.clone();
             host_select.connect_selected_notify(move |d| {
-                confirm.set_sensitive(d.selected() >= 1);
+                paint_mint_confirm(&confirm, d.selected() >= 1);
             });
         }
         {
@@ -611,11 +627,23 @@ impl MintFlow {
         container.append(&flow);
         Self {
             container,
+            open,
             flow,
             host_select,
             confirm,
             candidates,
         }
+    }
+
+    /// Paint `custody-mint-button` from the shared
+    /// `custody_mint_possibility` over the candidates the page read (`None`
+    /// before it has): gated at the entry, never refused on click.
+    pub fn paint_entry(&self, candidates: Option<&[CustodyMintCandidateView]>) {
+        crate::form_gate::paint_submit(
+            &self.open,
+            &fauna_client_conversations::custody_mint_possibility(candidates),
+            None,
+        );
     }
 
     /// Reveal the flow over `candidates` (non-empty — the page answers an
@@ -627,7 +655,7 @@ impl MintFlow {
         self.host_select
             .set_model(Some(&gtk::StringList::new(&refs)));
         self.host_select.set_selected(0);
-        self.confirm.set_sensitive(false);
+        paint_mint_confirm(&self.confirm, false);
         self.candidates.replace(candidates);
         self.flow.set_visible(true);
     }
@@ -636,6 +664,16 @@ impl MintFlow {
     pub fn close(&self) {
         self.flow.set_visible(false);
     }
+}
+
+/// Paint `custody-mint-confirm-button` from the shared
+/// `custody_mint_confirm_possibility`.
+fn paint_mint_confirm(confirm: &gtk::Button, host_picked: bool) {
+    crate::form_gate::paint_submit(
+        confirm,
+        &fauna_client_conversations::custody_mint_confirm_possibility(host_picked),
+        None,
+    );
 }
 
 fn card_box(orientation: gtk::Orientation) -> gtk::Box {
@@ -726,8 +764,10 @@ fn build_custody_card(
     // The honest bound, stated beside the control: revoke stops future copies
     // and serving on honest devices; copies already held stay held — and stay
     // sealed forever. A pending ceremony has minted nothing to revoke yet, so
-    // the bound note would over-promise there and the control is insensitive.
-    if !row.pending {
+    // the bound note would over-promise there and the control is blocked. Both
+    // read the one shared answer (`CustodyRowView::revoke_possibility`).
+    let revoke_answer = row.revoke_possibility();
+    if revoke_answer.is_possible() {
         let bound = gtk::Label::builder()
             .label(strings::devices::CUSTODY_REVOKE_BOUND_NOTE)
             .halign(gtk::Align::Start)
@@ -740,9 +780,6 @@ fn build_custody_card(
     let revoke = gtk::Button::with_label(strings::devices::CUSTODY_REVOKE);
     revoke.add_css_class("destructive-action");
     revoke.set_valign(gtk::Align::Center);
-    // A control that cannot succeed is not offered — the same rule
-    // `build_identity_section` applies to the copy button with no actor id.
-    revoke.set_sensitive(!row.pending);
     set_test_id(&revoke, ids::CUSTODY_HOLDER_REVOKE_BUTTON);
     // The capability plane's own kind, not the `fauna.state.custody-ceremony` write that FOLLOWS
     // it: `custody_acts::revoke_custody` calls the nest first and records the
@@ -751,10 +788,17 @@ fn build_custody_card(
     // pending row's own "cannot succeed yet" intent is what the gate restores
     // on reconnect.
     crate::offline_gate::declare_wire_kind(&revoke, "fauna.capabilities.revoke");
+    // Painted from the shared answer (blocked while pending, its reason on the
+    // tooltip); the press asks it again and sends nothing unless possible.
+    crate::possible::paint(&revoke, None, revoke_answer.clone());
     {
         let grant_id = row.grant_id.clone();
         let holder = row.custodian_key;
-        revoke.connect_clicked(move |_| on_revoke(grant_id.clone(), holder));
+        revoke.connect_clicked(move |_| {
+            if revoke_answer.is_possible() {
+                on_revoke(grant_id.clone(), holder)
+            }
+        });
     }
 
     let row_widget = gtk::ListBoxRow::new();

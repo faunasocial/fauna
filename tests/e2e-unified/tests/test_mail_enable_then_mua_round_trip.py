@@ -73,6 +73,8 @@ import time
 
 import pytest
 
+from helpers.use_case_walk import assert_use_case_walked
+from helpers.waiting import wait_until
 from helpers.mail_dedicated_nest import (
     alias_admin_to_address as _alias_admin_to_address,
     dedicated_node_url as _dedicated_node_url,
@@ -121,8 +123,15 @@ pytestmark = [
 # `helpers/mail_dedicated_nest.py` (imported above). The bare local part is
 # `mail_dedicated_nest.ADMIN_LOCAL_PART` (import it directly; it is NOT re-exported
 # here as `rt._ADMIN_LOCAL_PART`).
-# The PLAIN credential the client mints and the MUA authenticates with.
-_MUA_PASSWORD = "round-trip-plain-pw-1"
+# What `mail-settings-mua-instructions` shows a person setting up a mail app
+# (ui.yaml); the use case `use-my-usual-mail-app` reads them.
+_MUA_SETTINGS_SHOWN = (
+    "mail-settings-mua-imap-host",
+    "mail-settings-mua-imap-port",
+    "mail-settings-mua-smtp-host",
+    "mail-settings-mua-smtp-port",
+    "mail-settings-mua-username-format",
+)
 
 
 def _select_inbox_count(sock, buf, tag: str, deadline: float) -> int:
@@ -139,10 +148,19 @@ def _select_inbox_count(sock, buf, tag: str, deadline: float) -> int:
 def _client_enable_mail(app, cred_kind: str) -> str:
     """Drive the client's "Enable mail" gesture for `cred_kind` and return the
     secret a MUA authenticates with (the client-minted PLAIN password, or the
-    one-time OAUTHBEARER token the client reveals)."""
+    one-time OAUTHBEARER token the client reveals).
+
+    PLAIN is the use case `use-my-usual-mail-app` (docs/use-cases/), so it
+    keeps the password the app generates, as a person does, and the MUA signs
+    in with the password read off the screen; a typed password is the path
+    `enable_mail_plain`'s many other callers walk."""
     if cred_kind == "plain":
-        app.mail_settings.enable_mail_plain(_MUA_PASSWORD)
-        return _MUA_PASSWORD
+        password = app.mail_settings.provision_default_credential_autogen()
+        assert password, (
+            "the add-credential form showed no generated password to copy into "
+            f"a mail app; error: {app.mail_settings.page_error_text(timeout=2.0)!r}"
+        )
+        return password
     token = app.mail_settings.enable_mail_oauthbearer()
     assert token, (
         "enabling mail (OAUTHBEARER) must mint + reveal a one-time bearer token; "
@@ -172,7 +190,10 @@ def _mua_submit_authenticate(conn, cred_kind: str, addr: str, secret: str, deadl
         _smtp_auth_oauthbearer(conn, addr, secret, deadline)
 
 
-@pytest.mark.parametrize("cred_kind", ["plain", "oauthbearer"])
+@pytest.mark.parametrize("cred_kind", [
+    pytest.param("plain", marks=pytest.mark.use_case("use-my-usual-mail-app")),
+    "oauthbearer",
+])
 @pytest.mark.feature("standard-mail-apps")
 def test_client_enabled_mail_round_trips_through_a_normal_mua(
     app, dedicated_mail_nest, cred_kind, request
@@ -195,7 +216,15 @@ def test_client_enabled_mail_round_trips_through_a_normal_mua(
 
     # ── Client UI: enable mail with the parametrized credential (the user's
     # gesture). The returned secret is what the MUA will authenticate with.
-    app.mail_settings.navigate()
+    # The PLAIN arm is the use case's journey, so it starts where a signed-in
+    # user does, the feed, and reaches the page by its clicks.
+    if cred_kind == "plain":
+        app.feed.navigate()
+        app.settings.open_rail_row_by_click(
+            "settings-nav-row[mail-settings]", "mail-settings-enabled-toggle"
+        )
+    else:
+        app.mail_settings.navigate()
     assert app.mail_settings.is_page_visible(), "mail-settings page must be reachable"
     mua_secret = _client_enable_mail(app, cred_kind)
     assert app.mail_settings.wait_for_credential_count_at_least(1, timeout=app.mail_settings.ENABLE_SETTLE_S), (
@@ -219,6 +248,23 @@ def test_client_enabled_mail_round_trips_through_a_normal_mua(
         "enabling mail must not surface a page error (e.g. an RPC-disconnect "
         f"storm); got error={enable_error!r}"
     )
+
+    # The use case's last moment: the page shows what a mail app needs — the
+    # incoming and outgoing server and port, and the username to sign in with.
+    if cred_kind == "plain":
+        for element in _MUA_SETTINGS_SHOWN:
+            wait_until(
+                lambda element=element: (
+                    app.driver.get_text(element).strip()
+                    if app.driver.is_visible(element) else None
+                ) or None,
+                app.mail_settings.ENABLE_SETTLE_S,
+                diagnose=lambda element=element: (
+                    f"with mail on, the page shows no {element} for a mail app: "
+                    f"{app.driver.diagnose(element)}; "
+                    f"error={app.mail_settings.page_error_text(timeout=2.0)!r}"
+                ),
+            )
 
     # The client's enable opened the deployment gates, so each idling bridge has
     # exited 0 for the supervisor to restart it bound (mail-bridge-lifecycle.md
@@ -294,6 +340,9 @@ def test_client_enabled_mail_round_trips_through_a_normal_mua(
         assert nonce.encode() in fetched, "the unique body token must survive"
 
         sock.sendall(b"c99 LOGOUT\r\n")
+
+    if cred_kind == "plain":
+        assert_use_case_walked(app.driver, "use-my-usual-mail-app")
 
 
 @pytest.mark.parametrize("cred_kind", ["plain", "oauthbearer"])

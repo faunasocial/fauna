@@ -1551,3 +1551,117 @@ async fn feeds_list_isolates_per_actor() {
     assert_eq!(reply.subscriptions.len(), 1, "only own row visible");
     assert_eq!(reply.subscriptions[0].feed_uri, "at://did:plc:19/feed");
 }
+
+// ── fauna.bridges.push.link_changed ──────────────────────────────
+
+/// The next push frame's kind on a test subscriber, `None` when none is queued.
+fn next_push_kind(rx: &mut tokio::sync::mpsc::Receiver<Bytes>) -> Option<String> {
+    let bytes = rx.try_recv().ok()?;
+    match fauna_protocol::decode_frame(&bytes).expect("a frame") {
+        fauna_protocol::Frame::Push(push) => Some(push.kind),
+        other => panic!("expected a push, got {other:?}"),
+    }
+}
+
+/// `bridges.md` § Linking a Bluesky account (OAuth) → *A committed link change
+/// is pushed*: a link that completes in its own reply and an unlink each tell
+/// every connected socket of the actor that the bridge list is stale, a link
+/// that only started an OAuth flow (nothing stored yet) tells nobody, and
+/// another actor's sockets never hear it.
+#[tokio::test]
+async fn a_committed_link_change_nudges_every_socket_of_the_actor_and_nobody_else() {
+    let fake = FakeBridge::new("bluesky", "Bluesky");
+    let result = fake.link_result_slot();
+    let providers: Vec<Box<dyn BridgeProvider>> = vec![Box::new(fake)];
+    let (router, state) = router_with_providers(providers).await;
+    let (actor, stranger) = ([41u8; 32], [42u8; 32]);
+    let (_a, mut sibling_one) = state.ws.subscribe(actor);
+    let (_b, mut sibling_two) = state.ws.subscribe(actor);
+    let (_s, mut strangers) = state.ws.subscribe(stranger);
+    let link = || {
+        Bytes::from(
+            encode_canonical(&LinkRequest {
+                bridge_id: "bluesky".into(),
+                mode: "oauth".into(),
+                params: Value::Map(BTreeMap::new()),
+                extra: Default::default(),
+            })
+            .unwrap()
+            .to_vec(),
+        )
+    };
+
+    // An OAuth start stores nothing: the callback is what links.
+    *result.lock().unwrap() = Ok(LinkReply {
+        extra: Default::default(),
+        linked: false,
+        identity: None,
+        redirect_url: Some("https://bsky.social/oauth/authorize".into()),
+    });
+    dispatch(
+        &router,
+        Arc::clone(&state),
+        actor,
+        "fauna.bridges.link",
+        link(),
+    )
+    .await
+    .expect("link started");
+    assert_eq!(next_push_kind(&mut sibling_one), None);
+
+    *result.lock().unwrap() = Ok(LinkReply {
+        extra: Default::default(),
+        linked: true,
+        identity: None,
+        redirect_url: None,
+    });
+    dispatch(
+        &router,
+        Arc::clone(&state),
+        actor,
+        "fauna.bridges.link",
+        link(),
+    )
+    .await
+    .expect("link ok");
+    for rx in [&mut sibling_one, &mut sibling_two] {
+        let kind = next_push_kind(rx).expect("the link is pushed");
+        assert_eq!(kind, "fauna.bridges.push.link_changed");
+        assert!(
+            fauna_protocol::StaleSurfaces::for_kind(&kind).bridges,
+            "the push stales the bridge list"
+        );
+        assert_eq!(next_push_kind(rx), None, "one nudge per write");
+    }
+
+    let unlink = Bytes::from(
+        encode_canonical(&UnlinkRequest {
+            extra: Default::default(),
+            bridge_id: "bluesky".into(),
+        })
+        .unwrap()
+        .to_vec(),
+    );
+    dispatch(
+        &router,
+        Arc::clone(&state),
+        actor,
+        "fauna.bridges.unlink",
+        unlink,
+    )
+    .await
+    .expect("unlink ok");
+    for rx in [&mut sibling_one, &mut sibling_two] {
+        assert_eq!(
+            next_push_kind(rx).as_deref(),
+            Some("fauna.bridges.push.link_changed"),
+            "the unlink is pushed"
+        );
+    }
+
+    assert_eq!(
+        next_push_kind(&mut strangers),
+        None,
+        "another actor never hears this actor's link move"
+    );
+}

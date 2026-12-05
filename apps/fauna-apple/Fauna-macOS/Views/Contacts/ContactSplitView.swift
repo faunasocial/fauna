@@ -6,6 +6,10 @@ struct ContactSplitView: View {
     @Environment(FaunaClient.self) private var client: FaunaClient?
     @State private var vm = ContactsVM()
     @State private var selectedPeerId: String?
+    /// Bumped by every row activation: the detail pane is keyed on the peer AND
+    /// this count, so re-opening the selected contact loads their Profile afresh
+    /// (its follow and contact state re-read) rather than keeping a stale one.
+    @State private var profileOpens = 0
     /// The `contacts-view-segment` selection — the CardDAV Address Book is a
     /// separate store from the social contact graph below (contacts.md §
     /// Address Book segment).
@@ -31,12 +35,24 @@ struct ContactSplitView: View {
                     onLocated: { appState.pendingContactUidHash = nil }
                 )
             } else {
-                NavigationSplitView {
-                    MacContactListView(vm: vm, selectedPeerId: $selectedPeerId)
+                // One pane in compact — the list the root, a selected contact
+                // pushed over it — list + detail wider (`ByClassSplit`).
+                ByClassSplit(showsDetail: selectedPeerId != nil,
+                             onBack: { selectedPeerId = nil }) {
+                    MacContactListView(vm: vm, selectedPeerId: $selectedPeerId,
+                                       profileOpens: $profileOpens)
                 } detail: {
+                    // The detail column is the selected contact's Profile — the
+                    // detail half of the Contacts pair (contacts.md
+                    // § Relationship to Profile), as iOS paints it on an iPad
+                    // window. A selected knock row opens its sender's Profile.
+                    // Keyed on the peer and the open count, so a new selection
+                    // — or the same row activated again — loads afresh.
                     Group {
-                        if let peerId = selectedPeerId {
-                            MacContactDetailView(vm: vm, peerId: peerId)
+                        if let peerId = selectedPeerId, opensProfile(peerId) {
+                            MacProfilePane(actorId: peerId,
+                                           homeNestUrl: vm.contacts.first { $0.peerId == peerId }?.homeNestUrl)
+                                .id("\(peerId)#\(profileOpens)")
                         } else {
                             ContentUnavailableView(L.common.contacts,
                                 systemImage: "person.crop.circle",
@@ -72,6 +88,14 @@ struct ContactSplitView: View {
             appState.lastContacts = vm.contacts
             appState.lastKnocks = vm.knocks
         }
+        // Keep the state-protocol roster mirror on the page's own roster: an
+        // accept, a confirm or a block re-reads `vm.contacts` without passing the
+        // hooks here, and a stale `data.contacts` hides which home a row carried
+        // when its tap opened the profile (e2e convention 6).
+        .onChange(of: vm.contacts.map { "\($0.peerId)|\($0.status)|\($0.homeNestUrl ?? "")" }) {
+            appState.lastContacts = vm.contacts
+            appState.lastKnocks = vm.knocks
+        }
         // Re-pull knocks + contacts on WS-RPC reconnect (mirrors linux).
         .onReconnect {
             await vm.refresh()
@@ -102,5 +126,17 @@ struct ContactSplitView: View {
             showAddressBook = false
             appState.pendingKnockSenderId = nil
         }
+    }
+
+    /// Whether a selected row shows the person's Profile. Always, except in the
+    /// Fauna Kids build, where only a CONFIRMED contact's does: D-K5 excises
+    /// profiles of non-contacts (account-age-band.md § The account age band) —
+    /// iOS `ContactsView.opensProfile`, android's `ContactsScreen.kt`.
+    private func opensProfile(_ peerId: String) -> Bool {
+        #if FAUNA_KIDS
+        vm.contacts.first { $0.peerId == peerId }?.status == "confirmed"
+        #else
+        true
+        #endif
     }
 }

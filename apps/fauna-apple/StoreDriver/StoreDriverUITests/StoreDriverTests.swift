@@ -68,8 +68,34 @@ private enum Input {
     /// (the provisioning drive's seed). The store build cannot make either, so
     /// the content is the box's, and the driver only reads it.
     static var sellerHandle: String { trimmed("FAUNA_STORE_SELLER_HANDLE") }
+    /// The external group's TestFlight public link (installers/ios.md § The
+    /// channel, *The tester round*): read on the host by the same key as
+    /// `just ios-tester-link`, handed over here and nowhere else, never printed.
+    /// Empty when no link exists yet; the runner then opens TestFlight directly.
+    static var testerLink: String { trimmed("FAUNA_STORE_TESTER_LINK") }
     /// How long TestFlight's download and install may take after Install.
     static var installBudget: TimeInterval { TimeInterval(env["FAUNA_STORE_INSTALL_BUDGET_S"] ?? "") ?? 600 }
+    /// How long, once signed in, the peer leg may take to make its first LAN
+    /// dial and so raise the Local Network alert. The host starts the sibling
+    /// first, so a dial candidate is already in the account's replica.
+    static var lanAlertBudget: TimeInterval { TimeInterval(env["FAUNA_STORE_LAN_ALERT_BUDGET_S"] ?? "") ?? 180 }
+    /// The muted word the host's sibling added after the grant, which the phone
+    /// must list (account-sync-plane.md § The peer leg: a preference converges
+    /// peer-wise).
+    static var mutedWord: String { trimmed("FAUNA_STORE_MUTED_WORD") }
+    /// How long the sibling's word may take to reach the phone.
+    static var convergeBudget: TimeInterval { TimeInterval(env["FAUNA_STORE_CONVERGE_BUDGET_S"] ?? "") ?? 300 }
+}
+
+/// SpringBoard, which shows every system permission alert. The Local Network
+/// alert is one of them, so it is read here, never inside the app's own tree.
+private let springboardBundleID = "com.apple.springboard"
+
+/// What the Local Network alert showed, filled by whichever reader met it
+/// first: the interruption monitor (an alert raised while a step was tapping)
+/// or the SpringBoard poll after sign-in.
+private final class AlertReading {
+    var texts: [String]?
 }
 
 // store-absent:begin — every id in this block is asserted ABSENT from the store
@@ -127,18 +153,21 @@ final class StoreDriverTests: XCTestCase {
     /// tester's tap, and TestFlight's own record that the install completed.
     func testObtainFromTestFlight() throws {
         let testFlight = XCUIApplication(bundleIdentifier: testFlightBundleID)
-        testFlight.activate()
-        guard testFlight.wait(for: .runningForeground, timeout: 30) else {
-            throw XCTSkip("state=testflight_absent TestFlight never came to the foreground — is it installed on the device?")
+        let joined = try joinThroughLink(testFlight)
+        if !joined {
+            testFlight.activate()
+            guard testFlight.wait(for: .runningForeground, timeout: 30) else {
+                throw XCTSkip("state=testflight_absent TestFlight never came to the foreground — is it installed on the device?")
+            }
+            if signedOut(testFlight) {
+                throw XCTSkip("state=signed_out TestFlight on the device is signed out — the one-time sign-in to a tester's Apple Account is the owner's step")
+            }
+            let entry = testFlight.staticTexts.matching(NSPredicate(format: "label == %@", Input.appName)).firstMatch
+            guard entry.waitForExistence(timeout: 30) else {
+                throw XCTSkip("state=not_available TestFlight lists no app named \(Input.appName) for the signed-in tester; visible: \(visibleTexts(testFlight))")
+            }
+            entry.tap()
         }
-        if signedOut(testFlight) {
-            throw XCTSkip("state=signed_out TestFlight on the device is signed out — the one-time sign-in to a tester's Apple Account is the owner's step")
-        }
-        let entry = testFlight.staticTexts.matching(NSPredicate(format: "label == %@", Input.appName)).firstMatch
-        guard entry.waitForExistence(timeout: 30) else {
-            throw XCTSkip("state=not_available TestFlight lists no app named \(Input.appName) for the signed-in tester; visible: \(visibleTexts(testFlight))")
-        }
-        entry.tap()
 
         let open = button(testFlight, labels: ["Open", "OPEN"])
         if open.waitForExistence(timeout: 10) {
@@ -167,6 +196,56 @@ final class StoreDriverTests: XCTestCase {
         print("STORE-DRIVER state=installed")
     }
 
+    /// The tester round's first step, as any tester takes it: open the external
+    /// group's public link on the device and accept the invitation in TestFlight,
+    /// which then shows the app's page (installers/ios.md § The channel, *The
+    /// tester round*, act 3 — the phone's Apple Account joins through the link
+    /// and is in no internal group). False when the host passed no link. The
+    /// link opens TestFlight straight away when it is installed; where it opens
+    /// in Safari instead, the page's "View in TestFlight" is pressed. Prints
+    /// `joined=accepted` when this run accepted the invitation, `joined=already`
+    /// when the account had joined before; never the link itself.
+    private func joinThroughLink(_ testFlight: XCUIApplication) throws -> Bool {
+        let text = Input.testerLink
+        guard !text.isEmpty else { return false }
+        guard let url = URL(string: text) else {
+            XCTFail("the tester link the host passed is not a URL")
+            return true
+        }
+        XCUIDevice.shared.system.open(url)
+        if !testFlight.wait(for: .runningForeground, timeout: 30) {
+            let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
+            guard safari.state == .runningForeground else {
+                throw XCTSkip("state=testflight_absent the public link opened neither TestFlight nor Safari — is TestFlight installed on the device?")
+            }
+            let view = safari.descendants(matching: .any)
+                .matching(NSPredicate(format: "label IN %@", ["View in TestFlight", "Start Testing"])).firstMatch
+            guard view.waitForExistence(timeout: 30) else {
+                XCTFail("the public link opened in Safari, which shows no \"View in TestFlight\"; visible: \(visibleTexts(safari))")
+                return true
+            }
+            view.tap()
+            // iOS may ask whether to open the link in TestFlight.
+            let confirm = XCUIApplication(bundleIdentifier: springboardBundleID).buttons["Open"]
+            if confirm.waitForExistence(timeout: 5) { confirm.tap() }
+            guard testFlight.wait(for: .runningForeground, timeout: 30) else {
+                XCTFail("Safari's \"View in TestFlight\" was pressed, but TestFlight never came to the foreground")
+                return true
+            }
+        }
+        if signedOut(testFlight) {
+            throw XCTSkip("state=signed_out TestFlight on the device is signed out — the one-time sign-in to an Apple Account in no internal testing group is the owner's step")
+        }
+        let accept = button(testFlight, labels: ["Accept", "ACCEPT"])
+        if accept.waitForExistence(timeout: 20) {
+            accept.tap()
+            print("STORE-DRIVER joined=accepted")
+        } else {
+            print("STORE-DRIVER joined=already")
+        }
+        return true
+    }
+
     // MARK: - the app, from outside
 
     /// `get-the-app` outcome 1, the phone arm, the drive half: the installed
@@ -180,6 +259,95 @@ final class StoreDriverTests: XCTestCase {
         let app = try launch()
         try signIn(app)
         try waitForMainTabs(app, after: "signing in as \(Input.accountHandle)")
+    }
+
+    // MARK: - the Local Network prompt (account-sync-plane.md § Implementation status today)
+
+    /// The Local Network alert, on a device whose record for the app is fresh
+    /// (the host deletes the app and has TestFlight install it again first):
+    /// sign in, wait for the peer leg's first LAN dial to raise the alert,
+    /// report its title and every text it shows on `STORE-DRIVER
+    /// local_network_alert` lines, and tap Allow. The host compares the texts
+    /// with the approved string; this method only reads and answers.
+    ///
+    /// No alert within the budget is `state=no_alert`, never a pass: the host
+    /// decides whether that is the environment (a record left from an earlier
+    /// grant) or a failure (its sibling was in reach, so the leg had a LAN
+    /// candidate to dial).
+    func testLocalNetworkAlert() throws {
+        let reading = AlertReading()
+        // Registered before the first tap: Xcode's own fallback handler would
+        // otherwise answer an alert raised mid-sign-in without anyone reading it.
+        let monitor = addUIInterruptionMonitor(withDescription: "Local Network") { alert in
+            guard reading.texts == nil, Self.isLocalNetworkAlert(alert) else { return false }
+            reading.texts = Self.report(alert)
+            return Self.allow(alert)
+        }
+        defer { removeUIInterruptionMonitor(monitor) }
+
+        let app = try openSignedIn()
+        let springboard = XCUIApplication(bundleIdentifier: springboardBundleID)
+        let deadline = Date().addingTimeInterval(Input.lanAlertBudget)
+        while reading.texts == nil, Date() < deadline {  // deadline-ok: waits for the alert's presence, a state
+            let alert = springboard.alerts.firstMatch
+            if alert.waitForExistence(timeout: 2), Self.isLocalNetworkAlert(alert) {
+                reading.texts = Self.report(alert)
+                XCTAssertTrue(Self.allow(alert), "the Local Network alert has no Allow button; buttons: "
+                              + "\(alert.buttons.allElementsBoundByIndex.map(\.label))")
+            }
+        }
+        guard reading.texts != nil else {
+            throw XCTSkip("state=no_alert no Local Network alert within \(Int(Input.lanAlertBudget)) s of "
+                          + "signing in; app texts: \(visibleTexts(app))")
+        }
+    }
+
+    /// After the grant, the word the host's sibling added is listed on the
+    /// phone's Settings → Muted words. The page reads the list when it opens,
+    /// so the method reopens it until the word shows or the budget ends.
+    func testMutedWordListed() throws {
+        let word = Input.mutedWord
+        guard !word.isEmpty else {
+            XCTFail("the host passed no muted word (FAUNA_STORE_MUTED_WORD)")
+            return
+        }
+        _ = try openSignedIn()
+        let deadline = Date().addingTimeInterval(Input.convergeBudget)
+        var words: [String] = []
+        while Date() < deadline {  // deadline-ok: waits for the word's presence, a state
+            let page = try openSettingsPage(key: "muted-words", anchors: [Ids.mutedWords])
+            let texts = page.descendants(matching: .any).matching(identifier: Ids.mutedWordText)
+            if texts.matching(NSPredicate(format: "label == %@", word)).firstMatch.waitForExistence(timeout: 20) {
+                print("STORE-DRIVER muted_word listed=\(word)")
+                return
+            }
+            words = texts.allElementsBoundByIndex.map(\.label)
+        }
+        XCTFail("the sibling's muted word \(word) never listed on the phone within "
+                + "\(Int(Input.convergeBudget)) s; listed: \(words)")
+    }
+
+    private static func isLocalNetworkAlert(_ alert: XCUIElement) -> Bool {
+        let texts = [alert.label] + alert.staticTexts.allElementsBoundByIndex.map(\.label)
+        return texts.contains { $0.localizedCaseInsensitiveContains("local network") }
+    }
+
+    /// Print the alert's title and texts, one marker line each, and return the texts.
+    private static func report(_ alert: XCUIElement) -> [String] {
+        let texts = alert.staticTexts.allElementsBoundByIndex.map(\.label)
+        print("STORE-DRIVER local_network_alert title=\(alert.label)")
+        for text in texts {
+            print("STORE-DRIVER local_network_alert text=\(text)")
+        }
+        return texts
+    }
+
+    private static func allow(_ alert: XCUIElement) -> Bool {
+        let allow = alert.buttons["Allow"]
+        guard allow.exists else { return false }
+        allow.tap()
+        print("STORE-DRIVER local_network_alert answered=allow")
+        return true
     }
 
     // MARK: - store-install: the store flavor's absences

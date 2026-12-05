@@ -380,10 +380,18 @@ impl WsNestApi {
     /// connection, and a failure drops the connection with nothing sent. The
     /// proof is possession-only: a browser hands WASM no received certificate,
     /// so native's SPKI compare is unavailable here and the relay residual
-    /// documented in `security.md` § Two independent axes remains. With **no**
-    /// root held the wasm arm stays on the browser's own WebPKI trust, exactly
-    /// as before — the DNS-`self=`/TOFU ladder is native-only, since neither leg
-    /// of it is reachable from a browser.
+    /// documented in `security.md` § Two independent axes remains.
+    ///
+    /// **A pin already held.** With **no** root held, a pin this browser
+    /// already keeps for the nest (minted by an earlier login or claim) is
+    /// checked the same way before the request, through
+    /// `verify_held_pin_possession` — rotation-chain bridge included — and a
+    /// failure is the identity verdict (`transport-trust.md` § Pre-claim
+    /// surfacing, *Web*). A held root wins: the pin is then not read. With
+    /// neither, the wasm arm stays on the browser's own WebPKI trust and
+    /// sends nothing extra: it never pins on first use — the
+    /// DNS-`self=`/TOFU ladder is native-only, since neither leg of it is
+    /// reachable from a browser.
     async fn core(
         &self,
         base_url: &str,
@@ -425,6 +433,36 @@ impl WsNestApi {
                         reason: e.to_string(),
                     }
                 }
+            })?;
+        } else {
+            // No root held: hold the box to the pin this browser already
+            // keeps for the nest, if any — keyed as the launch's silent
+            // challenge keys it. Never the root AND the pin: a held root is
+            // exact-match and wins over a stale pin. Never a mint: with no
+            // pin this sends nothing.
+            use fauna_client_core::nest_trust::HeldPinError;
+            let dial_key = fauna_core::web::ReachDial::domain(&resolved);
+            fauna_client_core::nest_trust::verify_held_pin_possession(
+                &client,
+                dial_key.pin_key(),
+                &fauna_client_core::nest_trust::LocalStoragePinStore,
+            )
+            .await
+            .map_err(|e| match e {
+                HeldPinError::Transport { reason } => CoreError::Transient { reason },
+                HeldPinError::AppOutdated { reason } => CoreError::AppOutdated { reason },
+                HeldPinError::Identity {
+                    pinned,
+                    seen,
+                    fork,
+                    reason,
+                } => CoreError::IdentityMismatch {
+                    host: Self::host_of(&resolved).unwrap_or_else(|| resolved.clone()),
+                    pinned_hex: hex::encode(pinned),
+                    seen_hex: seen.map(hex::encode),
+                    fork,
+                    reason,
+                },
             })?;
         }
         Ok(WsRpcNestApi::new(client))
@@ -913,6 +951,56 @@ mod tests {
             "the wasm core() must prove the held root before any request rides \
              the connection — without this the pasted fauna://claim identity is \
              stored and never consulted"
+        );
+    }
+
+    /// The wasm `core()` holds the box to a pin the browser already keeps
+    /// when — and only when — no first-contact root is held
+    /// (`transport-trust.md` § Pre-claim surfacing, *Web*). Source-level for
+    /// the reason above: no native test executes the arm. The helper's own
+    /// rule is pinned behaviourally in `fauna-client-core`
+    /// (`held_pin_check_*`).
+    ///
+    /// The `else` is load-bearing: with a root AND a pin held, only the root
+    /// is checked — a stale pin from an earlier box on the same domain must
+    /// not end a "start over onto a new box" wizard whose root is exact.
+    #[test]
+    fn the_wasm_core_checks_a_held_pin_only_when_no_root_is_held() {
+        let src = include_str!("ws_nest_api.rs");
+        let (_, wasm) = src
+            .split_once("#[cfg(target_arch = \"wasm32\")]\nimpl WsNestApi {")
+            .expect("the wasm `impl WsNestApi` block is where the wasm core() lives");
+        let wasm = wasm
+            .split_once("\n#[cfg_attr(not(target_arch")
+            .map(|(before, _)| before)
+            .unwrap_or(wasm);
+        // The body only — the doc comment above it names both checks.
+        let (_, wasm) = wasm
+            .split_once("    async fn core(")
+            .expect("the wasm core() body");
+        let (root_arm, pin_arm) = wasm
+            .split_once("        } else {\n")
+            .expect("the pin check is the else of the held-root check");
+        assert!(
+            root_arm.contains("if let Some(expected) = self.expected_root_for(&resolved) {")
+                && root_arm.contains("prove_first_contact_identity_possession")
+                && !root_arm.contains("verify_held_pin_possession")
+                && !root_arm.contains("LocalStoragePinStore"),
+            "with a root held only the root is checked — the pin is not read"
+        );
+        assert!(
+            pin_arm.contains("verify_held_pin_possession")
+                && pin_arm.contains("ReachDial::domain(&resolved)")
+                && pin_arm.contains("dial_key.pin_key()")
+                && pin_arm.contains("LocalStoragePinStore")
+                && !pin_arm.contains("prove_first_contact_identity_possession"),
+            "with no root the wasm core() must hold the box to the browser's \
+             pin, keyed on the IDENTITY url as the launch's silent challenge is"
+        );
+        assert!(
+            pin_arm.contains("HeldPinError::Identity")
+                && pin_arm.contains("=> CoreError::IdentityMismatch {"),
+            "a pin failure is the identity verdict, never a transient"
         );
     }
 

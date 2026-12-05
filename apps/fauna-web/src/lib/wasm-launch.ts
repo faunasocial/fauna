@@ -2,6 +2,8 @@ import { asset } from '$app/paths';
 import { joinChunk } from './chunk-join';
 import { adoptStoreKey, announceStartOver, forgetStoreKey } from './identity-store';
 import { clearTabPin } from './tabPin';
+import type { Possibility } from './possibility';
+import type { AccountIndexRefusal } from './launch-snapshot';
 
 // Re-exported so existing call sites keep importing the snapshot type and its
 // accessors from `#lib/wasm-launch`; they live in their own module only so
@@ -450,6 +452,44 @@ export async function identityStoreSealedAndOpen(): Promise<boolean> {
 function adoptLaunchKey(): void {
   const key = identityStoreFns().identityStoreKey();
   if (key) adoptStoreKey(key);
+}
+
+/** `unlock-submit-button`'s answer over what is typed — `confirm` is create
+ *  mode's second entry, `null` in unlock mode —
+ *  `fauna_client_accounts::passphrase_possibility` (empty, then mismatch).
+ *  The gate paints its submit from it and asks it again; it keeps no
+ *  emptiness or mismatch check of its own. Throws until the launch chunk is up
+ *  (`identityStoreGate()` brings it up before the form is painted). */
+export function passphrasePossibility(passphrase: string, confirm: string | null): Possibility {
+  const fn = (wasm() as unknown as {
+    passphrasePossibilityJson(p: string, c: string | undefined): string;
+  }).passphrasePossibilityJson;
+  return JSON.parse(fn(passphrase, confirm ?? undefined)) as Possibility;
+}
+
+/** `launch-recover-button` over the custodied boxes the launch-time read found:
+ *  `fauna_launch_machine::launch_recover_possibility` (absent with none).
+ *  Throws until the launch chunk is up. */
+export function launchRecoverPossibility(custodiedBoxes: number): Possibility {
+  const fn = (wasm() as unknown as {
+    launchRecoverPossibilityJson(n: number): string;
+  }).launchRecoverPossibilityJson;
+  return JSON.parse(fn(custodiedBoxes)) as Possibility;
+}
+
+/** `account-index-reset-button` and `account-index-reset-confirm-button` over
+ *  the active refusal: `AccountIndexRefusal::start_over_possibility` (absent on
+ *  a newer build's index, whose accounts an update restores). The refusal goes
+ *  over in its serde form. Throws until the launch chunk is up. */
+export function accountIndexStartOverPossibility(refusal: AccountIndexRefusal): Possibility {
+  const serde =
+    refusal.kind === 'Malformed'
+      ? 'Malformed'
+      : { NewerBuild: { index_v: refusal.index_v, index_min: refusal.index_min, bin_v: refusal.bin_v } };
+  const fn = (wasm() as unknown as {
+    accountIndexStartOverPossibilityJson(refusal: string): string;
+  }).accountIndexStartOverPossibilityJson;
+  return JSON.parse(fn(JSON.stringify(serde))) as Possibility;
 }
 
 /** Write the header under `passphrase` and seal every row this browser holds. */

@@ -5,6 +5,7 @@ import pytest
 pytestmark = [pytest.mark.tier1, pytest.mark.tier_3]
 
 
+@pytest.mark.release_digest  # the digest set's first sign-in on a fresh nest
 @pytest.mark.feature("connect-and-sign-in")
 def test_login_and_see_feed(app, nest_instance, test_user):
     """Login with valid credentials and verify the app loads successfully.

@@ -763,3 +763,39 @@ def test_indexed_id_suffixed_the_real_pending_list_is_exactly_what_the_apps_pain
     assert {app: set(items) for app, items in found.items() if items} == {
         app: set(ids) for app, ids in pending.items()
     }
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "apps/fauna-android/app/src/test/java/P.kt",
+        "apps/fauna-android/app/src/testDebug/java/P.kt",
+        "apps/fauna-android/app/src/testStoreSafe/java/P.kt",
+        "apps/fauna-android/app/src/androidTest/java/P.kt",
+        "apps/fauna-android/app/src/androidTestDebug/java/P.kt",
+        "apps/fauna-windows/FaunaApp.Tests/P.cs",
+    ],
+)
+def test_a_variant_test_source_set_is_a_test_source(mod, rel):
+    # Gradle's per-variant unit and instrumented test sets (`testDebug`,
+    # `androidTestDebug`, …) hold fixtures exactly as `test` does: a test that
+    # calls debug-only code belongs in `src/testDebug/`, and moving it there
+    # must not turn its probe tags into rule-A deviations.
+    from pathlib import Path
+
+    assert mod._is_test_source(Path(rel))
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "apps/fauna-android/app/src/main/java/P.kt",
+        "apps/fauna-android/app/src/testing/java/P.kt",
+        "apps/fauna-android/app/src/main/java/com/fauna/app/testing/P.kt",
+        "apps/fauna-android/app/src/agent/java/com/fauna/app/testing/P.kt",
+    ],
+)
+def test_a_production_source_set_is_not_a_test_source(mod, rel):
+    from pathlib import Path
+
+    assert not mod._is_test_source(Path(rel))

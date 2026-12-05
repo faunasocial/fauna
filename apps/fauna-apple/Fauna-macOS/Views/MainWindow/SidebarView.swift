@@ -27,13 +27,14 @@ struct SidebarView: View {
         List(selection: Binding(
             get: { selection },
             set: { newValue in
-                appState.profileActorId = nil
-                appState.profileHome = nil
+                appState.clearProfileTarget("the sidebar selection")
                 selection = newValue
             }
         )) {
             ForEach(SidebarItem.standardCases) { item in
                 Label(item.label, systemImage: item.systemImage)
+                    .labelStyle(railStyle)
+                    .help(item.label)
                     .tag(item)
                     .accessibilityIdentifier("\(item.rawValue)-tab")
                     // Register the row for the in-process driver's `is_visible`/click
@@ -42,8 +43,7 @@ struct SidebarView: View {
                     // NON-gated standard rows (only the gated `admin-tab` below needs
                     // a bare-string literal for the `--nav` lint).
                     .automationActivate("\(item.rawValue)-tab") {
-                        appState.profileActorId = nil
-                        appState.profileHome = nil
+                        appState.clearProfileTarget("\(item.rawValue)-tab")
                         selection = item
                     }
             }
@@ -55,12 +55,15 @@ struct SidebarView: View {
             // and `.automationActivate` registers it for the in-process driver's
             // `is_visible("admin-tab")` gate check. Mirrors iOS's "Nest Admin"
             // Button + web's `{#if userIsAdmin}` admin-tab.
-            if appState.isAdmin {
-                Label(SidebarItem.admin.label, systemImage: SidebarItem.admin.systemImage)
-                    .tag(SidebarItem.admin)
-                    .accessibilityIdentifier(Ids.adminTab)
-                    .automationActivate(Ids.adminTab) { selection = .admin }
-            }
+            // Painted from the shared answer (`appState.adminEntry`): absent for
+            // a non-admin.
+            Label(SidebarItem.admin.label, systemImage: SidebarItem.admin.systemImage)
+                .labelStyle(railStyle)
+                .help(SidebarItem.admin.label)
+                .tag(SidebarItem.admin)
+                .accessibilityIdentifier(Ids.adminTab)
+                .automationActivate(Ids.adminTab) { selection = .admin }
+                .faunaPossible(appState.adminEntry)
             // The gated family entry (family-safety.md § App surface;
             // ui.yaml navigation.gated_tabs — "shown when fauna.family.status
             // returns any relationship", guardian OR supervised). Same shape as
@@ -69,13 +72,18 @@ struct SidebarView: View {
             // linux's second gated sidebar row + web's `{#if familyStatus}`.
             if appState.familyStatus.hasRelationship {
                 Label(SidebarItem.family.label, systemImage: SidebarItem.family.systemImage)
+                    .labelStyle(railStyle)
+                    .help(SidebarItem.family.label)
                     .tag(SidebarItem.family)
                     .accessibilityIdentifier(Ids.familyTab)
                     .automationActivate(Ids.familyTab) { selection = .family }
             }
         }
         .listStyle(.sidebar)
-        .frame(minWidth: 180)
+        // A click on a row selects it (ui/README.md § Text the person reads can be
+        // copied, rule 3): its labels stay controls.
+        .faunaActsOnClick()
+        .frame(minWidth: isRail ? 44 : 180)
         .toolbar {
             ToolbarItem {
                 Button(action: toggleSidebar) {
@@ -83,6 +91,16 @@ struct SidebarView: View {
                 }
             }
         }
+    }
+
+    /// A medium window paints the primary destinations as a narrow icon rail,
+    /// the label on hover (`docs/goal/ui/README.md` § Navigation model →
+    /// *Navigation shape per class*); expanded and large paint the labelled
+    /// sidebar. The class is FaunaKit's one observer's, never a breakpoint here.
+    private var isRail: Bool { FaunaLayout.shared.layoutClass == .medium }
+
+    private var railStyle: AnyLabelStyle {
+        isRail ? AnyLabelStyle(.iconOnly) : AnyLabelStyle(.titleAndIcon)
     }
 
     private func toggleSidebar() {
@@ -141,6 +159,20 @@ struct AdminNavRail: View {
 /// status page) is the first/default sub-page.
 struct SettingsNavRail: View {
     @Environment(MacAppState.self) private var appState
+    @Environment(FaunaClient.self) private var client: FaunaClient?
+    /// The rail is a compact window's Settings root, where the gated
+    /// `admin-tab` / `family-tab` sit (ui.yaml `navigation.gated_tabs`; the
+    /// wider classes carry them as sidebar rows, which compact does not paint).
+    var carriesGatedEntries = false
+
+    /// The six mail sub-page rows follow the session's shared mail-usable
+    /// answer (`mail-settings.md` § Errors & edge cases, the mail-usable gate):
+    /// absent where this box can never serve mail, disabled with the reason
+    /// while mail is off or still being read. Mail & Calendar stays live — the
+    /// one step that unblocks them — and carries the reason beneath it.
+    private func answer(for page: SettingsPage) -> Possibility {
+        SettingsPage.railAnswer(page, client: client)
+    }
 
     var body: some View {
         @Bindable var state = appState
@@ -162,15 +194,77 @@ struct SettingsNavRail: View {
                 appState.selectedSidebar = .conversations
             }
 
+            if carriesGatedEntries {
+                gatedEntries
+            }
+
             Divider()
 
-            List(SettingsPage.built, selection: $state.selectedSettingsPage) { page in
-                Label(page.label, systemImage: page.systemImage)
-                    .tag(page)
-                    .settingsNavRow(page) { appState.selectedSettingsPage = page }
+            List(SettingsPage.built.filter { answer(for: $0).isShown },
+                 selection: $state.selectedSettingsPage) { page in
+                VStack(alignment: .leading, spacing: 2) {
+                    Label(page.label, systemImage: page.systemImage)
+                    if page == .mail {
+                        FaunaPossibilityReason(answer(for: .mailAliases))
+                    }
+                }
+                .tag(page)
+                .settingsNavRow(page, isSelected: { appState.selectedSettingsPage == page }) {
+                    appState.selectedSettingsPage = page
+                }
+                .faunaPossible(answer(for: page))
             }
             .listStyle(.sidebar)
+            .task {
+                guard let client else { return }
+                await client.mailUsable.refresh(api: client.api)
+            }
         }
         .frame(minWidth: 180)
+    }
+
+    /// `admin-tab` and `family-tab` on the compact Settings root, each behind
+    /// its own gate exactly as the sidebar rows are (bare-string literal ids
+    /// for the strict gated-tab lint, `lint-ui-elements.py --nav`).
+    @ViewBuilder
+    private var gatedEntries: some View {
+        Button {
+            appState.selectedSidebar = .admin
+        } label: {
+            Label(SidebarItem.admin.label, systemImage: SidebarItem.admin.systemImage)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .accessibilityIdentifier(Ids.adminTab)
+        .automationActivate(Ids.adminTab) { appState.selectedSidebar = .admin }
+        .faunaPossible(appState.adminEntry)
+        if appState.familyStatus.hasRelationship {
+            Button {
+                appState.selectedSidebar = .family
+            } label: {
+                Label(SidebarItem.family.label, systemImage: SidebarItem.family.systemImage)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .accessibilityIdentifier(Ids.familyTab)
+            .automationActivate(Ids.familyTab) { appState.selectedSidebar = .family }
+        }
+    }
+}
+
+/// A label style chosen at run time (`SidebarView.railStyle`).
+struct AnyLabelStyle: LabelStyle {
+    private let make: (Configuration) -> AnyView
+
+    init<S: LabelStyle>(_ style: S) {
+        make = { AnyView(style.makeBody(configuration: $0)) }
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        make(configuration)
     }
 }

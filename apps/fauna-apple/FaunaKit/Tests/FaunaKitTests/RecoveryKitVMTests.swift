@@ -199,6 +199,7 @@ private func oneDeadGeneration() -> FfiDeadGenerations {
 @Test func theLetGoRendersOnlyWhileAGenerationIsDeadAndArmsOnTheWord() {
     let vm = RecoveryKitVM()
     #expect(vm.letGoStatus == nil, "nothing is dead: the trio is absent")
+    #expect(!vm.letGoAnswer.isShown, "the shared answer is absent while nothing is dead")
 
     vm.deadGenerations = oneDeadGeneration()
     #expect(vm.letGoStatus != nil, "a dead generation renders the line, field and button")
@@ -229,10 +230,12 @@ private func oneDeadGeneration() -> FfiDeadGenerations {
     let vm = RecoveryKitVM()
     vm.deadGenerations = oneDeadGeneration()
     vm.letGoConfirmInput = "nearly"
+    let refusal = vm.letGoAnswer.refusal
+    #expect(refusal?.isEmpty == false, "the shared answer is blocked with its reason")
 
     await vm.letGo()
 
-    #expect(vm.errorText == L.settings.recoveryKit.letGoConfirmPlaceholder)
+    #expect(vm.errorText == refusal)
     #expect(vm.deadGenerations == oneDeadGeneration(), "nothing was let go")
 }
 

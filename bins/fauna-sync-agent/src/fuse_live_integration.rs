@@ -569,7 +569,12 @@ impl Harness {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<HydrationCommand>();
         let connect = {
             let cmd_tx = cmd_tx.clone();
-            move || mount_over(reach, FOLDER, cmd_tx).expect("mount over the bound directory")
+            move || {
+                crate::bridge::Connected::Up(
+                    mount_over(reach, FOLDER, cmd_tx.clone())
+                        .expect("mount over the bound directory"),
+                )
+            }
         };
         // The product's invalidator for this binding (`engine_driver::run_on_demand_root`).
         let invalidator = FuseInvalidator::new(reach.path(), cmd_tx.clone());
@@ -2095,16 +2100,20 @@ async fn a_remote_modify_of_a_hydrated_file_refetches() {
 
 /// **A listing of the root is answered while the loop re-pulls the nest** (`on-demand-files.md`
 /// § *A placeholder describes the version its row resolves*: nothing the serve loop waits on holds
-/// up the root — on linux a listing of the root waits with it otherwise). The loop is nudged, its
-/// re-pull stays out 20 s (a slow nest), and an `ls` from another process is timed on the wall
-/// clock — never through a loop-polled `eventually`, which a held-up loop blinds. The shared
-/// loop answers the mount across the re-pull (`answer_while`), so the placeholder is listed at
-/// once. Red-verified by taking the nudge arm's `requests.answer_while(…)` wrapper off in
-/// `bridge.rs`: the listing then took 19.96 s (green: a few ms). The delay is set only after the
-/// mount is up — the boot's own re-pull is wrapped like every other arm and would pin nothing.
+/// up the root — on linux a listing of the root waits with it otherwise). The loop is nudged and
+/// its re-pull stays out (a slow nest); an `ls` from another process lists the root meanwhile.
+/// Proven by ORDER, never by the clock (`e2e-latency-independent-assertions.md`, convention 14):
+/// the host clears `repulling` only when its re-pull returns, so a loop that waited on the re-pull
+/// could answer the listing only after the flag is down — the flag still being up when the `ls`
+/// is back is the proof, however loaded the box. The delay is only the bug's budget: a held-up
+/// listing comes back once it ends and the test fails by name, while the green run ends at the
+/// assertion and cancels the sleep. Red-verified by taking the nudge arm's
+/// `requests.answer_while(…)` wrapper off in `bridge.rs`: the listing then came back after the
+/// re-pull with the flag down. The delay is set only after the mount is up — the boot's own
+/// re-pull is wrapped like every other arm and would pin nothing.
 #[tokio::test]
 async fn a_listing_is_answered_while_the_loop_repulls_the_nest() {
-    const REPULL_DELAY: Duration = Duration::from_secs(20);
+    const REPULL_DELAY: Duration = Duration::from_secs(120);
     let h = harness();
     let reach = Reach::open(&h.root).expect("open the reach");
     let (wake_tx, wake_rx) = mpsc::channel(4);
@@ -2141,17 +2150,18 @@ async fn a_listing_is_answered_while_the_loop_repulls_the_nest() {
 
         let listing = std::time::Instant::now();
         let names = ls(&h.root).await;
-        // Timed on the wall clock: a loop held up on this thread holds `eventually` up too.
+        // Read before anything else awaits: the order is the assertion, the clock only a print.
+        let still_out = repulling.load(Ordering::SeqCst);
         let took = listing.elapsed();
-        eprintln!("[measure] the root listed in {took:?} while the re-pull was out");
+        eprintln!("[measure] the root listed in {took:?}; re-pull still out: {still_out}");
         assert!(
             names.contains(&"cloud.txt".to_string()),
             "the placeholder is listed: {names:?}"
         );
         assert!(
-            took < Duration::from_secs(5),
-            "the root lists at once while the loop re-pulls, not after {took:?}: the loop answers \
-             the mount across the re-pull"
+            still_out,
+            "the root listing came back only after the loop's re-pull returned ({took:?}): the \
+             loop must answer the mount across the re-pull (`answer_while`), not after it"
         );
     };
 

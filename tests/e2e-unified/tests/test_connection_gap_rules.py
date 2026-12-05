@@ -139,6 +139,35 @@ def _walk_pages(driver, pages: list[str], activate) -> None:
     driver.barrier()
 
 
+def _pages_already_in_error(driver, pages: list[str]) -> dict[str, list]:
+    """The pages that paint an error before any gap, each with what it shows.
+
+    ``painted_errors`` counts an error surface every time a frame newly shows
+    it, so a page whose error predates the gap counts again on every entry — a
+    repaint, never an error the gap raised. The session account is shared by
+    every journey, and what an earlier one left on it can be a standing error
+    of its own: a calendar sealed to a key the account does not hold is said on
+    the events page's ``error-message`` for as long as it exists
+    (``docs/goal/ui/events.md`` — no calendar failure is log-only). So before
+    the gap each page is entered alone, in the post-gap walk's own way, and the
+    tally read across that entry: a page that moved it is already in error and
+    cannot witness the claim through the tally.
+    """
+    standing: dict[str, list] = {}
+    for tab in pages:
+        count = _state(driver, PAINTED_ERRORS_KEY)["count"]
+        driver.click(tab)
+        driver.barrier()
+        entered = _state(driver, PAINTED_ERRORS_KEY)
+        if entered["count"] != count:
+            standing[tab] = entered["showing"]
+        if tab == SETTINGS_TAB:
+            _leave_settings(driver, driver.click)
+    driver.click(FEED_TAB)
+    driver.barrier()
+    return standing
+
+
 @pytest.mark.feature("offline-aware-controls")
 def test_a_failing_connection_reads_cannot_connect_until_one_succeeds(
     logged_in_app, nest_instance
@@ -201,6 +230,13 @@ def test_a_failing_connection_reads_cannot_connect_until_one_succeeds(
 
 
 @pytest.mark.feature("offline-aware-controls")
+# Standalone only: the gap must stay well inside a read's own deadline (5 s for
+# most kinds), and the walk's last stop — the feed — sits through the restart
+# with its re-query waiting. A standalone nest re-spawns in about a second; the
+# image's container restart took most of a read's deadline on its own (an
+# 8.4 s gap measured on the primary dev VM, 2026-11-26), so the feed's re-query rightly ended
+# at its deadline and the gap was not a passing one.
+@pytest.mark.standalone_only
 def test_a_passing_gap_raises_no_error_anywhere(logged_in_app, nest_instance):
     """A short outage the user keeps working through shows on the indicator and
     nowhere else: no page raises an error during it or after it.
@@ -210,17 +246,32 @@ def test_a_passing_gap_raises_no_error_anywhere(logged_in_app, nest_instance):
     past. The gap is kept short on purpose: it must stay a PASSING gap, well
     inside a request's own deadline (``transport.md`` § Request lifecycle step
     5), or an error would be the correct answer.
+
+    A page already in error before the gap is set aside from the walks (its
+    standing error would count on every entry) and checked after the gap to
+    show nothing beyond what it showed before.
     """
     app = logged_in_app
     driver = app.driver
     _wait_word(driver, lambda w: w == "connected", CONNECT_WAIT_S, "precondition: connected")
     driver.navigate_to("feed")
-    before = _state(driver, PAINTED_ERRORS_KEY)
-    reloads_before = feed_reload_baseline(driver)
+    driver.barrier()
+    start = _state(driver, PAINTED_ERRORS_KEY)
+    assert not start["showing"], (
+        "the walk starts and ends on the feed, so the feed must show no error before "
+        f"the gap; it already shows {start['showing']!r}"
+    )
     # Every page the shell offers, the feed aside (the walk starts and ends
     # there) — read off the app's own registry, never a hand-picked list.
-    pages = [tab for tab in visible_page_tabs(driver) if tab != FEED_TAB]
-    assert len(pages) >= 2, f"the walk found too few pages to mean anything: {pages!r}"
+    offered = [tab for tab in visible_page_tabs(driver) if tab != FEED_TAB]
+    standing = _pages_already_in_error(driver, offered)
+    pages = [tab for tab in offered if tab not in standing]
+    assert len(pages) >= 2, (
+        f"the walk found too few pages to mean anything: {pages!r}; set aside, "
+        f"already in error before the gap: {standing!r}"
+    )
+    before = _state(driver, PAINTED_ERRORS_KEY)
+    reloads_before = feed_reload_baseline(driver)
 
     stop_nest(nest_instance, graceful=True)
     try:
@@ -254,5 +305,20 @@ def test_a_passing_gap_raises_no_error_anywhere(logged_in_app, nest_instance):
     assert after["count"] == before["count"], (
         "a passing connection gap must raise no error anywhere — the indicator is "
         f"the only place it may show. Error surfaces painted: {before['count']} → "
-        f"{after['count']}, newest frame shows {after['showing']!r}"
+        f"{after['count']}, newest frame shows {after['showing']!r}; set aside, "
+        f"already in error before the gap: {standing!r}"
     )
+    # A page set aside still shows nothing beyond its standing error.
+    for tab, was in standing.items():
+        driver.click(tab)
+        driver.barrier()
+        now = _state(driver, PAINTED_ERRORS_KEY)["showing"]
+        raised = [error for error in now if error not in was]
+        assert not raised, (
+            f"a passing connection gap raised an error on {tab}, a page already in "
+            f"error before it: it shows {raised!r} beyond its standing {was!r}"
+        )
+        if tab == SETTINGS_TAB:
+            _leave_settings(driver, driver.click)
+    driver.click(FEED_TAB)
+    driver.barrier()

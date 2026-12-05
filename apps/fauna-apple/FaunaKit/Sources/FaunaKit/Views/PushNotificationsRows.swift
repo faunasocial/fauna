@@ -44,6 +44,8 @@ public struct PushNotificationsRows: View {
 
         Toggle(L.settings.pushNotifications.optInLabel,
                isOn: Binding(get: { state.isOn }, set: { apply($0) }))
+            // Inside `.disabled`, so the target's enabled read sees it.
+            .settingsSearchTarget(Ids.pushNotificationsOptInToggle)
             .disabled(!canToggle)
             .accessibilityIdentifier(Ids.pushNotificationsOptInToggle)
             // Toggle: activate flips through the same call a tap makes; value

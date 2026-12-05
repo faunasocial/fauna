@@ -8,6 +8,8 @@ pub mod admin_mail_reports;
 pub mod admin_web;
 pub mod archive_import;
 pub mod atproto;
+#[cfg(feature = "payments")]
+pub mod claim_redeem;
 pub mod connected_apps;
 pub mod email_filters;
 pub mod encryption;
@@ -18,6 +20,7 @@ pub mod logs;
 pub mod mail;
 pub mod mail_aliases;
 pub mod mail_export;
+pub mod mail_gate;
 pub mod mail_import;
 pub mod mail_list_members;
 pub mod mail_lists;
@@ -29,6 +32,7 @@ pub mod p2p_tab;
 pub mod pending_actions;
 pub mod privacy;
 pub mod recovery_kit;
+pub mod search;
 pub mod sessions;
 mod stolen_hold;
 pub mod subscriptions;
@@ -438,6 +442,11 @@ type AtprotoRehydrateHandler = Rc<dyn Fn()>;
 /// marks the stored mode instead of a guess; the argument is the wire value
 /// (`"open"`, `"allow_knock"`, `"contacts_only"`, `"closed"`).
 type InboxModeLoadedHandler = Rc<dyn Fn(&str)>;
+/// Repaint hook for the Privacy page's spam thresholds: `Some(prefs)` when the
+/// nest confirmed them (the fetch's reply or a save's echo), `None` when the
+/// `fauna.spam.get_preferences` read failed. `save-spam-prefs` is painted from
+/// it (`fauna_client_spam::possibility::save_preferences_possibility`).
+type SpamPrefsLoadedHandler = Rc<dyn Fn(Option<&fauna_client_spam::spam::SpamPreferences>)>;
 
 thread_local! {
     static SETTINGS_CLIENT: RefCell<Option<Weak<FaunaClient>>> = const { RefCell::new(None) };
@@ -477,6 +486,12 @@ thread_local! {
     /// the four, so guessing it is the worst direction to be wrong in.
     static INBOX_MODE: RefCell<Option<String>> = const { RefCell::new(None) };
     static INBOX_MODE_LOADED_HANDLER: RefCell<Option<InboxModeLoadedHandler>> =
+        const { RefCell::new(None) };
+    /// The spam preferences the nest last confirmed in this process (`None` =
+    /// not yet known) and the Privacy page's repaint hook for them.
+    static SPAM_PREFS: RefCell<Option<fauna_client_spam::spam::SpamPreferences>> =
+        const { RefCell::new(None) };
+    static SPAM_PREFS_LOADED_HANDLER: RefCell<Option<SpamPrefsLoadedHandler>> =
         const { RefCell::new(None) };
     static SIGN_OUT_HANDLER: RefCell<Option<SignOutHandler>> = const { RefCell::new(None) };
     static FACTORY_RESET_HANDLER: RefCell<Option<FactoryResetHandler>> = const { RefCell::new(None) };
@@ -756,6 +771,29 @@ pub fn apply_loaded_inbox_mode(mode: &str) {
     }
 }
 
+/// The spam preferences the nest last confirmed, or `None` before any read.
+pub fn get_spam_preferences() -> Option<fauna_client_spam::spam::SpamPreferences> {
+    SPAM_PREFS.with(|cell| cell.borrow().clone())
+}
+
+/// Register the Privacy page's repaint hook for the nest-confirmed spam prefs.
+pub fn set_spam_prefs_loaded_handler(handler: SpamPrefsLoadedHandler) {
+    SPAM_PREFS_LOADED_HANDLER.with(|cell| *cell.borrow_mut() = Some(handler));
+}
+
+/// Record the nest-confirmed spam preferences (`Some`) or a failed read
+/// (`None`) and repaint the Privacy page. Called by `app.rs`'s
+/// `SpamPreferencesLoaded` fold and its `fauna.spam.get_preferences` failure.
+pub fn apply_loaded_spam_preferences(prefs: Option<&fauna_client_spam::spam::SpamPreferences>) {
+    if let Some(prefs) = prefs {
+        SPAM_PREFS.with(|cell| *cell.borrow_mut() = Some(prefs.clone()));
+    }
+    let handler = SPAM_PREFS_LOADED_HANDLER.with(|cell| cell.borrow().clone());
+    if let Some(handler) = handler {
+        handler(prefs);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Recovery kit — repaint hooks for the Settings/Account section
 // (`settings.md` § Recovery kit). Registered by `settings::recovery_kit` when
@@ -789,10 +827,16 @@ type AftermathHandler = Rc<dyn Fn()>;
 /// The aftermath's mail burn settled. No payload: the Mail page re-reads the
 /// account's mail custody through its own machine (`mail::wire_machine`).
 type MailBurnSettledHandler = Rc<dyn Fn()>;
+/// The account store came up while the mail custody had no resolved read. No
+/// payload: the Mail page re-reads through its own machine
+/// (`mail::wire_machine`).
+type MailStoreReadyHandler = Rc<dyn Fn()>;
 
 thread_local! {
     static AFTERMATH_HANDLER: RefCell<Option<AftermathHandler>> = const { RefCell::new(None) };
     static MAIL_BURN_SETTLED_HANDLER: RefCell<Option<MailBurnSettledHandler>> =
+        const { RefCell::new(None) };
+    static MAIL_STORE_READY_HANDLER: RefCell<Option<MailStoreReadyHandler>> =
         const { RefCell::new(None) };
     static RECOVERY_STATUS_HANDLER: RefCell<Option<RecoveryStatusHandler>> =
         const { RefCell::new(None) };
@@ -1011,6 +1055,61 @@ pub(crate) fn set_mail_burn_settled_handler(handler: MailBurnSettledHandler) {
     MAIL_BURN_SETTLED_HANDLER.with(|cell| {
         *cell.borrow_mut() = Some(handler);
     });
+}
+
+/// Register the Mail page's re-read hook for the account-store edge
+/// ([`account_store_ready`]) and the store's change notice
+/// ([`account_store_changed`]).
+pub(crate) fn set_mail_store_ready_handler(handler: MailStoreReadyHandler) {
+    MAIL_STORE_READY_HANDLER.with(|cell| {
+        *cell.borrow_mut() = Some(handler);
+    });
+}
+
+/// Whether the account-store edge owes the mail custody a read: the session's
+/// mail machine exists and no read of it has resolved. Its LIVE snapshot
+/// decides, so a read that resolved meanwhile is not made twice.
+fn mail_store_reread_owed(
+    machine: Option<&fauna_client_mail_settings::MailSettingsMachine>,
+) -> bool {
+    machine.is_some_and(|m| !m.snapshot().read)
+}
+
+/// The account-store edge (`DataMessage::AccountStoreReady`, posted by
+/// `crate::account_runtime`'s install arm). The Mail & Calendar page is built
+/// with the settings stack at sign-in and hydrates there — the one read both
+/// its enable toggle and the rail's mail sub-page rows wait on — so a store
+/// still assembling refused it not-ready (`common.needs_nest`) and left both
+/// blocked "still loading" until the page was next shown. Re-read it now, so
+/// waiting alone makes them live (`ui/mail-settings.md` § Errors & edge cases,
+/// *Controls wait for their reads*; tui's `App::store_ready_page_ops`).
+pub(crate) fn account_store_ready() {
+    reread_unresolved_mail_custody();
+}
+
+/// The account store's change notice (`DataMessage::AccountStoreChanged`):
+/// while no read of the mail custody has resolved, read it again, as the
+/// store-ready edge does. The edge's one re-read is not enough where this app
+/// is a plain reader/writer of a store the sync agent hosts: its reads are
+/// refused not-ready until the agent's first listing of the fleet scope lands,
+/// which can come after the edge, and that landing is a sibling's commit —
+/// this notice (`ui/mail-settings.md` § Errors & edge cases, *Controls wait
+/// for their reads*; tui's `App::store_changed_settings_ops`). A resolved read
+/// is never read again here: the machine's live snapshot decides.
+pub(crate) fn account_store_changed() {
+    reread_unresolved_mail_custody();
+}
+
+/// The one re-read both store edges share: the Mail page's hook, only while
+/// the session's mail machine exists and has not read ([`mail_store_reread_owed`]).
+fn reread_unresolved_mail_custody() {
+    if !mail_store_reread_owed(mail_machine().as_deref()) {
+        return;
+    }
+    let handler = MAIL_STORE_READY_HANDLER.with(|cell| cell.borrow().clone());
+    if let Some(handler) = handler {
+        handler();
+    }
 }
 
 /// Fold one aftermath report (`crate::succession_aftermath`) and repaint the
@@ -1777,6 +1876,99 @@ mod recovery_stolen_failed_message_tests {
         assert!(
             seen.borrow().is_empty(),
             "a successful persist must never park a persist-failure message"
+        );
+    }
+}
+
+#[cfg(test)]
+mod mail_store_ready_tests {
+    //! The account-store edge's mail re-read (`account_store_ready`). Each
+    //! `#[test]` gets its own thread, hence its own `thread_local!` slots.
+
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    /// A mail-settings machine over a nest that answers nothing: its first
+    /// read never resolved, the state a read refused before the account store
+    /// came up leaves it in.
+    fn unread_mail_machine() -> Arc<fauna_client_mail_settings::MailSettingsMachine> {
+        let nest = fauna_client::NestClient::new(
+            "http://127.0.0.1:1".to_string(),
+            fauna_core::identity::ActorKeypair::generate(),
+        );
+        let machine = fauna_client_mail_settings::rpc_glue::build_mail_settings_machine(
+            nest,
+            fauna_core::identity::ActorKeypair::generate(),
+            crate::account_runtime::mail_store(),
+            "http://127.0.0.1:1",
+            crate::account_runtime::ledger_seam(),
+            None,
+        );
+        assert!(!machine.snapshot().read, "a fresh machine has not read");
+        Arc::new(machine)
+    }
+
+    /// The account-store edge re-reads a mail custody that never resolved
+    /// (`ui/README.md` § Offer only what is possible, rule 2: what becomes
+    /// true by waiting is live once it has). The Mail page hydrates when the
+    /// settings stack is built at sign-in; a store still assembling refused
+    /// that read not-ready, leaving the enable toggle and the rail's mail rows
+    /// blocked "still loading" with nothing to read again until the page was
+    /// shown again (measured on tui under load, 2026-11-19).
+    #[test]
+    fn the_account_store_edge_re_reads_an_unresolved_mail_custody() {
+        let calls = Rc::new(Cell::new(0));
+        {
+            let calls = Rc::clone(&calls);
+            super::set_mail_store_ready_handler(Rc::new(move || calls.set(calls.get() + 1)));
+        }
+
+        super::account_store_ready();
+        assert_eq!(
+            calls.get(),
+            0,
+            "no mail page built yet: nothing to re-read, its own build reads"
+        );
+
+        super::set_mail_machine(&unread_mail_machine());
+        super::account_store_ready();
+        assert_eq!(
+            calls.get(),
+            1,
+            "an unresolved custody is read again at the edge"
+        );
+    }
+
+    /// The store's change notice re-reads a mail custody no read has
+    /// resolved, as the edge does (`ui/mail-settings.md` § *Controls wait for
+    /// their reads*). Where this app is a plain reader/writer of a store the
+    /// sync agent hosts, its reads are refused not-ready until the agent's
+    /// first listing of the fleet scope lands — a sibling's commit that can
+    /// come after the edge's one re-read (met on tui on the 0.1.7 candidate
+    /// reading: the enable toggle blocked for good).
+    #[test]
+    fn the_account_store_change_re_reads_an_unresolved_mail_custody() {
+        let calls = Rc::new(Cell::new(0));
+        {
+            let calls = Rc::clone(&calls);
+            super::set_mail_store_ready_handler(Rc::new(move || calls.set(calls.get() + 1)));
+        }
+
+        super::account_store_changed();
+        assert_eq!(
+            calls.get(),
+            0,
+            "no mail page built yet: nothing to re-read, its own build reads"
+        );
+
+        super::set_mail_machine(&unread_mail_machine());
+        super::account_store_changed();
+        super::account_store_changed();
+        assert_eq!(
+            calls.get(),
+            2,
+            "an unresolved custody is read again at every change notice"
         );
     }
 }

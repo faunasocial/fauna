@@ -1457,18 +1457,28 @@ async fn worker<R>(
             ready_tx.take(),
         ))
         .await;
+        // However the serve ended, the legs are stood down before they drop,
+        // never only dropped: the stand-down CLOSES the peer leg's transport,
+        // so each sibling connected to it is told the connection is over. A
+        // transport only dropped leaves those siblings sending into its dead
+        // port, and on windows the port-unreachable that answers leaves their
+        // own socket receiving nothing more (`p2p.md` § Implementation status
+        // today). A shutdown and a plain quit (`Closed`) were stood down
+        // inside the serve already, while its role still held the engine lock
+        // (the driver's `Cmd::Shutdown` arm owns why); this call finds nothing
+        // bound for them, and covers a reassembly and a failed one, whose
+        // serve returns from many places. For a shutdown the stand-down
+        // matters twice: the receipt says the store is closed, so it must
+        // cover every connection this runtime holds to it — the legs' serving
+        // threads hold second ones, and a dropped leg closes them only after
+        // the receipt, where a sign-out's erase meets them open, which windows
+        // refuses (`account-scoping.md` § Erasure follows scope, the
+        // open-store note). So the closes are awaited before the reply below.
+        legs.stand_down_all().await;
         match end {
             ServeEnd::Reassemble => continue 'assembly,
             ServeEnd::Closed => break 'assembly,
             ServeEnd::Shutdown(reply) => {
-                // The receipt says the store is closed, so it must cover
-                // every connection this runtime holds to it: the legs' serving
-                // threads hold second ones, and a dropped leg closes them only
-                // after the receipt — a sign-out's erase then meets them open,
-                // which windows refuses (`account-scoping.md` § Erasure
-                // follows scope, the open-store note). So the legs are stood
-                // down, their closes awaited, before the reply below.
-                legs.stand_down_all().await;
                 shutdown_reply = Some(reply);
                 break 'assembly;
             }
@@ -1905,6 +1915,16 @@ mod tests {
                 .get(scope)
                 .copied()
                 .unwrap_or(0)
+        }
+        /// Walks of every scope but `scope`, read under ONE lock. "Nothing
+        /// but this scope was listed" compared as `list_calls()` against
+        /// `list_calls_for(scope)` reads the two counters at two instants, so
+        /// a background pass walking `scope` between the reads looks like a
+        /// walk of another scope (the flake of 2026-11-18 in
+        /// `a_cap_refused_machine_removes_a_dead_devices_principal_carrying_row`).
+        fn list_calls_outside(&self, scope: &str) -> usize {
+            let s = self.state.lock().unwrap();
+            s.list_calls - s.list_calls_by_scope.get(scope).copied().unwrap_or(0)
         }
         fn put_calls(&self) -> usize {
             self.state.lock().unwrap().put_calls
@@ -6908,8 +6928,8 @@ mod tests {
             report.errors
         );
         assert_eq!(
-            fx.fake.list_calls(),
-            fx.fake.list_calls_for(ACCOUNT_STATE_FLEET_SCOPE),
+            fx.fake.list_calls_outside(ACCOUNT_STATE_FLEET_SCOPE),
+            0,
             "and nothing else was listed"
         );
         let targets =
@@ -6967,9 +6987,12 @@ mod tests {
         let c = AccountStoreRuntime::start(fx.params("c"))
             .await
             .expect("start c");
+        // c's start-up pass lists on its own task; the counts below are taken
+        // only once it has ended, so they measure the one pass this test runs.
+        c.settled().await;
         let c_id = fleet_id_of(&c).await;
         let fleet_lists = fx.fake.list_calls_for(ACCOUNT_STATE_FLEET_SCOPE);
-        let lists = fx.fake.list_calls();
+        let other_lists = fx.fake.list_calls_outside(ACCOUNT_STATE_FLEET_SCOPE);
         let delegable_lists = fx.fake.list_calls_for(ACCOUNT_STATE_SCOPE);
         let report = c.reconcile_now().await.expect("pass");
         assert_eq!(report.enrollment, Some(EnrollmentPass::DeviceLimitExceeded));
@@ -6978,9 +7001,11 @@ mod tests {
             fleet_pages > 0,
             "the fleet scope is listed over the app session"
         );
+        // One-lock reads: a fleet walk landing between two separate counter
+        // reads would read as a walk of another scope.
         assert_eq!(
-            fx.fake.list_calls(),
-            lists + fleet_pages,
+            fx.fake.list_calls_outside(ACCOUNT_STATE_FLEET_SCOPE),
+            other_lists,
             "and no other scope is listed"
         );
         assert_eq!(
@@ -10422,6 +10447,17 @@ mod tests {
         a.put_preference(KIND_DELEGATION, value.clone())
             .await
             .expect("put");
+        // The put answers once its local row is written; its publish rides
+        // a pump pass. A pass of a's own, run to its end, puts the row on
+        // the nest before b reads — without it b's pass could list the
+        // nest ahead of a's publish and miss the row.
+        a.settled().await;
+        let published = a.reconcile_now().await.expect("a's pass");
+        assert!(
+            published.errors.is_empty(),
+            "a published cleanly: {:?}",
+            published.errors
+        );
 
         let report = b.reconcile_now().await.expect("reconcile");
         assert!(report.errors.is_empty(), "clean pass: {:?}", report.errors);
@@ -10627,6 +10663,140 @@ mod tests {
             relay.contains(&(coordinate, delegation_key)),
             "the echo re-recorded the moderation row at its coordinate: {relay:?}"
         );
+    }
+
+    /// **An awaited publish refused for its coordinate takes the walk's verdict
+    /// before it answers** (`account-replica-posture.md` § The store device
+    /// principal, refinement 11 → *a refused row's relay residue*;
+    /// `account-client-lifecycle.md` § The client-side lifecycle → *Commands
+    /// and passes*, the awaited publish). The nest recorded the mail row but
+    /// its reply was lost. (In production the same shape comes from the
+    /// machine's other publisher: its sync agent, beside the app on one
+    /// store, sent the same journal row first.) So the mail rotation's
+    /// barrier re-sends the row, and the nest refuses the replay
+    /// `stale_writer_seq`. That refusal is the nest's final word on the
+    /// coordinate, and only the walk can read what it means: the own echo
+    /// proves the nest holds the row. The barrier must take that verdict and
+    /// answer acknowledged, never stop the mail enable at "the bound nest did
+    /// not acknowledge the mail rows" (0.1.7 red 62, the first enable on a
+    /// dedicated mail nest).
+    ///
+    /// Red-verified: with the awaited publish answering off its own publish
+    /// step alone, it answered the refusal.
+    #[tokio::test]
+    async fn an_awaited_publish_refused_as_a_replay_answers_acknowledged_after_the_walk() {
+        let fx = fixture();
+        let handle = AccountStoreRuntime::start(fx.params_trusting_the_holder("a"))
+            .await
+            .expect("start");
+        let writer_hex = enrolled_writer_hex(&handle).await;
+        handle.settled().await;
+
+        fx.fake.lose_next_put_reply.store(true, Ordering::SeqCst);
+        handle
+            .write_mail_state(fauna_core::mail_rows::MailStateRow {
+                mail_enabled: Some(true),
+                ..Default::default()
+            })
+            .await
+            .expect("the local mail row lands");
+        handle.settled().await;
+        assert!(
+            !fx.fake.lose_next_put_reply.load(Ordering::SeqCst),
+            "fixture: the mail row's put was recorded and its reply lost"
+        );
+        assert!(
+            fx.fake
+                .state
+                .lock()
+                .unwrap()
+                .feed
+                .iter()
+                .any(|r| r.scope == ACCOUNT_STATE_FLEET_SCOPE && r.writer_id == writer_hex),
+            "fixture: the nest holds this writer's fleet row"
+        );
+
+        handle
+            .publish_mail()
+            .await
+            .expect("the replay is settled by the walk's echo: the mail rows are acknowledged");
+        handle.shutdown().await;
+    }
+
+    /// The engine holder's walk, reached from a non-holder in this process
+    /// (the stand-in for the desktop's agent pipe,
+    /// `fauna_client_account_runtime`'s `EngineHolderNudgeSlot`).
+    struct WalkThe(AccountStoreHandle);
+
+    #[async_trait::async_trait]
+    impl fauna_account_plane::account_driver::HolderWalk for WalkThe {
+        async fn walk_fleet_for_non_holder(&self) -> std::result::Result<(), String> {
+            self.0.walk_fleet().await.map_err(|e| format!("{e:#}"))
+        }
+    }
+
+    /// **The same, for the app beside its sync agent**, the shape 0.1.7
+    /// red 62 met. The app and the agent publish one journal from one store,
+    /// so a row the nest already holds is re-sent by the app's mail barrier
+    /// and refused `stale_writer_seq`. The app is a non-holder and walks
+    /// nothing itself, so the barrier takes the verdict from the holder's
+    /// walk, whose own echo advances the slot the two share, and answers
+    /// acknowledged.
+    ///
+    /// Red-verified as the test above.
+    #[tokio::test]
+    async fn a_non_holders_awaited_publish_refused_as_a_replay_answers_after_the_holders_walk() {
+        let fx = fixture();
+        let store_dir = fx
+            .params("a")
+            .store_root
+            .store_dir(&fx.actor_hex)
+            .expect("store dir");
+        std::fs::create_dir_all(&store_dir).expect("the store dir");
+        let presence = match fauna_account_store::locks::AgentPresenceLock::acquire(&store_dir) {
+            fauna_account_store::locks::AgentPresenceLockOutcome::Held(lock) => lock,
+            other => panic!("the agent's lock: {other:?}"),
+        };
+        let app = AccountStoreRuntime::start(fx.params_trusting_the_holder("a"))
+            .await
+            .expect("the app");
+        assert!(
+            !app.is_engine_holder(),
+            "beside its agent the app never pumps"
+        );
+        let agent = AccountStoreRuntime::start(AccountRuntimeParams {
+            principal: RuntimePrincipal::Seedless,
+            ..fx.params_trusting_the_holder("a")
+        })
+        .await
+        .expect("the agent's runtime");
+        agent.reconcile_now().await.expect("the agent lists");
+        assert!(agent.is_engine_holder(), "the agent pumps");
+        app.seat_holder_walk(Arc::new(WalkThe(agent.clone())));
+        app.settled().await;
+        agent.settled().await;
+
+        fx.fake.lose_next_put_reply.store(true, Ordering::SeqCst);
+        app.write_mail_state(fauna_core::mail_rows::MailStateRow {
+            mail_enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .expect("the local mail row lands");
+        app.settled().await;
+        assert!(
+            !fx.fake.lose_next_put_reply.load(Ordering::SeqCst),
+            "fixture: the app's own publish sent the mail row, the nest recorded it and the \
+             reply was lost"
+        );
+
+        app.publish_mail()
+            .await
+            .expect("the holder's walk settles the replay: the mail rows are acknowledged");
+
+        drop(presence);
+        app.shutdown().await;
+        agent.shutdown().await;
     }
 
     /// **Own rows publish in journal order** (`account-replica-posture.md`

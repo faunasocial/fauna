@@ -470,6 +470,13 @@ def test_provider_webhook_url_preview(app, payments_nest):
     subs = app.subscriptions
     subs.navigate()
     subs.open_tiers_tab()
+    # A provider sells one of the author's tiers, so the form's opener waits on
+    # one (profile.md § A tier before what sells it): make it through the UI.
+    tier = _unique("gold")
+    subs.create_tier(tier, rank=1, price_hint="$5/mo")
+    assert subs.wait_for_tier(tier), (
+        f"created tier {tier!r} should appear in §1; error={subs.error_text()!r}"
+    )
 
     subs.open_provider_form("fake")
     webhook_url = subs.provider_webhook_url()
@@ -508,6 +515,13 @@ def test_provider_return_url_display(web_hosting_app, web_hosting_nest):
     subs = app.subscriptions
     subs.navigate()
     subs.open_tiers_tab()
+    # The form's opener waits on a tier the provider would sell
+    # (profile.md § A tier before what sells it): make one through the UI.
+    tier = _unique("gold")
+    subs.create_tier(tier, rank=1, price_hint="$5/mo")
+    assert subs.wait_for_tier(tier), (
+        f"created tier {tier!r} should appear in §1; error={subs.error_text()!r}"
+    )
     for kind, placeholder in (("fake", "{REF}"), ("stripe", "{CHECKOUT_SESSION_ID}")):
         subs.open_provider_form(kind)
         # The origin hydrates asynchronously on form open — wait for the URL,

@@ -879,6 +879,14 @@ impl std::fmt::Display for CoordinateRefused {
 
 impl std::error::Error for CoordinateRefused {}
 
+/// Is `err` a [`CoordinateRefused`] refusal, under whatever context it
+/// carries? The awaited publish asks it (`account_driver`'s `Cmd::PublishOwn`):
+/// a row refused for its coordinate is settled by the walk's own verdict, not
+/// by a re-send (refinement 11 → *a refused row's relay residue*).
+pub fn is_coordinate_refused(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<CoordinateRefused>().is_some()
+}
+
 /// **The gate's watermark, client side**: is a retire of a row at `feed_seq`
 /// one the nest's retention gate would refuse `not_yet_stable`, judged
 /// against the watermark `withhold_above`
@@ -1629,6 +1637,14 @@ impl<'a, B: StoreBackend, R: RpcRequester> AccountStatePlane<'a, B, R> {
             first_listings.note(&self.scope);
         }
         Ok(())
+    }
+
+    /// Whether this replica's store records this plane's scope **listed**
+    /// ([`AccountStore::listed`]) — the durable fact, whichever process
+    /// sharing the store recorded it (an app's runtime, or the sync agent
+    /// hosting the same store).
+    pub async fn store_listed(&self) -> Result<bool> {
+        self.store.listed(&self.scope).await
     }
 
     pub fn scope(&self) -> &str {

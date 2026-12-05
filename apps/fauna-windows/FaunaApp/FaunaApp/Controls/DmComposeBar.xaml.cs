@@ -190,10 +190,28 @@ public sealed partial class DmComposeBar : UserControl
         // view, readable and never writable (conversations.md § Element IDs: "stay in
         // view, disabled — no new id"); the e2e driver reads UIA IsEnabled. Programmatic
         // draft seeding (MessageText) still works — only IsReadOnly blocks SetText.
-        MessageBox.IsEnabled = caps.canSend;
-        SendButton.IsEnabled = caps.canSend;
+        // Painted from the shared answer (thread_send_possibility), never the bool:
+        // blocked by the sentence thread-room-notice already states on the page, so no
+        // second copy is painted here (docs/goal/ui/README.md § Offer only what is
+        // possible).
+        var send = PossibilityPaint.Of(
+            uniffi.fauna_conversations.FaunaConversationsMethods.ThreadSendPossibility(caps));
+        MessageBox.ApplyPossibility(send);
+        SendButton.ApplyPossibility(send);
         AttachButton.IsEnabled = caps.supportsAttachments;
-        TopicToggleButton.IsEnabled = caps.supportsSubject;
+        // topic-toggle-button: painted from the shared ThreadControl::Subject answer, as
+        // tui paints it (docs/goal/ui/README.md § Offer only what is possible — what this
+        // person can never do here is not shown): absent on a rail with no subject (every
+        // bridge) → Collapsed, so its Auto column gives its width back to the body. At the
+        // 600-DIP default window the detail pane is about 200 px, and a shown-but-disabled
+        // toggle left dm-text-field's star column a few pixels or none (the 0.1.7 windows
+        // red on the Bluesky DM legs). Visibility and IsEnabled only — ApplyPossibility
+        // would replace the control's own tooltip with the (empty) reason.
+        var topic = PossibilityPaint.Of(
+            uniffi.fauna_conversations.FaunaConversationsMethods.ThreadControlPossibility(
+                caps, uniffi.fauna_conversations.ThreadControl.Subject, null));
+        TopicToggleButton.Visibility = topic.Shown ? Visibility.Visible : Visibility.Collapsed;
+        TopicToggleButton.IsEnabled = topic.Enabled;
         Toolbar.SetToolbarEnabled(caps.supportsMarkdown);
         SetDecorationEnabled(caps.supportsMarkdown);
         // Editable reply "To" line is shown only on recipient-selection rails

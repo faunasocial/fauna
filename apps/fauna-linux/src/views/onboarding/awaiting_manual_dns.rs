@@ -54,8 +54,8 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
         .build();
     root.set_margin_top(32);
     root.set_margin_bottom(32);
-    root.set_margin_start(48);
-    root.set_margin_end(48);
+    root.set_margin_start(super::widgets::PAGE_SIDE_MARGIN);
+    root.set_margin_end(super::widgets::PAGE_SIDE_MARGIN);
 
     let title = Label::new(Some(&resolve("onboarding.awaiting_dns.title")));
     title.add_css_class("title-2");

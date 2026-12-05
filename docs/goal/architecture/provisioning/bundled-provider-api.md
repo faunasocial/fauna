@@ -149,7 +149,7 @@ The intermediary owns the supplier accounts (console, reinstall, snapshots) and 
 
 ## Notes for implementers (not legal advice)
 
-The intermediary owns the wording of everything below. What the wizard itself already does for every registrar — bundled or not — is owned by `onboarding.md` § 4 (the price-confirm acknowledgement) and § 6 (the renewal line on the BoM):
+The intermediary owns the wording of everything below. What the wizard itself already does for every registrar — bundled or not — is owned by `../../behavior/onboarding-provisioning.md` § 4 (the price-confirm label) and § 6 (the renewal line on the BoM):
 
 - **Domains.** ccTLD eligibility rules map to `tld_not_supported`.
 - **Servers.** Partner / reseller terms with the supplier; the intermediary must be able to act on abuse notices (suspend), like any provider today.

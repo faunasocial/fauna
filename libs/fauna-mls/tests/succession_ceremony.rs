@@ -67,6 +67,9 @@ fn succession_adds_the_successor_then_ratchets_the_old_leaf_out() {
     // not yet a member and cannot author anything in this group.
     let successor_kp = successor.generate_key_packages(1).unwrap();
     let add = commit_add_successor(&owner, &channel, &successor_kp[0]).unwrap();
+    // Staged, never merged by the ceremony itself: the author merges once the
+    // nest accepted the commit (here, at once — this test has no nest).
+    owner.merge_pending_commit(&channel).unwrap();
 
     bob.process_commit(&channel, &add.commit_bytes).unwrap();
     let successor_group = GroupChannel::join(&successor, add.welcome).unwrap();
@@ -84,6 +87,7 @@ fn succession_adds_the_successor_then_ratchets_the_old_leaf_out() {
     // MLS forbids committing one's own removal, which is why this half is
     // authored by the successor rather than by the old leaf.
     let remove = commit_remove_old(&successor, &channel, &old_actor).unwrap();
+    successor.merge_pending_commit(&channel).unwrap();
     bob.process_commit(&channel, &remove).unwrap();
 
     // ---- the assertion the ceremony exists for --------------------------

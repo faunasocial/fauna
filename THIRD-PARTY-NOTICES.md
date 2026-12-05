@@ -52,7 +52,7 @@ opening binary files). The Windows shell-extension's status icons
 
 Third-party content vendored wholesale: the AT Protocol Lexicon schema
 catalog, copied verbatim from `bluesky-social/atproto`'s `lexicons/`
-directory and embedded into the mail/calendar bridge binary at build time.
+directory and embedded into the AT Protocol bridge binary at build time.
 The PDS write path validates records against these schemas at runtime, so
 the tree is committed rather than fetched at boot, refreshed by a dedicated
 dev-fleet sync tool; the pinned commit is recorded in
@@ -344,6 +344,7 @@ change over time; this table tracks presence and licence, not version).
 | `go.opentelemetry.io/auto/sdk` | Apache-2.0 |
 | `go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp` | Apache-2.0 |
 | `go.opentelemetry.io/otel` | Apache-2.0 |
+| `go.opentelemetry.io/otel/log` | Apache-2.0 |
 | `go.opentelemetry.io/otel/metric` | Apache-2.0 |
 | `go.opentelemetry.io/otel/sdk` | Apache-2.0 |
 | `go.opentelemetry.io/otel/sdk/metric` | Apache-2.0 |
@@ -355,6 +356,7 @@ change over time; this table tracks presence and licence, not version).
 | `go.uber.org/tools` | MIT |
 | `go.uber.org/zap` | MIT |
 | `go.yaml.in/yaml/v2` | Apache-2.0 |
+| `go.yaml.in/yaml/v3` | Apache-2.0 OR MIT |
 | `golang.org/x/crypto` | BSD-3-Clause |
 | `golang.org/x/exp` | BSD-3-Clause |
 | `golang.org/x/image` | BSD-3-Clause |

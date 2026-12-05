@@ -27,10 +27,12 @@ provider — the component under test for verify/publish — is faked. Matches t
 ``tests/api/test_smtp_*`` "real nest + fake DNS — mixed stack → tier_2"
 precedent (``scripts/tag-test-tiers.py``).
 
-Hermetic: a stored credential persists in the *session* nest's ``fauna.state.dns``
-plane, so the test clears its credential + un-manages its domain
-in a ``finally`` to keep the sibling ``count==0`` assertions in
-``test_admin_dns.py`` valid regardless of run order.
+Hermetic, as far as a cleanup can be: a stored credential persists in the
+*session* nest's ``fauna.state.dns`` plane, so each test clears its credential and
+un-manages its domain in a ``finally``. That clear can be cut by the sign-out
+after the test, before it reaches the nest, so every test here also STARTS by
+clearing through the store (``_clear_every_held_credential``) rather than
+trusting the page's last read of the held list.
 """
 
 import secrets
@@ -39,7 +41,7 @@ import pytest
 
 from helpers.app_surface import require_surface
 from helpers.budgets import PROVIDER_VERIFY_S, RPC_ROUNDTRIP_S, UI_SETTLE_S
-from helpers.waiting import wait_until
+from helpers.waiting import retry_through_first_listing, wait_until
 
 pytestmark = [pytest.mark.tier_2]
 
@@ -128,9 +130,9 @@ def test_admin_dns_managed_publish_success(admin_app, nest_instance):
     )
 
     try:
-        # Defensive: start from a clean held-credential list (a prior managed
-        # test in the same session may have left one if its cleanup was skipped).
-        admin_app.admin.clear_all_dns_credentials()
+        # Start from no held credential, read from the account's store rather
+        # than from the page's last read (`_clear_every_held_credential`).
+        _clear_every_held_credential(admin_app)
 
         # --- 1. Add a credential the fake provider verifies. ---
         # Cloudflare has a single Secret field (`api-token`); the sentinel value
@@ -243,12 +245,7 @@ def _require_log_reader(admin_app, what: str) -> None:
 
 
 def _error_text(admin_app) -> str | None:
-    if admin_app.driver.count("error-message") == 0:
-        return None
-    try:
-        return admin_app.driver.get_text("error-message") or None
-    except Exception:
-        return None
+    return admin_app.error_text() or None
 
 
 def _mode_of(admin_app, domain: str) -> str | None:
@@ -284,7 +281,47 @@ def _open_with_domains(admin_app, nest_instance, domains) -> None:
             f"{admin_app.admin.dns_domain_names()!r}"
         ),
     )
-    admin_app.admin.clear_all_dns_credentials()
+    _clear_every_held_credential(admin_app)
+
+
+def _clear_every_held_credential(admin_app) -> None:
+    """Clear every DNS credential the ACCOUNT holds, not only the ones the page
+    paints.
+
+    The page paints the held list from its last good read of the account's DNS
+    record. A page opened before the account store has listed paints it empty:
+    the read is refused (``FIRST_LISTING_REFUSAL``) and the list is left as it
+    was. A clear that trusts that empty list clears nothing. Then a credential an
+    earlier journey held comes back once the store lists. That happens whenever
+    the earlier journey's own clear was cut by the sign-out that follows it: the
+    sync agent pumps the store, and a sign-out erases what it has not pushed yet
+    (``SIGN_OUT_PASS_GRACE``). Measured in a 0.1.7 candidate reading
+    (2026-11-26): the failed-publish journey's refusing credential came back,
+    and manage-all's sweep stopped on its domain.
+
+    So the clear first lands a write through the store: a throwaway sentinel
+    credential, retried through the first-listing gate the way a user would.
+    Once that credential is listed, the page's list is the store's, and every row
+    on it is cleared."""
+    admin = admin_app.admin
+    zone = f"clear-{secrets.token_hex(4)}.test"
+
+    def _reopen() -> None:
+        admin_app.driver.set_state({"nav": {"stack": [{"view": "admin"}]}})
+        admin.navigate_dns()
+
+    retry_through_first_listing(
+        lambda: admin.add_dns_credential("cloudflare", {"api-token": f"fake-dns-ok:{zone}"}),
+        lambda: any(zone in z for z in admin.dns_credential_zones()),
+        lambda: _error_text(admin_app),
+        settle=PROVIDER_VERIFY_S,
+        reopen=_reopen,
+        diagnose=lambda: (
+            f"the store-read barrier credential for {zone} never listed: held zones "
+            f"{admin.dns_credential_zones()!r} (error: {_error_text(admin_app) or 'none'})"
+        ),
+    )
+    admin.clear_all_dns_credentials()
 
 
 def _add_credential(admin_app, token: str) -> None:
@@ -307,16 +344,26 @@ def _toggle_mode(admin_app, domain: str) -> None:
 
 def _cleanup(admin_app, domains) -> None:
     """Hand every domain back to manual and drop every held credential, so the
-    session nest's `fauna.state.dns` is empty again for the sibling tests."""
-    try:
-        if admin_app.admin.manage_all_state() == "on":
-            admin_app.admin.toggle_manage_all()
-        for d in domains:
-            if _mode_of(admin_app, d) == _LABEL_MANAGED:
-                _toggle_mode(admin_app, d)
-        admin_app.admin.clear_all_dns_credentials()
-    except Exception:
-        pass
+    session nest's `fauna.state.dns` is empty again for the sibling tests.
+
+    Each step is tried on its own: one that raises (a control not actuable on a
+    loaded box) must not skip the credential clear after it. The clear is best
+    effort all the same — the sign-out after a journey can cut it before it
+    reaches the nest — so a sibling that needs no held credential clears through
+    the store itself (`_clear_every_held_credential`)."""
+
+    def _quietly(step) -> None:
+        try:
+            step()
+        except Exception:  # noqa: BLE001 — a cleanup step never fails the journey
+            pass
+
+    _quietly(
+        lambda: admin_app.admin.manage_all_state() == "on" and admin_app.admin.toggle_manage_all()
+    )
+    for d in domains:
+        _quietly(lambda d=d: _mode_of(admin_app, d) == _LABEL_MANAGED and _toggle_mode(admin_app, d))
+    _quietly(admin_app.admin.clear_all_dns_credentials)
 
 
 @pytest.mark.feature("admin-dns-and-certificates")

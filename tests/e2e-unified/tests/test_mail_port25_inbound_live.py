@@ -54,6 +54,7 @@ import time
 import pytest
 
 from helpers import live_box_door
+from helpers.live_admin import known_mail_logins
 
 # DESTRUCTIVE (see the module docstring): the box is the run's
 # declared-disposable one and the admin seed is resolved for THAT box
@@ -84,8 +85,8 @@ IMAP_PORT = 993
 # The MAIL FROM domain must RESOLVE — the MTA rejects mail from a non-existent
 # sender domain (separate from the HELO/DNSBL/FCrDNS gates the policy below
 # relaxes). Use the deployment's own (resolvable) domain; the path under test is
-# the port-25 wire + ingest, not sender provenance. DMARC alignment isn't
-# enforced in the relaxed-perimeter test posture.
+# the port-25 wire + ingest, not sender provenance — so the relaxed perimeter
+# also lifts DMARC enforcement (`_relax_perimeter`).
 SENDER = f"probe@{DOMAIN}"
 
 
@@ -126,8 +127,14 @@ def _relax_perimeter() -> None:
                 "max_conn_per_min": 1000,
             },
         )
-    box_actions.record(URL, "spam perimeter relaxed over the admin wire (fauna.bridges.put_spam_policy)",
-                       detail={"greylist": "off", "dnsbl": "none", "fcrdns": "off"})
+        # The synthetic sender spoofs the box's own domain, which publishes
+        # `p=reject` DMARC, and this host is no authorised sender for it: the
+        # MTA's DMARC gate answers 550 5.7.1 at DATA. Lift that gate too.
+        adm.call("fauna.bridges.put_auth_policy", {"enforce_dmarc": False})
+    box_actions.record(URL, "spam perimeter relaxed over the admin wire "
+                       "(fauna.bridges.put_spam_policy, put_auth_policy)",
+                       detail={"greylist": "off", "dnsbl": "none", "fcrdns": "off",
+                               "enforce_dmarc": "off"})
 
 
 def _deliver_port25(nonce: str, deadline: float) -> None:
@@ -179,6 +186,26 @@ def _deliver_port25(nonce: str, deadline: float) -> None:
     pytest.fail(f"port-25 delivery to {ADDRESS} never accepted (last: {last})")
 
 
+def _login(imap, known: str | None) -> str:
+    """LOGIN with the box's mailbox password and return the username that took
+    it: ``known`` when an earlier connection found it, else each username the
+    password may answer to (`known_mail_logins`) — the default credential, or,
+    when a re-claim restored a mailbox whose default password was generated,
+    the E2E credential the destructive mail modules add. Raises the last
+    refusal."""
+    if known is not None:
+        imap.login(known, PASSWORD)
+        return known
+    refusal = None
+    for login in known_mail_logins(ADDRESS):
+        try:
+            imap.login(login, PASSWORD)
+            return login
+        except imaplib.IMAP4.error as e:
+            refusal = e
+    raise refusal
+
+
 @pytest.mark.feature("mail-server")
 def test_port25_external_inbound_live():
     # Skip (not fail) when outbound 25 is blocked — common on cloud hosts.
@@ -218,10 +245,11 @@ def test_port25_external_inbound_live():
     ctx = ssl.create_default_context()
     deadline = time.monotonic() + 90.0
     found = False
+    login = None
     while time.monotonic() < deadline and not found:
         imap = imaplib.IMAP4_SSL(MAIL_HOST, IMAP_PORT, ssl_context=ctx)
         try:
-            imap.login(ADDRESS, PASSWORD)
+            login = _login(imap, login)
             imap.select("INBOX")
             # Server-side SUBJECT search can't match SEALED mail (the nest holds
             # no plaintext to index) — it returns empty even when the message is

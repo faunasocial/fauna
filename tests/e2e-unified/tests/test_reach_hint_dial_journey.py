@@ -197,12 +197,18 @@ def test_the_hint_opens_a_connected_app_and_the_domains_first_answer_drops_it(
 ):
     harness = reach_harness
     reachable = nest_instance["url"]
-    # Same port, a host that RFC 6761 guarantees will never resolve. The port
-    # matters: the hint dial takes it from this URL's own authority, so a harness
-    # nest on a random high port is reachable through the hint.
-    port = urlsplit(reachable).port
+    # Same scheme, same port, a host that RFC 6761 guarantees will never resolve.
+    # The port matters: the hint dial takes it from this URL's own authority, so a
+    # harness nest on a random high port is reachable through the hint. The
+    # scheme matters as much: the hint moves only where the socket goes, so a
+    # docker nest (which always serves TLS) dialled as `http://` answers a plain
+    # WebSocket upgrade with a TLS record, and the launch reads "invalid HTTP
+    # version" — a red the 0.1.7 reading met at its tip, while standalone's
+    # plain-HTTP nest passed.
+    parts = urlsplit(reachable)
+    port = parts.port
     assert port, f"the harness nest url must carry an explicit port, got {reachable!r}"
-    dark = f"http://reach-hint-domain.invalid:{port}"
+    dark = f"{parts.scheme}://reach-hint-domain.invalid:{port}"
 
     # ── Phase 0 — an ordinary signed-in account, reachable by its domain. ─────
     # A REGISTERED identity: an unknown one would answer `NotRegistered` and route

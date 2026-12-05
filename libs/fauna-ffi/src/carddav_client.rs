@@ -4,7 +4,7 @@
 //! client-side unseal, the SAME store + sealing scheme the mail-bridge MDA serves
 //! to Apple Contacts / DAVx5, so a Fauna app and a CardDAV MUA see the same data
 //! (`docs/goal/behavior/carddav-server.md` § Independent enablement — the native
-//! Address Book view: `list_addressbooks` / `query_cards`, decrypted locally /
+//! Address Book view: `read_addressbooks` / `query_cards`, decrypted locally /
 //! zero-access; `docs/goal/ui/contacts.md` § Layout & flow).
 //!
 //! The read/consumption analogue of [`FfiCaldavClient`](crate::FfiCaldavClient):
@@ -24,7 +24,10 @@
 //! (CalDAV + CardDAV read the SAME msek). `None` (localhost / IP nest with no mail
 //! enabled) **degrades gracefully** — reads return an empty list — so the
 //! Kotlin/Swift layer never touches key material and an un-provisioned nest never
-//! crashes the page. Unlike CalDAV there is **no lazy provisioning**: an address
+//! crashes the page. The book picker's load is [`FfiCarddavClient::read_addressbooks`],
+//! which keeps that wait (no key yet: the first-connect mint in flight) apart as
+//! *unresolved* — painted as loading, never an empty address book
+//! (`docs/goal/ui/contacts.md` § Errors & edge cases). Unlike CalDAV there is **no lazy provisioning**: an address
 //! book is minted by the write path (slice 4c) or a CardDAV MUA, never by this
 //! read seam, so an actor with no book yet renders an empty Address Book.
 
@@ -33,8 +36,7 @@ use std::sync::Arc;
 use fauna_client::NestClient;
 use fauna_client_carddav::{
     CardDavClient, DavKind, DavRecipientKeys, DecodedAddressbook, DecodedCard, DecodedCardsPage,
-    bridge_routing::{ListAddressbooksRequest, QueryCardsRequest},
-    vcard,
+    bridge_routing::QueryCardsRequest, vcard,
 };
 
 use crate::FfiError;
@@ -145,6 +147,24 @@ pub struct FfiLocatedCard {
     pub found: Option<FfiFoundCard>,
 }
 
+/// The address-book read's two answers, as they cross UniFFI
+/// ([`fauna_client_carddav::AddressbooksRead`]; `ui/contacts.md` § Errors &
+/// edge cases — the segment never waits on a credential), the books as the
+/// page's decrypted rows.
+#[derive(uniffi::Enum, Clone, Debug, PartialEq, Eq)]
+pub enum FfiAddressbooksRead {
+    /// Not finished, the custody read failed (the account store is not up
+    /// yet), or custody holds no key yet (the first-connect mint is in
+    /// flight): a wait the segment paints as loading — never an empty address
+    /// book — re-read when the store changes.
+    Unresolved,
+    /// The key is there and the listing came back, possibly with no books
+    /// (the address book has no lazy provisioning).
+    Loaded {
+        addressbooks: Vec<FfiAddressbookRow>,
+    },
+}
+
 // ── FfiCarddavClient ─────────────────────────────────────────────────────────────
 
 /// UniFFI handle for the encrypted-CardDAV Address Book surface. Construct via
@@ -167,30 +187,27 @@ impl FfiCarddavClient {
 
 #[fauna_uniffi_async::export]
 impl FfiCarddavClient {
-    /// List the actor's address books (`fauna.bridges.list_addressbooks` + unseal
-    /// each row's metadata). Empty when mail/CardDAV is off, or when the actor has
-    /// no book yet (there is **no** lazy provisioning — the read seam never writes;
-    /// a book is minted by the write slice or a CardDAV MUA).
-    pub async fn list_addressbooks(&self) -> Result<Vec<FfiAddressbookRow>, FfiError> {
-        let Some(DavStoreContext {
-            actor_id,
-            msek,
-            prior_mseks,
-        }) = dav_store_context(&self.nest).await
-        else {
-            return Ok(vec![]);
-        };
-        let books = self
+    /// The Address Book segment's book load in its answers
+    /// ([`fauna_client_carddav::CardDavClient::read_addressbooks`]): a wait
+    /// (custody not readable yet, or no key minted yet) is kept apart instead of
+    /// reading as an empty list, so the segment paints loading, never an empty
+    /// address book. A list error is
+    /// the call's error.
+    pub async fn read_addressbooks(&self) -> Result<FfiAddressbooksRead, FfiError> {
+        let custody = crate::caldav_client::dav_custody(&self.nest).await;
+        let read = self
             .client()
-            .list_addressbooks_decoded(
-                ListAddressbooksRequest {
-                    actor_id: actor_id.to_vec(),
-                },
-                &DavRecipientKeys::from_mseks(DavKind::Card, &msek, &prior_mseks),
-            )
+            .read_addressbooks(&custody)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(books.iter().map(map_addressbook).collect())
+        Ok(match read {
+            fauna_client_carddav::AddressbooksRead::Unresolved => FfiAddressbooksRead::Unresolved,
+            fauna_client_carddav::AddressbooksRead::Loaded { addressbooks } => {
+                FfiAddressbooksRead::Loaded {
+                    addressbooks: addressbooks.iter().map(map_addressbook).collect(),
+                }
+            }
+        })
     }
 
     /// Query + decode every vCard in one address book (hex `addressbook_id`). Empty

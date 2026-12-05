@@ -48,6 +48,11 @@ public struct DocumentBodyView: View {
                 RenderBlockView(block: block, marker: "", quoteDepth: 0)
             }
         }
+        // Running text — a post, a message, a mail body, a document — never
+        // paints a line wider than the reading cap; the rest of a wide pane
+        // is margin (`ui/README.md` § Navigation model → *Reading width is
+        // capped at every class*). Under the cap the body hugs as before.
+        .frame(maxWidth: FaunaLayout.readingMaxWidth, alignment: .leading)
         #if DEBUG
         if let painted {
             stack

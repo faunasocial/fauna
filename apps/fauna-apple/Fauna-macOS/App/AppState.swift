@@ -167,6 +167,16 @@ class MacAppState {
     /// that identity-scoped page instead of its own landing).
     static let landingSidebar: SidebarItem = .conversations
 
+    /// Whether the search bar — `search-query-field` (the sidebar field) and the
+    /// `search-submit-button` / `search-type-filter` / `search-clear-button`
+    /// toolbar items — is shown; flipped by `search-toggle-button` (ui.yaml
+    /// `search-bar`: the toggle collapses and reveals that row on every app).
+    /// The twin of iOS's `AppState.showSearchBar`; held here rather than in the
+    /// window's `@State` so the e2e `{"view":"search"}` nav patch can reveal it.
+    /// Starts open, as on the desktop apps (tui's `bar_visible` defaults to
+    /// `true`) and as the field always was here before the toggle was real.
+    var showSearchBar = true
+
     init() {
         // Convention 11's MOUNTED-SHELL derivation for macOS, installed once and
         // read live (`SessionState.mainShellMountedProbe`). This is exactly the
@@ -221,8 +231,26 @@ class MacAppState {
             case .settings: selectedSettingsPage = .status
             default: break
             }
+            // In a compact window a shell is entered on its rail (the root of
+            // its push stack); the reset above wrote the sub-page, so this
+            // comes after it.
+            compactShellAtRoot = true
+            // Any move to another page (a link, a deep link, a bar tab) shows
+            // that page in a compact window, never the hub over it.
+            moreHubShown = false
         }
     }
+    /// A compact window's More page shows the hub's root list (`more-view`)
+    /// rather than the destination ``selectedSidebar`` names
+    /// (`docs/goal/ui/README.md` § Navigation model, compact). Wider classes
+    /// never read it, so a hub left open lands on the page it covered.
+    var moreHubShown = false
+    /// A compact window's Settings / Admin shell shows its rail — the root of
+    /// its push stack — rather than the selected sub-page (ui/README.md
+    /// § Navigation model → *Page shape per class*, compact). Set on entering a
+    /// shell; cleared by every choice of a sub-page (a rail row, a link, a nav
+    /// patch naming one), which is what pushes it. Wider classes never read it.
+    var compactShellAtRoot = true
     /// The hex actor_id of the profile shown when `selectedSidebar == .profile`;
     /// `nil` ⇒ the viewer's own (SELF) profile. Set by a contact-row tap-through
     /// (`openProfile`) or the nav-stack `actor_id` (profile.md § Layout & flow →
@@ -257,6 +285,12 @@ class MacAppState {
     /// from `APIClient.amIAdmin()` on login and reconnect. Mirrors web's
     /// `userIsAdmin` and the shared iOS `AppState.isAdmin`.
     var isAdmin: Bool = false
+    /// The admin entry points' answer (`admin-tab`, the Bridges page's
+    /// hosted-plugin section): the shared `admin_entry_possibility` over
+    /// ``isAdmin`` — possible for an admin, absent otherwise (`admin.md`
+    /// § Errors & edge cases, *Role and state gates answer one `Possibility`
+    /// too*). Painted with `faunaPossible`; no view tests `isAdmin` itself.
+    var adminEntry: Possibility { adminEntryPossibility(isAdmin: isAdmin) }
     /// The caller's `fauna.family.status` projection — gates the two global
     /// family surfaces (family-safety.md § App surface): the `family-tab`
     /// sidebar row on any relationship (guardian OR supervised), and the global
@@ -286,11 +320,15 @@ class MacAppState {
     /// management). Mirrors `contentPolicy` above; the iOS peer is `AppState.webPublish`.
     let webPublish = WebPublishStore()
     /// The active page inside the admin shell (when `selectedSidebar == .admin`).
-    var selectedAdminPage: AdminPage = .dashboard
+    var selectedAdminPage: AdminPage = .dashboard {
+        didSet { compactShellAtRoot = false }
+    }
     /// The active page inside the Settings shell (when `selectedSidebar ==
     /// .settings`). Default `.status` — the folded-in former standalone status
     /// page carrying the live nest-data (settings.md § Navigation model).
-    var selectedSettingsPage: SettingsPage = .status
+    var selectedSettingsPage: SettingsPage = .status {
+        didSet { compactShellAtRoot = false }
+    }
     /// The list a `mail-lists` row's Members button targeted — re-points the
     /// `mail-list-members` page at that specific list rather than a placeholder
     /// (mirrors linux's `on_navigate_to_members`, `mail_lists.rs`). `nil` means
@@ -603,6 +641,22 @@ class MacAppState {
         profileActorId = actorId
         profileHome = actorId == nil ? nil : home
         selectedSidebar = .profile
+        logMessage(
+            level: .info, target: "fauna.app",
+            message: "[profile] open actor=\(actorId.map { String($0.prefix(12)) } ?? "self") home=\(profileHome ?? "this nest")")
+    }
+
+    /// Drop an OTHER-profile target on a top-level navigation; logged when it
+    /// drops one, so a profile that loses its target (or its carried home)
+    /// after an open says which path dropped it (e2e convention 6).
+    func clearProfileTarget(_ why: String) {
+        if profileActorId != nil || profileHome != nil {
+            logMessage(
+                level: .info, target: "fauna.app",
+                message: "[profile] target cleared by \(why) (was actor=\(profileActorId.map { String($0.prefix(12)) } ?? "self") home=\(profileHome ?? "this nest"))")
+        }
+        profileActorId = nil
+        profileHome = nil
     }
 
     func updateDockVisibility() {

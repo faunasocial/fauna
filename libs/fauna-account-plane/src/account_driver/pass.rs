@@ -274,6 +274,14 @@ pub struct PumpReport {
     /// refusal inside a string-only sub-report (seen-set producer) surfaces
     /// on the next pass's typed step instead — same heal, one pass later.
     pub stale_writer: bool,
+    /// True when the fleet scope's publish stopped at a row the nest refused
+    /// for its coordinate (`stale_writer_seq` — a replay of a row it holds,
+    /// or a coordinate another life spent;
+    /// [`crate::account_state_plane::is_coordinate_refused`]). Only the walk
+    /// can tell the two apart, so an awaited publish that meets it takes the
+    /// walk's verdict before it answers (refinement 11 → *a refused row's
+    /// relay residue*; `Cmd::PublishOwn`).
+    pub fleet_coordinate_refused: bool,
     /// True when a sign-out cut this pass short ([`SIGN_OUT_PASS_GRACE`]):
     /// every step it had not finished is at its default, and nothing about
     /// that failed — the account is being signed out, and its store erased.
@@ -773,7 +781,7 @@ where
     if scope == ACCOUNT_STATE_FLEET_SCOPE {
         // A nudge is never awaited: an e2e walk hold (a no-op on a release
         // build) keeps it back whole.
-        if fleet_walk_held(planes.fleet, Prompt::Unprompted) {
+        if fleet_walk_held(planes.fleet, Prompt::Unprompted).await {
             return Ok(());
         }
         planes
@@ -830,7 +838,11 @@ where
     }
     match publish_fleet(planes.fleet, prompt).await {
         Ok(n) => report.fleet_published = Some(n),
-        Err(e) => push_step_error(&mut report, format!("publish_pending (fleet): {e:#}"), &e),
+        Err(e) => {
+            report.fleet_coordinate_refused |=
+                crate::account_state_plane::is_coordinate_refused(&e);
+            push_step_error(&mut report, format!("publish_pending (fleet): {e:#}"), &e);
+        }
     }
     note_parked(planes, &mut report).await;
     report
@@ -1045,7 +1057,7 @@ where
     // An e2e walk hold (a no-op on a release build) leaves `fleet_walk`
     // unset: this pass walked nothing, which every step below reads as a
     // walk that did not land.
-    let walk_held = fleet_walk_held(planes.fleet, fleet_walk);
+    let walk_held = fleet_walk_held(planes.fleet, fleet_walk).await;
     if !walk_held {
         match planes.fleet.reconcile().await {
             Ok(w) => report.fleet_walk = Some(w),
@@ -1948,6 +1960,70 @@ where
     report
 }
 
+/// The pairing mark's reconcile (`account-runtime.md` § Multi-instance
+/// concurrency → *the pairing mark*, part 3): the bound nest's mark is put
+/// whenever the digest of the listing this leg just read is not the row's
+/// value, and shipped at once — this step runs after the pass's own fleet
+/// publish. As a pump run's write it moves this runtime's change generation,
+/// so a pairing that lapsed, one a succession burned, a link by an app that
+/// writes no mark and a gesture whose mark failed all reach every open Nests
+/// page at this leg's cadence. Best-effort: the bound nest is named only by a
+/// pin of exactly one identity (a rotation in flight waits a pass), a mark
+/// never runs a first-need mint (no tip yet → the next run), and a failed
+/// put is logged, never a step error.
+async fn reconcile_pairing_mark<B, R>(
+    store: &AccountStore<B>,
+    bound_fleet: &AccountStatePlane<'_, B, R>,
+    fleet_writer: FleetWriter<'_, R>,
+    pinned: &[[u8; 32]],
+    listing: &fauna_protocol::pair::PairListReply,
+    report: &mut PumpReport,
+) where
+    B: StoreBackend,
+    R: RpcRequester + Clone,
+    R::Error: RpcErrorClass,
+{
+    use fauna_protocol::merge_policy::KIND_PAIRING_MARK;
+    let [bound] = pinned else {
+        tracing::debug!(
+            pins = pinned.len(),
+            "pairing mark: the bound nest is not one pinned identity — left for a later pass"
+        );
+        return;
+    };
+    if !matches!(
+        bound_fleet.origination_mints(KIND_PAIRING_MARK).await,
+        Ok(false)
+    ) {
+        tracing::debug!(
+            "pairing mark: no generation tip to seal under yet — left for a later pass"
+        );
+        return;
+    }
+    let digest = fauna_client_core::linked_nests::pairing_mark_digest(listing);
+    let me = fleet_writer.key.verifying_key().to_bytes();
+    match crate::pairing_mark_rows::put_pairing_mark(store, bound_fleet, me, bound, digest).await {
+        Ok(false) => {}
+        Ok(true) => {
+            tracing::info!(
+                nest = %fauna_core::hex32::encode(bound),
+                "pairing mark: the bound nest's listing moved — mark rewritten"
+            );
+            match publish_fleet(bound_fleet, Prompt::Unprompted).await {
+                Ok(n) => *report.fleet_published.get_or_insert(0) += n,
+                Err(e) => push_step_error(
+                    report,
+                    format!("publish_pending (fleet, pairing mark): {e:#}"),
+                    &e,
+                ),
+            }
+        }
+        Err(e) => {
+            tracing::warn!("pairing mark: the reconcile write failed (next run retries): {e:#}")
+        }
+    }
+}
+
 /// The secondary leg over every linked replica the account lists
 /// (`crate::linked_leg`): the pairings are read on the owner session, each
 /// target is connected through the host's connector and completed in turn —
@@ -1971,10 +2047,15 @@ where
 {
     use crate::linked_leg::{
         LinkedChainOutcome, LinkedChainPass, LinkedCtx, LinkedNestPass, LinkedOutcome, LinkedPass,
-        complete_linked_nest, list_linked_targets, reconcile_linked_chain, retire_carried_evidence,
+        complete_linked_nest, linked_targets, list_pairings, reconcile_linked_chain,
+        retire_carried_evidence,
     };
-    let targets = match list_linked_targets(fleet_writer.session_rpc, pinned).await {
-        Ok(t) => t,
+    let targets = match list_pairings(fleet_writer.session_rpc).await {
+        Ok(listing) => {
+            reconcile_pairing_mark(store, bound_fleet, fleet_writer, pinned, &listing, report)
+                .await;
+            linked_targets(&listing, pinned)
+        }
         Err(e) => {
             tracing::debug!("secondary leg: the pairings could not be listed: {e:#}");
             push_step_error(report, format!("secondary leg: {e:#}"), &e);

@@ -417,3 +417,37 @@ def test_resolve_program_leaves_everything_else_alone():
     none = mod.resolve_program("bash", nt=True, path=r"C:\Windows\system32", system_root=r"C:\Windows",
                                which=lambda name, path=None: None)
     assert none == "bash"
+
+
+def _bis_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("build_if_stale_grant_t", _SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_run_for_stamp_hands_the_grant_on_to_a_caller_that_asked_for_it(tmp_path):
+    """A release attempt's `run-step` dates its step at the slot's grant through the same
+    variable; this script takes the variable over for its own stamp and hands the instant on
+    (fleet-versions.md § Retries and holds, `queue`), earliest grant first."""
+    bis = _bis_module()
+    outer = tmp_path / "outer"
+
+    def granted_run(cmd, env=None, **kw):
+        Path(env[bis.GRANT_FILE_ENV]).write_text("1795000000.5")
+        return 0
+
+    result, _ = bis.run_for_stamp(["x"], run=granted_run, env={bis.GRANT_FILE_ENV: str(outer)})
+    assert result == 0
+    assert outer.read_text() == "1795000000.5"
+    # a later grant of the same tree never re-dates the first
+    bis.run_for_stamp(["x"], run=lambda cmd, env=None, **kw: (
+        Path(env[bis.GRANT_FILE_ENV]).write_text("1795009999.0"), 0)[1],
+        env={bis.GRANT_FILE_ENV: str(outer)})
+    assert outer.read_text() == "1795000000.5"
+    # no grant (an unwrapped command) writes nothing on
+    other = tmp_path / "other"
+    bis.run_for_stamp(["x"], run=lambda cmd, env=None, **kw: 0,
+                      env={bis.GRANT_FILE_ENV: str(other)})
+    assert not other.exists()

@@ -33,7 +33,14 @@ const CID_VERSION_1: u8 = 0x01;
 /// returns, with no byte-string fallback on decode
 /// (`docs/goal/architecture/serialization.md`, the raw-byte shape
 /// decision). Frozen for good from the 2026-10 baseline on.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// # Order
+///
+/// Ordered bytewise over the 36 bytes — the order of every "sorted list of
+/// links" and every "on a tie the lower address" rule
+/// (`docs/goal/architecture/collective.md` § The build design → *The
+/// record's entries*).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Cid([u8; 36]);
 
 impl Cid {

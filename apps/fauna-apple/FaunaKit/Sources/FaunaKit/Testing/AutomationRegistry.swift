@@ -96,9 +96,9 @@ public enum E2eEnv {
     /// Spawn the real external `fauna-sync-agent` as a private child.
     public static var realSyncAgent: Bool { env["FAUNA_E2E_REAL_SYNC_AGENT"] != nil }
 
-    /// iOS: run the File Provider domain reconcile on an e2e launch — set by the
-    /// harness only for a seat that installed the appex-embedding `Fauna-iOS`
-    /// app (the `ios_file_provider_app` marker), on its own ephemeral simulator.
+    /// Run the File Provider domain reconcile on an e2e launch — set by the
+    /// harness only for a seat launched from the appex-embedding app
+    /// (`FaunaE2E.fileProviderReconcile` holds the per-OS rule).
     public static var fileProviderReconcile: Bool {
         env["FAUNA_E2E_FILE_PROVIDER_RECONCILE"] != nil
     }
@@ -283,16 +283,42 @@ public enum FaunaE2E {
     /// (run 20260724-02). Only meaningful when `isActive`.
     public static var realSyncAgent: Bool { E2eEnv.realSyncAgent }
 
-    /// E2E-only: run the iOS File Provider domain reconcile, which every other e2e
+    /// E2E-only: run the File Provider domain reconcile, which every other e2e
     /// launch skips because File Provider domains and the shared app-group
-    /// Keychain are machine-global (testing.md § conventions point 10). The
-    /// harness sets `FAUNA_E2E_FILE_PROVIDER_RECONCILE` only for a seat carrying
-    /// the `ios_file_provider_app` marker, which installs the appex-embedding
-    /// `Fauna-iOS` app on a simulator of its own, so the domains it registers
-    /// stay inside that one seat's device — the phone-peer member's witness
-    /// (`p2p-shared-set-build.md` § Phone peers — design, decision 5). Only
+    /// Keychain are machine-global (testing.md § conventions point 10). One
+    /// variable on both OSes (`FAUNA_E2E_FILE_PROVIDER_RECONCILE`), set by the
+    /// harness only for a seat launched from the appex-embedding app
+    /// (`on-demand-files-apple.md` § Apple File Provider binding,
+    /// *Headless-first testing* owns the ruling). iOS: the
+    /// `ios_file_provider_app` marker installs the `Fauna-iOS` app on a
+    /// simulator of its own, so the domains it registers stay inside that one
+    /// seat's device (`p2p-shared-set-build.md` § Phone peers — design,
+    /// decision 5). macOS has no device of its own to keep them in, so the
+    /// variable is honoured ONLY when this process's own bundle embeds the
+    /// File Provider extension: the bare SPM binary every other macOS e2e
+    /// launch runs can register no domain, and a shared-keychain call from it
+    /// would raise a dialog nobody answers (`SharedKeychainItem`), so there
+    /// the variable reads false whatever the environment says. Only
     /// meaningful when `isActive`.
-    public static var fileProviderReconcile: Bool { E2eEnv.fileProviderReconcile }
+    public static var fileProviderReconcile: Bool {
+        #if os(macOS)
+        return E2eEnv.fileProviderReconcile && embedsFileProviderExtension
+        #else
+        return E2eEnv.fileProviderReconcile
+        #endif
+    }
+
+    #if os(macOS)
+    /// Does this process's bundle carry `Fauna-FileProvider.appex`? True for the
+    /// `.xcodeproj`-built `Fauna.app`, false for the bare SPM binary (whose
+    /// `Bundle.main` is its build directory). Read once: a bundle does not
+    /// change under a running process.
+    static let embedsFileProviderExtension: Bool = {
+        guard let plugIns = Bundle.main.builtInPlugInsURL else { return false }
+        return FileManager.default.fileExists(
+            atPath: plugIns.appendingPathComponent("Fauna-FileProvider.appex").path)
+    }()
+    #endif
 
     /// E2E-only: make the automation server **refuse** to actuate a control the
     /// real UI has disabled, instead of driving it anyway.
@@ -405,6 +431,15 @@ public struct SentinelGeometry {
     /// is read only by the `painted_text_area` feed, never by every geometry
     /// read. `nil` where no sentinel is realized.
     public var laidOutRoom: (() -> AutomationLaidOutRoom?)?
+    /// The sentinel's own platform view, read on demand by the routes that act
+    /// on the platform views the element's frame holds — the selection behind
+    /// `POST /element/select-text` (`TextSelectionRead.swift`: Select All on
+    /// macos, the long-press on ios). `nil` where no sentinel is realized.
+    #if os(macOS)
+    public var sentinelView: (() -> NSView?)?
+    #elseif os(iOS)
+    public var sentinelView: (() -> UIView?)?
+    #endif
 
     /// The zombie test — deliberately horizontal-origin-only. UIKit
     /// slide-transition/reuse churn leaves a DEAD row's cell attached at the
@@ -423,6 +458,26 @@ public struct SentinelGeometry {
     /// itself on screen (`windowVisible`) rules everything in it absent first.
     public var isOnScreen: Bool {
         windowVisible && frame.minX >= windowBounds.minX && frame.minX < windowBounds.maxX
+    }
+
+    /// The visible band of the element's NEAREST enclosing scroll view, in the
+    /// same top-left window space as `frame` (macOS: the clip view's bounds;
+    /// iOS: the scroll view's bounds less its adjusted insets). `nil` for an
+    /// element under no scroll view, whose band is the window itself.
+    public var viewport: CGRect? = nil
+
+    /// The `in-viewport` rule, the one linux, web and android answer: the
+    /// element's CENTRE lies inside its nearest scroll view's visible band and
+    /// inside the window, so a sliver at the fold is not in view. Unlike
+    /// `isOnScreen` (presence — vertical position deliberately ignored, so the
+    /// driver can act below the fold), this is what the user can see: it backs
+    /// `/element/attr?attr=in-viewport` and the `/registry` records' `in_view`,
+    /// the frame record's frame (`drivers/http_bridge.py::visible_ids`).
+    public var isInView: Bool {
+        guard isOnScreen else { return false }
+        let centre = CGPoint(x: frame.midX, y: frame.midY)
+        guard windowBounds.contains(centre) else { return false }
+        return viewport?.contains(centre) ?? true
     }
 }
 
@@ -683,6 +738,13 @@ public final class AutomationRegistry {
         return frame
     }
 
+    /// Whether the screen shows anything at all: some slot is visible, with
+    /// text or without — the `root_surface` journal's test for a frame that
+    /// painted nothing (`E2eLoudSurfaces`).
+    public func paintsAnything() -> Bool {
+        entries.keys.contains { !visibleSlots($0).isEmpty }
+    }
+
     /// Every visible slot with text of its own (the `paintedTexts` rule) and a
     /// realized sentinel, with the room the layout gave it — the frame the
     /// `painted_text_area` observable is fed. A slot with no sentinel, or a
@@ -698,6 +760,50 @@ public final class AutomationRegistry {
         }
         return frame
     }
+
+    #if os(macOS)
+    /// Every on-screen slot with a realized sentinel, as its layout placed it —
+    /// the frame the `sideways_overflow` / `first_view_reach` observable is fed
+    /// (convention 17's layout-class invariants (1) and (3);
+    /// `fauna_e2e_contract::LaidOutBox` owns each field's meaning). The room is
+    /// the window's content; for a sheet's element its WIDTH is the window the
+    /// sheet was raised over, since a sheet never asks for more than the
+    /// window (`docs/goal/ui/README.md` § Navigation model). Transition debris
+    /// and ordered-out windows are left out by `isOnScreen`.
+    public func laidOutBoxes() -> [AutomationLayoutBox] {
+        var frame: [AutomationLayoutBox] = []
+        for id in entries.keys.sorted() {
+            for slot in visibleSlots(id) {
+                guard let geometry = slot.geometry?(), geometry.isOnScreen,
+                      let view = geometry.sentinelView?(), let window = view.window
+                else { continue }
+                var roomWidth = geometry.windowBounds.width
+                if let parent = window.sheetParent {
+                    roomWidth = parent.contentView?.bounds.width ?? parent.frame.width
+                }
+                var scrollsX = false
+                var underScroll = false
+                var next = view.superview
+                while let ancestor = next {
+                    if let scroll = ancestor as? NSScrollView {
+                        underScroll = true
+                        let clipWidth = scroll.contentView.bounds.width
+                        let docWidth = scroll.documentView?.frame.width ?? 0
+                        if scroll.hasHorizontalScroller || docWidth > clipWidth + 1 { scrollsX = true }
+                    } else if ancestor is NSClipView {
+                        underScroll = true
+                    }
+                    next = ancestor.superview
+                }
+                frame.append(AutomationLayoutBox(
+                    id: id, frame: geometry.frame,
+                    room: CGSize(width: roomWidth, height: geometry.windowBounds.height),
+                    scrollsX: scrollsX, underScroll: underScroll))
+            }
+        }
+        return frame
+    }
+    #endif
 
     /// The driver-facing view of an id: its visible slots, in **on-screen document
     /// order** (top-to-bottom, then left-to-right), resolved from each slot's live
@@ -1170,6 +1276,18 @@ public final class AutomationRegistry {
         resolvedSlot(id, scope: scope, leafIndex: leafIndex)?.entry
     }
 
+    #if os(macOS) || os(iOS)
+    /// Scope-aware sentinel view — the anchor `POST /element/select-text` finds
+    /// the element's own text view from (`TextSelectionRead.swift`). `nil` for an
+    /// unresolved element or one whose sentinel is not realized; the caller tells
+    /// the two apart with `resolvedEntry`.
+    func resolvedSentinelView(
+        _ id: String, scope: [AutomationScopeStep], leafIndex: Int
+    ) -> _PlatformView? {
+        resolvedSlot(id, scope: scope, leafIndex: leafIndex)?.geometry?()?.sentinelView?()
+    }
+    #endif
+
     /// Scope-aware live window-space frame (top-left origin) — backs
     /// `/element/attr?attr=frame`, the geometry read the harness's
     /// `assert_on_screen` builds on. `nil` for an unresolved scope/index or a
@@ -1179,6 +1297,14 @@ public final class AutomationRegistry {
     /// gap), so a scoped frame read could report the wrong row's geometry.
     public func resolvedFrame(_ id: String, scope: [AutomationScopeStep], leafIndex: Int) -> CGRect? {
         resolvedSlot(id, scope: scope, leafIndex: leafIndex)?.geometry?()?.frame
+    }
+
+    /// Scope-aware `in-viewport` (`SentinelGeometry.isInView`) — backs
+    /// `/element/attr?attr=in-viewport`, the same measurement the `/registry`
+    /// records carry as `in_view`. `nil` for an unresolved scope/index or a
+    /// slot whose sentinel is not realized.
+    public func resolvedInView(_ id: String, scope: [AutomationScopeStep], leafIndex: Int) -> Bool? {
+        resolvedSlot(id, scope: scope, leafIndex: leafIndex)?.geometry?()?.isInView
     }
 
     /// Scope-aware targeted scroll — backs `POST /element/scroll-into-view`. See
@@ -1281,6 +1407,20 @@ public final class AutomationRegistry {
         /// geometry read can tell WHICH block a frame belongs to
         /// (`actions/events.py::_timeline_frames`) in the one round trip.
         public var text: String? = nil
+        /// The element's named reads, the shape tui's and linux's registry
+        /// records carry: every `Entry.attributes` name (a copy button's
+        /// `copied`, a reason, a revealed address), plus `value` — the
+        /// `/element/attr?attr=value` read, which on apple carries a toggle's
+        /// `on`/`off` and a value-labelled button's live label — wherever the
+        /// entry registers one. Without it a frame-wide checker could not see a
+        /// copy confirm, a checkbox flip or a toggle's new label, and read each
+        /// as "nothing changed" (the actuation sweep, `e2e-systematic-ui-walks.md`
+        /// § Implementation status today, layer (c)). Empty map = no named reads.
+        public var attrs: [String: String] = [:]
+        /// The `in-viewport` measurement (`SentinelGeometry.isInView`) — the
+        /// frame record's frame reads it off this one walk. `nil` when no
+        /// sentinel is realized: unmeasured, never "out of view".
+        public var inView: Bool? = nil
     }
 
     /// Every VISIBLE registered element, id-sorted then in document order —
@@ -1301,6 +1441,9 @@ public final class AutomationRegistry {
         for id in entries.keys.sorted() {
             for (index, slot) in visibleSlots(id).enumerated() {
                 let e = slot.entry
+                let geo = slot.geometry?()
+                var attrs = e.attributes?() ?? [:]
+                if attrs["value"] == nil, let v = e.value?() { attrs["value"] = v }
                 rows.append(ElementSnapshot(
                     id: id,
                     index: index,
@@ -1309,8 +1452,10 @@ public final class AutomationRegistry {
                     actuable: e.activate != nil,
                     editable: e.setValue != nil && e.typeRefusal?() == nil,
                     scope: slot.path.map { "\($0.id)[\($0.index)]" }.joined(separator: "/"),
-                    frame: slot.geometry?()?.frame,
-                    text: e.text?()))
+                    frame: geo?.frame,
+                    text: e.text?(),
+                    attrs: attrs,
+                    inView: geo?.isInView))
             }
         }
         return rows
@@ -1359,6 +1504,62 @@ public final class AutomationRegistry {
         guard !inheritedEnabled else { return entry }
         var folded = entry
         folded.isEnabled = { false }
+        return folded
+    }
+
+    /// Fold the reason an enclosing `.faunaPossible` painted into the entry's
+    /// named `reason` attribute — the read behind the e2e driver's
+    /// `blocked_reason` (`docs/goal/ui/README.md` § Offer only what is possible,
+    /// rule 2: the reason within eyeshot). `nil` (no painter above) returns the
+    /// entry as-is; a `reason` the entry publishes itself wins.
+    public static func folding(_ entry: Entry, possibleReason: String?) -> Entry {
+        guard let possibleReason else { return entry }
+        var folded = entry
+        let own = entry.attributes
+        folded.attributes = {
+            var attrs = own?() ?? [:]
+            if attrs["reason"] == nil { attrs["reason"] = possibleReason }
+            return attrs
+        }
+        return folded
+    }
+
+    /// Fold the explanation an enclosing `.faunaExplained` carries
+    /// (`Core/Explain.swift`) into the entry's named `description` attribute —
+    /// the element's accessible description, the apple twin of tui's
+    /// `Element::explained` (`docs/goal/ui/README.md` § Placement, cost and
+    /// explanation, rule 8). `nil` (no explanation above) returns the entry
+    /// as-is; a `description` the entry publishes itself wins.
+    public static func folding(_ entry: Entry, explanation: String?) -> Entry {
+        guard let explanation else { return entry }
+        var folded = entry
+        let own = entry.attributes
+        folded.attributes = {
+            var attrs = own?() ?? [:]
+            if attrs["description"] == nil { attrs["description"] = explanation }
+            return attrs
+        }
+        return folded
+    }
+
+    /// Fold the text-selection decision in force where the element registers
+    /// (`faunaTextSelectable`, set with SwiftUI's own `.textSelection` by
+    /// `.faunaReadOnlyText()` / `.faunaActsOnClick()` — `Core/ReadOnlyText.swift`)
+    /// into the entry's named `selectable` attribute: the read behind the e2e
+    /// driver's `is_text_selectable` (`docs/goal/ui/README.md` § Text the person
+    /// reads can be copied). An actuable control (`activate` set) answers
+    /// `false` whatever its environment — a control's caption is exempt and a
+    /// row that acts on a click keeps its text unselectable (rule 3). A
+    /// `selectable` the entry publishes itself wins.
+    public static func folding(_ entry: Entry, textSelectable: Bool) -> Entry {
+        var folded = entry
+        let own = entry.attributes
+        let selectable = textSelectable && entry.activate == nil
+        folded.attributes = {
+            var attrs = own?() ?? [:]
+            if attrs["selectable"] == nil { attrs["selectable"] = selectable ? "true" : "false" }
+            return attrs
+        }
         return folded
     }
 
@@ -1824,17 +2025,31 @@ private final class _AutomationLifecycle {
         let r = view.convert(view.bounds, to: nil)
         #if os(macOS)
         let h = window.contentView?.bounds.height ?? window.frame.height
+        var band: CGRect?
+        if let clip = view.enclosingScrollView?.contentView {
+            let v = clip.convert(clip.bounds, to: nil)
+            band = CGRect(x: v.minX, y: h - v.maxY, width: v.width, height: v.height)
+        }
         return SentinelGeometry(
             frame: CGRect(x: r.minX, y: h - r.maxY, width: r.width, height: r.height),
             windowBounds: CGRect(x: 0, y: 0, width: window.frame.width, height: h),
             windowVisible: window.isVisible,
-            laidOutRoom: { [weak view] in view?.laidOutRoom })
+            laidOutRoom: { [weak view] in view?.laidOutRoom },
+            sentinelView: { [weak view] in view },
+            viewport: band)
         #else
+        var probe: UIView? = view.superview
+        while let current = probe, !(current is UIScrollView) { probe = current.superview }
+        let band = (probe as? UIScrollView).map { sv in
+            sv.convert(sv.bounds.inset(by: sv.adjustedContentInset), to: nil)
+        }
         return SentinelGeometry(
             frame: r,
             windowBounds: CGRect(origin: .zero, size: window.bounds.size),
             windowVisible: !window.isHidden,
-            laidOutRoom: { [weak view] in view?.laidOutRoom })
+            laidOutRoom: { [weak view] in view?.laidOutRoom },
+            sentinelView: { [weak view] in view },
+            viewport: band)
         #endif
         #else
         return nil
@@ -2253,6 +2468,18 @@ public struct _AutomationRegister: ViewModifier {
     /// **every** cause of disablement rather than the one the offline gate used
     /// to publish through a dedicated environment key of its own.
     @Environment(\.isEnabled) private var inheritedEnabled
+    /// The reason the nearest enclosing `.faunaPossible` painted (`nil` under
+    /// none), published as the `reason` attribute
+    /// (`AutomationRegistry.folding(_:possibleReason:)`).
+    @Environment(\.faunaPossibleReason) private var possibleReason
+    /// Whether SwiftUI's text selection is on where this element registers
+    /// (`Core/ReadOnlyText.swift`), published as the `selectable` attribute
+    /// (`AutomationRegistry.folding(_:textSelectable:)`).
+    @Environment(\.faunaTextSelectable) private var textSelectable
+    /// The explanation the nearest enclosing `.faunaExplained` carries (`nil`
+    /// under none), published as the `description` attribute
+    /// (`AutomationRegistry.folding(_:explanation:)`).
+    @Environment(\.faunaExplanation) private var explanation
 
     /// `entry` with the inherited disablement folded into its `isEnabled`
     /// (`AutomationRegistry.folding`, which carries the full rationale). Every
@@ -2260,7 +2487,13 @@ public struct _AutomationRegister: ViewModifier {
     /// path registering the unfolded one is how a re-attached control silently
     /// regained `enabled=true` after a `NavigationStack` pop or a tab return.
     private var registeredEntry: AutomationRegistry.Entry {
-        AutomationRegistry.folding(entry, inheritedEnabled: inheritedEnabled)
+        AutomationRegistry.folding(
+            AutomationRegistry.folding(
+                AutomationRegistry.folding(
+                    AutomationRegistry.folding(entry, inheritedEnabled: inheritedEnabled),
+                    possibleReason: possibleReason),
+                textSelectable: textSelectable),
+            explanation: explanation)
     }
 
     public func body(content: Content) -> some View {
@@ -2361,6 +2594,19 @@ public struct AutomationLaidOutRoom: Equatable {
     public let depth: Int
 }
 
+/// One on-screen element as its layout placed it, for convention 17's
+/// layout-class invariants (1) and (3) (`fauna_e2e_contract::LaidOutBox` owns
+/// each field's meaning; `E2eLoudSurfaces` feeds it to `fauna-ffi`'s
+/// `FfiLayoutReachForTest`, the shared builder, which keeps the offenders).
+/// `frame` is top-left window content space, `room` what it must fit.
+public struct AutomationLayoutBox: Equatable {
+    public let id: String
+    public let frame: CGRect
+    public let room: CGSize
+    public let scrollsX: Bool
+    public let underScroll: Bool
+}
+
 /// One platform ancestor of an element's sentinel, innermost first, as the
 /// room rule reads it: its box in window coordinates and how it bounds its
 /// content.
@@ -2434,5 +2680,70 @@ public enum AutomationPaintedTextRoom {
 
     private static func hasArea(_ size: CGSize) -> Bool {
         size.width > 0 && size.height > 0
+    }
+}
+
+// MARK: - The painted possibility reason
+//
+// Unconditional and in THIS file, so the file still typechecks standalone for
+// iOS and `.faunaPossible`
+// can set it in production builds.
+
+/// The reason the nearest enclosing `.faunaPossible` (`Core/Possibility.swift`) painted:
+/// `nil` under no painter, `""` while its answer is possible, else the blocked
+/// reason's rendered text. Read only by the automation registry, which
+/// publishes it as a control's `reason` attribute — the apple twin of the
+/// reason a linux or tui control carries for `blocked_reason`.
+private struct FaunaPossibleReasonKey: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
+
+public extension EnvironmentValues {
+    var faunaPossibleReason: String? {
+        get { self[FaunaPossibleReasonKey.self] }
+        set { self[FaunaPossibleReasonKey.self] = newValue }
+    }
+}
+
+// MARK: - The explanation behind the explain component
+//
+// Unconditional and in THIS file for the same reason as the possibility reason
+// above: the file typechecks standalone for iOS.
+
+/// The explanation the nearest enclosing `.faunaExplained` (`Core/Explain.swift`)
+/// carries, `nil` under none. Set only by that modifier, on the explained
+/// element, and read only by the automation registry, which publishes it as the
+/// element's `description` attribute (`AutomationRegistry.folding(_:explanation:)`).
+/// The explain component's own control and panel reset it to `nil`, so they never
+/// claim the explanation as their own description.
+private struct FaunaExplanationKey: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
+
+public extension EnvironmentValues {
+    var faunaExplanation: String? {
+        get { self[FaunaExplanationKey.self] }
+        set { self[FaunaExplanationKey.self] = newValue }
+    }
+}
+
+// MARK: - The text-selection decision
+//
+// Unconditional and in THIS file for the same reason as the possibility reason
+// above: the file typechecks standalone for iOS.
+
+/// Whether the nearest enclosing `.faunaReadOnlyText()` / `.faunaActsOnClick()`
+/// (`Core/ReadOnlyText.swift`) turned SwiftUI's text selection on (`false` under
+/// neither). Set only by those two modifiers, beside the `.textSelection` they
+/// apply, and read only by the automation registry, which publishes it as an
+/// element's `selectable` attribute (`AutomationRegistry.folding(_:textSelectable:)`).
+private struct FaunaTextSelectableKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+public extension EnvironmentValues {
+    var faunaTextSelectable: Bool {
+        get { self[FaunaTextSelectableKey.self] }
+        set { self[FaunaTextSelectableKey.self] = newValue }
     }
 }

@@ -84,6 +84,7 @@ async fn assert_nest_holds_the_mailbox(nest: &FakeNestClient, mail: &FakeMailSto
         .fetch_own_recipient_pubkey(ACTOR)
         .await
         .unwrap()
+        .registered()
         .expect("the registration is back on the nest");
     assert!(
         registered.derived_from(&msek.to_array()),

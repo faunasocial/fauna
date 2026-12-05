@@ -59,6 +59,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 from drivers import create_driver  # noqa: E402
 from actions import ActionLayer  # noqa: E402
 
+# A candidate reading's selection by node id (`FAUNA_READING_TESTS`; inert when unset): the
+# reading hands pytest the touched set's files, this plugin keeps their listed ids. A run's
+# failed node ids for the reading's retry alone (`FAUNA_E2E_FAILED_OUT`; inert when unset).
+pytest_plugins = ["reading_select", "failed_out"]
+
 
 # --- Platform detection ---
 
@@ -100,7 +105,7 @@ def _android_available() -> bool:
         android_device.device_serial(), android_device.adb_server()
     ):
         return False
-    return (_repo_root / APP_PATHS["android"]).exists()
+    return (_repo_root / _android_apk_path("android")).exists()
 
 
 def _find_simulator_udid() -> str | None:
@@ -125,8 +130,9 @@ def _find_simulator_udid() -> str | None:
     return None
 
 
-def _ios_derived_data_dir(kids: bool = False) -> Path:
-    """Per-working-tree iOS derived-data path (`kids`: the Fauna Kids build's own).
+def _ios_derived_data_dir(variant: str = "") -> Path:
+    """Per-working-tree iOS derived-data path (`variant`: a build variant's own —
+    `_ios_build_variant`, the Fauna Kids build's or the store-safe one's).
 
     The iOS app build (`xcodebuild` below) and the `just apple-ffi-test-sim`
     static lib are both per-working-tree. A single shared `/tmp/fauna-e2e-build`
@@ -138,10 +144,10 @@ def _ios_derived_data_dir(kids: bool = False) -> Path:
     per-instance isolation linux/macOS already have.
     """
     h = hashlib.sha1(str(_repo_root).encode()).hexdigest()[:10]
-    # The kids build compiles the same package under other Swift conditions over
+    # A variant compiles the same package under other Swift conditions over
     # another FFI flavor: one tree for both would recompile every Swift module at
     # each switch, and its stamp would vouch for the other build's executable.
-    return Path(f"/tmp/fauna-e2e-build-{_repo_root.name}-{h}{'-kids' if kids else ''}")
+    return Path(f"/tmp/fauna-e2e-build-{_repo_root.name}-{h}{'-' + variant if variant else ''}")
 
 
 def _kids_run() -> bool:
@@ -155,12 +161,85 @@ def _kids_session_guardian(nest) -> str:
     return _make_user(nest)["actor_id_hex"]
 
 
+def _android_kids_run() -> bool:
+    """Whether this run's android artifact is the drivable Fauna Kids build
+    (`--app android-kids`, feature-catalog.md § Cell semantics: the `kidsDebug`
+    build type, `just android-kids-debug`). A run drives one or the other: the
+    session-cached android driver, the `android_app_path` fixture and the bridge
+    APK are each one per run (`_resolve_app_tokens` refuses the pair)."""
+    return "android-kids" in get_available_apps()
+
+
+def _android_app() -> str:
+    """The android app-axis value this run drives — `android-kids` or `android`."""
+    return "android-kids" if _android_kids_run() else "android"
+
+
 def _ios_kids_run() -> bool:
     """Whether this run's iOS artifact is the Fauna Kids build (`--app ios-kids`,
     feature-catalog.md § Cell semantics). A run drives one or the other: both
     stage the one `FaunaFFI.xcframework` slot, and `_get_ios_setup` boots one
     simulator for one app (`_resolve_app_tokens` refuses the pair)."""
     return "ios-kids" in get_available_apps()
+
+
+def _store_listing_run() -> bool:
+    """Whether this run is the store-listing screenshots' (`--store-listing`, the
+    collection gate of `tests/store_listing/`). Read from `sys.argv` for the
+    same reason `get_available_apps` is: the build helpers run before
+    `pytest_addoption`'s values are reachable."""
+    return "--store-listing" in sys.argv
+
+
+def _ios_build_variant() -> str:
+    """The run's iOS build, the one home every iOS build site reads: `kids`
+    (`--app ios-kids`), `store-safe` (a `--store-listing` run — the listing's
+    shots are taken from the store-safe build), else `""`.
+    Each variant has its own FFI flavor, its own Swift conditions and its own
+    derived-data tree (`_ios_derived_data_dir`)."""
+    if _ios_kids_run():
+        return "kids"
+    if _store_listing_run():
+        return "store-safe"
+    return ""
+
+
+def _android_store_listing_run() -> bool:
+    """Whether this run's `android` artifact is the drivable store-no-payments
+    build (a `--store-listing` run: the Play listing's shots are taken from the
+    Play build — its
+    drivable twin `storeNoPaymentsDebug`, `just android-store-no-payments-debug`).
+    The kids column keeps its own build."""
+    return _store_listing_run() and not _android_kids_run()
+
+
+def _android_apk_path(app_name: str) -> str:
+    """The repo-relative app APK an android app-axis value launches this run."""
+    from helpers import android_device
+
+    if app_name == "android" and _android_store_listing_run():
+        return android_device.STORE_LISTING_APK
+    return APP_PATHS[app_name]
+
+
+def _android_recipe(app_name: str) -> str:
+    """The `just` recipe that builds ``app_name``'s APK and its bridge APK."""
+    if app_name == "android-kids":
+        return "android-kids-debug"
+    return "android-store-no-payments-debug" if _android_store_listing_run() else "android-debug"
+
+
+#: The FFI recipe each iOS build variant links — the test flavor of its family
+#: (the seams the Debug TestAgent calls), the simulator slice set.
+IOS_FFI_RECIPES = {
+    "": "apple-ffi-test-sim",
+    "kids": "apple-ffi-kids-test-sim",
+    "store-safe": "apple-ffi-store-safe-test-sim",
+}
+
+
+def _ios_ffi_recipe() -> str:
+    return IOS_FFI_RECIPES[_ios_build_variant()]
 
 
 # The iOS simulator the suite runs on — the one place it is named. The runtime is
@@ -175,6 +254,22 @@ def _ios_kids_run() -> bool:
 # cannot be created on it; the general iOS 27.0 runtime (24A434) carries it.
 IOS_SIM_DEVICE_NAME = "iPhone 17 Pro"
 IOS_SIM_RUNTIME_VERSION = "27.0"
+#: The iPad lane's device type (`ipad_app`): an iPad window reads medium and
+#: wider (`docs/goal/ui/README.md` § Navigation model), where an iPhone is
+#: compact at every orientation. The 11-inch is the narrowest iPad Pro, so a
+#: full-screen window is the widest class's lower neighbour rather than large.
+IOS_SIM_IPAD_DEVICE_NAME = "iPad Pro 11-inch (M5)"
+#: The store-listing screenshots' device types — the App Store's 6.9-inch
+#: iPhone and 13-inch iPad classes (`helpers/store_listing.py`), each a seat of
+#: its own (`store_listing_ios_app`), made only by a `--store-listing` run.
+from helpers.store_listing import DISPLAY_CLASSES as _STORE_DISPLAY_CLASSES  # noqa: E402
+
+IOS_SIM_STORE_LISTING_DEVICE_NAMES = tuple(c.device_name for c in _STORE_DISPLAY_CLASSES)
+#: Every pinned device type — each has its own golden device, none of them
+#: "of another pin" (`_ios_golden_keepers`).
+IOS_SIM_DEVICE_NAMES = (
+    IOS_SIM_DEVICE_NAME, IOS_SIM_IPAD_DEVICE_NAME, *IOS_SIM_STORE_LISTING_DEVICE_NAMES,
+)
 
 
 def _version_key(version: str) -> tuple[int, ...]:
@@ -194,10 +289,24 @@ def _pick_ios_runtime(runtimes: list[dict]) -> dict | None:
     return newest
 
 
-def _find_ios_runtime_and_devicetype() -> tuple[str, str, str, str] | None:
-    """Return (iOS-runtime-id, iPhone-device-type-id, runtime version,
-    device-type name) for `simctl create`, or None. The last two name the
-    golden device (`_ios_golden_name`)."""
+def _pick_ios_devicetype(devicetypes: list[dict], device_name: str) -> dict | None:
+    """The device type named `device_name`, else the first of its family
+    (iPad for an iPad pin, iPhone otherwise) — never the other family, whose
+    class differs. Pure."""
+    exact = next((d for d in devicetypes if d.get("name") == device_name), None)
+    if exact is not None:
+        return exact
+    family = "iPad" if device_name.startswith("iPad") else "iPhone"
+    return next((d for d in devicetypes if str(d.get("name", "")).startswith(family)), None)
+
+
+def _find_ios_runtime_and_devicetype(
+    device_name: str = IOS_SIM_DEVICE_NAME,
+) -> tuple[str, str, str, str] | None:
+    """Return (iOS-runtime-id, device-type-id, runtime version, device-type
+    name) for `simctl create`, or None — the device type `device_name` (the
+    iPhone pin by default, `IOS_SIM_IPAD_DEVICE_NAME` for the iPad lane). The
+    last two name the golden device (`_ios_golden_name`)."""
     try:
         rt = subprocess.run(
             ["xcrun", "simctl", "list", "runtimes", "--json"],
@@ -210,21 +319,19 @@ def _find_ios_runtime_and_devicetype() -> tuple[str, str, str, str] | None:
             capture_output=True, text=True, check=True,
         )
         devicetypes = json.loads(dt.stdout)["devicetypes"]
-        iphone = next(
-            (d for d in devicetypes if d.get("name") == IOS_SIM_DEVICE_NAME), None
-        ) or next(
-            (d for d in devicetypes if "iPhone" in d.get("name", "")), None
-        )
-        if ios_rt and iphone:
-            return (ios_rt["identifier"], iphone["identifier"],
-                    str(ios_rt.get("version", "")), str(iphone.get("name", "")))
+        device = _pick_ios_devicetype(devicetypes, device_name)
+        if ios_rt and device:
+            return (ios_rt["identifier"], device["identifier"],
+                    str(ios_rt.get("version", "")), str(device.get("name", "")))
     except (FileNotFoundError, subprocess.CalledProcessError, KeyError,
             json.JSONDecodeError):
         pass
     return None
 
 
-def _create_ephemeral_simulator(*, golden_wait_s: float | None = None) -> str | None:
+def _create_ephemeral_simulator(
+    *, golden_wait_s: float | None = None, device_name: str = IOS_SIM_DEVICE_NAME,
+) -> str | None:
     """Create a fresh, throwaway iOS simulator for this pytest session.
 
     This is the iOS analogue of linux/macOS's per-launch `mkdtemp` HOME/XDG
@@ -271,7 +378,7 @@ def _create_ephemeral_simulator(*, golden_wait_s: float | None = None) -> str | 
     on any probe/create failure (caller falls back to a shared pre-existing
     sim).
     """
-    info = _find_ios_runtime_and_devicetype()
+    info = _find_ios_runtime_and_devicetype(device_name)
     if not info:
         print("No available iOS runtime/device-type to create an ephemeral simulator")
         return None
@@ -370,14 +477,24 @@ def _ios_golden_lock_path() -> Path:
     return Path.home() / ".cache" / "fauna-e2e" / "ios-golden.lock"
 
 
-def _stale_ios_goldens(devices: dict, current: str) -> list[str]:
-    """The UDIDs of golden devices (`IOS_GOLDEN_PREFIX`) not named `current`
-    — made for another pin — in a `simctl list devices -j` "devices" map. Pure."""
+def _ios_golden_keepers(runtime_version: str) -> frozenset[str]:
+    """The golden devices' names of the current pin: one per pinned device type
+    (`IOS_SIM_DEVICE_NAMES` — the iPhone's, the iPad lane's and the store
+    listing's), so making one
+    never deletes the other."""
+    return frozenset(_ios_golden_name(runtime_version, n) for n in IOS_SIM_DEVICE_NAMES)
+
+
+def _stale_ios_goldens(devices: dict, current) -> list[str]:
+    """The UDIDs of golden devices (`IOS_GOLDEN_PREFIX`) not named in `current`
+    (a name, or a set of them — `_ios_golden_keepers`) — made for another pin —
+    in a `simctl list devices -j` "devices" map. Pure."""
+    keep = {current} if isinstance(current, str) else set(current)
     return [
         str(d.get("udid"))
         for devs in devices.values() for d in devs
         if str(d.get("name", "")).startswith(IOS_GOLDEN_PREFIX)
-        and d.get("name") != current and d.get("udid")
+        and d.get("name") not in keep and d.get("udid")
     ]
 
 
@@ -466,10 +583,13 @@ def _make_ios_golden(name: str, runtime: str, devicetype: str) -> str | None:
     return udid
 
 
-def _ios_golden_udid(name: str, runtime: str, devicetype: str, devices: dict) -> str | None:
+def _ios_golden_udid(
+    name: str, runtime: str, devicetype: str, devices: dict, keep=None,
+) -> str | None:
     """The golden device's UDID, made when absent (caller holds the lock);
-    golden devices of another pin are deleted first."""
-    for stale in _stale_ios_goldens(devices, name):
+    golden devices of another pin — named in neither `name` nor `keep` — are
+    deleted first."""
+    for stale in _stale_ios_goldens(devices, {name} | set(keep or ())):
         print(f"[ios-golden] deleting {stale}, a golden device of another pin", flush=True)
         _delete_simulator(stale)
     found = _find_ios_golden(devices, name)
@@ -499,7 +619,8 @@ def _clone_ios_golden(
         devices = _list_simulators()
         if devices is None:
             return None
-        golden = _ios_golden_udid(golden_name, runtime, devicetype, devices)
+        golden = _ios_golden_udid(golden_name, runtime, devicetype, devices,
+                                  keep=_ios_golden_keepers(runtime_version))
         if golden is None:
             return None
         res = subprocess.run(
@@ -526,9 +647,75 @@ def register_simulator(udid: str) -> None:
     eviction test's `fp_device`, a named device type `simctl create`d in the
     fixture) calls it right after the create — its boot was the run's load
     read as the desktop's (2026-10-24 22:10 to 22:15, 11 to 23 cores) until it
-    did. Deleting the device stays the caller's: this registers no `atexit`."""
+    did. Deleting the device stays the caller's: this registers no `atexit`.
+
+    The first registration also takes the run's kept devices' grant
+    (`_hold_simulators_idle`), which names every device from then until the
+    run's last exit handler."""
     _E2E_SIMULATORS.append(udid)
+    _hold_simulators_idle()
     _note_simulators()
+
+
+#: The run's kept devices' grant, `(slot module, fd, pool)`, or empty: taken
+#: at the run's first device, named with every device after it, released by
+#: `_release_simulators_idle` after every device's own exit handler has
+#: parked or deleted it (mac-simulator-hold.md § Per-core tokens, *A booted
+#: device is always under a grant*).
+_E2E_SIM_IDLE: list = []
+
+
+def _hold_simulators_idle() -> None:
+    """Hold this run's booted devices under a `sim_idle` grant from its first
+    device to its exit, its note naming every device (`sims`).
+
+    A device left booted between grants (after its boot's grant went, before
+    the run's lane; after the lane went, through the device's reset, park or
+    shutdown at exit) ran under no grant, so the fleet agent read its load as
+    unslotted (36 `session` ticks of 2026-11-13..15).
+    Under this grant the device is the run's at the pool's figure, and the
+    tree hold holds it there. Taken once; a held grant is only named again.
+    The wait is bounded (`_SIM_BOOT_IN_TEST_WAIT_S`): past it the run goes on
+    without, with a loud line, and the next device asks again. A slot copy
+    predating the pool, or a machine listing none: nothing (getattr)."""
+    if _E2E_SIM_IDLE:
+        mod, fd, _pool = _E2E_SIM_IDLE[0]
+        annotate = getattr(mod, "annotate_note", None)
+        if annotate is not None:
+            annotate(fd, {"sims": list(_E2E_SIMULATORS)})
+        return
+    mod = _build_slot_module()
+    pool = getattr(mod, "SIM_IDLE_POOL", None) if mod is not None else None
+    enabled = getattr(mod, "sim_idle_enabled", None) if mod is not None else None
+    if pool is None or enabled is None or not enabled():
+        return
+    try:
+        fd = mod.acquire_slot(pool, cmd=["xcrun", "simctl", "(the run's kept devices)"],
+                              timeout_s=_SIM_BOOT_IN_TEST_WAIT_S)
+    except TimeoutError as exc:
+        print(f"[sim-idle] no room for a '{pool}' grant after "
+              f"{_SIM_BOOT_IN_TEST_WAIT_S:.0f}s — the run's devices stay unnamed between "
+              f"grants until the next device asks again ({exc})", file=sys.stderr, flush=True)
+        return
+    if fd is None:
+        return  # an ancestor's grant already holds this tree's devices
+    _E2E_SIM_IDLE.append((mod, fd, pool))
+    annotate = getattr(mod, "annotate_note", None)
+    if annotate is not None:
+        annotate(fd, {"sims": list(_E2E_SIMULATORS)})
+
+
+def _release_simulators_idle() -> None:
+    """Release the kept devices' grant (`_hold_simulators_idle`). Registered
+    with `atexit` at import, before any device's own handler, so it runs
+    after every one of them (atexit runs last-registered first): the
+    devices' reset, park and shutdown run under the grant."""
+    while _E2E_SIM_IDLE:
+        mod, fd, pool = _E2E_SIM_IDLE.pop()
+        mod.release_slot(fd, pool)
+
+
+atexit.register(_release_simulators_idle)
 
 
 def _note_simulators() -> None:
@@ -647,18 +834,32 @@ def _apple_app_build_is_fresh(package_dir: Path, product: Path, stamp: Path) -> 
     """An apple app's freshness gate, read holding no slot: the built product
     exists, the stamp records the FFI generation staged now, and no package
     source is newer than the stamp (dated at the build's slot grant)."""
-    if not product.exists() or not stamp.exists():
-        return False
+    from common.nest import _load_build_if_stale
+
+    reason = _apple_app_stale_reason(package_dir, product, stamp)
+    if reason is not None:
+        _load_build_if_stale().note_rebuild(stamp.name, reason)
+    return reason is None
+
+
+def _apple_app_stale_reason(package_dir: Path, product: Path, stamp: Path) -> str | None:
+    """Why `_apple_app_build_is_fresh` would build — `None` when it would not —
+    in the gate's own words (build-if-stale's `note_rebuild`)."""
+    for path in (product, stamp):
+        if not path.exists():
+            return f"missing {path}"
     try:
         recorded = stamp.read_text(encoding="utf-8").strip()
-    except OSError:
-        return False
+    except OSError as exc:
+        return f"stale (stamp unreadable: {exc})"
     if recorded != _apple_app_ffi_fingerprint(package_dir):
-        return False
+        return "stale (another FFI generation staged)"
     from common.nest import _load_build_if_stale
 
     newest = _load_build_if_stale()._source_newest(package_dir, _APPLE_APP_SOURCE_EXCLUDES)
-    return newest <= stamp.stat().st_mtime
+    if newest > stamp.stat().st_mtime:
+        return "stale (a source newer than the stamp)"
+    return None
 
 
 def _build_ios_app() -> str | None:
@@ -688,9 +889,13 @@ def _build_ios_app() -> str | None:
     # `--app ios-kids`: the same SPM app compiled under the kids conditions over
     # the kids test FFI (`apple-ffi-kids-test-sim`), in a tree of its own, wrapped
     # under the kids bundle id — the column's build product on ios's venue.
-    kids = _ios_kids_run()
-    ffi_recipe = "apple-ffi-kids-test-sim" if kids else "apple-ffi-test-sim"
-    derived = _ios_derived_data_dir(kids)
+    # `--store-listing`: the store-safe build — the same app under the store
+    # excisions over the store-safe test FFI, under the main bundle id.
+    variant = _ios_build_variant()
+    kids = variant == "kids"
+    ffi_recipe = _ios_ffi_recipe()
+    swift_flags = IOS_SWIFT_FLAGS[variant]
+    derived = _ios_derived_data_dir(variant)
 
     # The clobber check, BEFORE spending an xcodebuild on a link that cannot
     # resolve. `_prebuild_binaries` restores the full framework after the macOS
@@ -714,7 +919,7 @@ def _build_ios_app() -> str | None:
     exe = products / "FaunaiOS"
     stamp = derived / ".fauna-ios-app.stamp"
     if _apple_app_build_is_fresh(package_dir, exe, stamp):
-        print(f"[prebuild] {'ios-kids' if kids else 'ios'} app: up-to-date "
+        print(f"[prebuild] ios{'-' + variant if variant else ''} app: up-to-date "
               "(stamp read, no xcodebuild, no slot)", flush=True)
         return _bundle_ios_app(derived, exe, kids)
 
@@ -728,7 +933,7 @@ def _build_ios_app() -> str | None:
             "xcodebuild", "build",
             "-workspace", str(_ios_package_workspace(package_dir)),
             *SIMULATOR_BUILD_ARGS,
-            *((KIDS_SWIFT_FLAGS,) if kids else ()),
+            *((swift_flags,) if swift_flags else ()),
             "-derivedDataPath", str(derived)],
         # stdout (xcodebuild's build log) is captured for the failure tail;
         # stderr streams, so a slot wait's `[build-slot]` lines — who holds the
@@ -747,7 +952,7 @@ def _build_ios_app() -> str | None:
             f"Reproduce with:\n"
             f"    just {ffi_recipe} && xcodebuild build -scheme FaunaiOS "
             f"-destination 'generic/platform=iOS Simulator' ARCHS=arm64 ONLY_ACTIVE_ARCH=NO"
-            f"{(' ' + repr(KIDS_SWIFT_FLAGS)) if kids else ''}\n"
+            f"{(' ' + repr(swift_flags)) if swift_flags else ''}\n"
             f"(run it from {package_dir})."
         )
 
@@ -780,6 +985,8 @@ _WINDOWS_APP_SUFFIX = "Debug/net10.0-windows10.0.26100/FaunaApp.exe"
 APP_PATHS = {
     "web": None,
     "android": "apps/fauna-android/app/build/outputs/apk/debug/app-debug.apk",
+    # The drivable kids build (`kidsDebug`, `just android-kids-debug`).
+    "android-kids": "apps/fauna-android/app/build/outputs/apk/kidsDebug/app-kidsDebug.apk",
     "ios": "apps/fauna-apple/build/Build/Products/Debug-iphonesimulator/fauna-ios.app",
     # SwiftPM's own `.build/debug` symlink, never a layout path under it: the
     # classic build system points it at `arm64-apple-macosx/debug`, Swift 6.4's
@@ -956,6 +1163,14 @@ def _resolve_app_tokens(raw: str) -> list[str]:
             "--app web: web is built only on Linux, never on this machine "
             "(build-system.md § The Deno build sandbox) — run the web leg on the Linux dev machine"
         )
+    if "android" in out and "android-kids" in out:
+        # One session-cached android driver, one `android_app_path`, one bridge
+        # APK per run: refused before any build rather than half-served.
+        raise pytest.UsageError(
+            "--app android,android-kids: one run drives one android build — the "
+            "`debug` and the drivable kids `kidsDebug` build (`just android-debug` / "
+            "`just android-kids-debug`); run the android and android-kids legs as two runs"
+        )
     if "ios" in out and "ios-kids" in out:
         # Two FFI flavors through one staging slot, two apps on one setup's
         # simulator: refused before any build rather than half-served.
@@ -1028,8 +1243,9 @@ def get_available_apps() -> list[str]:
 from helpers import helper_bins as _helper_bins  # noqa: E402
 from helpers import sim_park  # noqa: E402
 from helpers.ios_app_bundle import (  # noqa: E402
-    KIDS_SWIFT_FLAGS,
+    IOS_SWIFT_FLAGS,
     SIMULATOR_BUILD_ARGS,
+    STORE_SAFE_SWIFT_FLAGS,
     write_app_bundle,
     write_package_workspace,
 )
@@ -1046,8 +1262,13 @@ def _memoized_build(key: str, builder):
     The failure replay is deliberate: a build that failed at collection time
     must surface in the requesting fixture as the original error, not trigger
     a silent rebuild that re-queues the build slot inside the test's own
-    timeout budget (the exact bound inversion this layer removes). Failure
-    output already streamed to the log when the build ran.
+    timeout budget (the exact bound inversion this layer removes). The
+    retry of a lone failure happens INSIDE `builder()`, before this records
+    anything: every `just` builder runs through `_build_via_just`, which
+    retries once (never after a build-slot WAIT timeout) and raises with each
+    attempt's output tail quoted, so the replayed error names what failed
+    even when the log above holds nothing (a process killed silently on
+    Windows, 2026-11-14).
     """
     state = _BINARY_BUILD_MEMO.get(key)
     if state is not None:
@@ -1055,8 +1276,9 @@ def _memoized_build(key: str, builder):
         if kind == "ok":
             return value
         raise RuntimeError(
-            f"{key} already failed to build earlier in this run "
-            f"(see the build output above): {value!r}"
+            f"{key} already failed to build earlier in this run; not "
+            f"rebuilt inside this test's clock. The original failure, as "
+            f"recorded:\n{type(value).__name__}: {value}"
         )
     try:
         value = builder()
@@ -1070,19 +1292,30 @@ def _memoized_build(key: str, builder):
 def _ensure_generated_files_fresh() -> None:
     """i18n strings + provider registry regenerated from yaml sources — the
     module-level twin of the `_generated_files_fresh` fixture (which delegates
-    here). Cheap when sources are unchanged (~50ms via build-if-stale gates)."""
+    here). Cheap when sources are unchanged (~50ms via build-if-stale gates).
+    A hosted run builds nothing, so it regenerates nothing: what it was handed
+    was built on Windows from this tree's generated files."""
+    from helpers import windows_installer
+
+    if windows_installer.handover_dir():
+        return
 
     def build():
-        subprocess.run(
-            ["just", "i18n-generate", "providers-generate"],
-            cwd=_repo_root, check=True,
+        _build_via_just(
+            "i18n-generate providers-generate", "regenerating the i18n strings and provider registry"
         )
 
     _memoized_build("generated-files", build)
 
 
 def _ensure_nest_built() -> str:
-    """Debug fauna-nest with the default e2e feature set; returns binary path."""
+    """Debug fauna-nest with the default e2e feature set; returns binary path.
+    A hosted run's is the one it was handed (`windows_installer.handover_nest`)."""
+    from helpers import windows_installer
+
+    handed = windows_installer.handed(windows_installer.handover_nest())
+    if handed is not None:
+        return handed
 
     def build():
         _ensure_generated_files_fresh()
@@ -1242,8 +1475,13 @@ def _ensure_fauna_ffi_built() -> None:
     the host's RID (`fauna_ffi._build_via_just_windows_ffi_test`, its profile
     and x64 triple pinned by the same test file): skipping it there left the
     in-hold load to compile under the refuse mode, which refuses it, and the
-    run lost the cdylib for the session.
+    run lost the cdylib for the session. A hosted run builds nothing: its loader
+    maps the cdylib it was handed (`windows_installer.HANDOVER_FFI`).
     """
+    from helpers import windows_installer
+
+    if windows_installer.handover_dir():
+        return
     if _IS_WINDOWS:
         cmd = ["just", "windows-ffi-test", "dev"]
         if platform.machine().lower() not in ("arm64", "aarch64"):
@@ -1252,7 +1490,7 @@ def _ensure_fauna_ffi_built() -> None:
         cmd = ["just", "e2e-ffi", "release"]
 
     def build():
-        subprocess.run(cmd, cwd=_repo_root, check=True)
+        _build_via_just(shlex.join(cmd[1:]), "building the fauna-ffi cdylib")
 
     _memoized_build("fauna-ffi-cdylib-build", build)
 
@@ -1280,7 +1518,7 @@ def _ensure_windows_release_ffi_built() -> None:
     than the registry: the recipe is cargo, bindgen and the staging together."""
 
     def build():
-        subprocess.run(["just", "windows-ffi-test", "release"], cwd=_repo_root, check=True)
+        _build_via_just("windows-ffi-test release", "building the windows release ffi")
 
     _memoized_build("windows-release-ffi", build)
 
@@ -1404,7 +1642,7 @@ def _ensure_web_spa_built():
     global _WEB_SPA_BUILT
     if _WEB_SPA_BUILT:
         return
-    subprocess.run(["just", "web-test"], cwd=_repo_root, check=True)
+    _build_via_just("web-test", "building the web SPA")
     _WEB_SPA_BUILT = True
 
 
@@ -1424,7 +1662,7 @@ def _ensure_wasm_panic_witness_built():
     global _WASM_PANIC_WITNESS_BUILT
     if _WASM_PANIC_WITNESS_BUILT:
         return
-    subprocess.run(["just", "wasm-panic-witness"], cwd=_repo_root, check=True)
+    _build_via_just("wasm-panic-witness", "building the wasm panic-hook witness bundles")
     _WASM_PANIC_WITNESS_BUILT = True
 
 
@@ -3842,15 +4080,9 @@ def _ensure_mail_bridge_built() -> str:
     def build():
         _ensure_generated_files_fresh()
         if _IS_WINDOWS:
-            subprocess.run(
-                ["just", "windows-mail-bridge-build"],
-                cwd=_repo_root, check=True,
-            )
+            _build_via_just("windows-mail-bridge-build", "building the mail bridge")
             return str(_repo_root / "target" / "fauna-mail-bridge.exe")
-        subprocess.run(
-            ["just", "mail-bridge-build"],
-            cwd=_repo_root, check=True,
-        )
+        _build_via_just("mail-bridge-build", "building the mail bridge")
         return str(_repo_root / "bins" / "fauna-bridges" / "fauna-mail-bridge")
 
     return _memoized_build("mail-bridge-binary", build)
@@ -3872,15 +4104,9 @@ def _ensure_mail_bridge_e2e_built() -> str:
     def build():
         _ensure_generated_files_fresh()
         if _IS_WINDOWS:
-            subprocess.run(
-                ["just", "windows-mail-bridge-build-e2e"],
-                cwd=_repo_root, check=True,
-            )
+            _build_via_just("windows-mail-bridge-build-e2e", "building the mail bridge (e2e flavor)")
             return str(_repo_root / "target" / "mail-bridge-e2e" / "fauna-mail-bridge-e2e.exe")
-        subprocess.run(
-            ["just", "mail-bridge-build-e2e"],
-            cwd=_repo_root, check=True,
-        )
+        _build_via_just("mail-bridge-build-e2e", "building the mail bridge (e2e flavor)")
         return str(_repo_root / "bins" / "fauna-bridges" / "fauna-mail-bridge-e2e")
 
     return _memoized_build("mail-bridge-e2e-binary", build)
@@ -3912,15 +4138,9 @@ def _ensure_atproto_bridge_built() -> str:
             # Windows has no rpath/LD_LIBRARY_PATH equivalent, so the recipe
             # stages the exe + its fauna_ffi.dll/libunwind.dll in target/,
             # not bins/fauna-bridges/ like the Unix flavor.
-            subprocess.run(
-                ["just", "windows-atproto-bridge-build"],
-                cwd=_repo_root, check=True,
-            )
+            _build_via_just("windows-atproto-bridge-build", "building the atproto bridge")
             return str(_repo_root / "target" / "fauna-atproto-bridge.exe")
-        subprocess.run(
-            ["just", "atproto-bridge-build"],
-            cwd=_repo_root, check=True,
-        )
+        _build_via_just("atproto-bridge-build", "building the atproto bridge")
         return str(_repo_root / "bins" / "fauna-bridges" / "fauna-atproto-bridge")
 
     return _memoized_build("atproto-bridge-binary", build)
@@ -3948,15 +4168,9 @@ def _ensure_atproto_bridge_e2e_built() -> str:
         if _IS_WINDOWS:
             # Same gnullvm-slice reasoning as the production flavor: Go's cgo
             # cannot link the MSVC-built fauna_ffi.dll.
-            subprocess.run(
-                ["just", "windows-atproto-bridge-build-e2e"],
-                cwd=_repo_root, check=True,
-            )
+            _build_via_just("windows-atproto-bridge-build-e2e", "building the atproto bridge (e2e flavor)")
             return str(_repo_root / "target" / "fauna-atproto-bridge-e2e.exe")
-        subprocess.run(
-            ["just", "atproto-bridge-build-e2e"],
-            cwd=_repo_root, check=True,
-        )
+        _build_via_just("atproto-bridge-build-e2e", "building the atproto bridge (e2e flavor)")
         return str(_repo_root / "bins" / "fauna-bridges" / "fauna-atproto-bridge-e2e")
 
     return _memoized_build("atproto-bridge-e2e-binary", build)
@@ -3969,15 +4183,9 @@ def _ensure_seal_helper_built() -> str:
     def build():
         _ensure_generated_files_fresh()
         if _IS_WINDOWS:
-            subprocess.run(
-                ["just", "windows-seal-helper-build"],
-                cwd=_repo_root, check=True,
-            )
+            _build_via_just("windows-seal-helper-build", "building the test-only seal-helper")
             return str(_repo_root / "target" / "seal-helper-testonly.exe")
-        subprocess.run(
-            ["just", "seal-helper-build"],
-            cwd=_repo_root, check=True,
-        )
+        _build_via_just("seal-helper-build", "building the test-only seal-helper")
         return str(
             _repo_root / "bins" / "fauna-bridges" / "seal-helper-testonly"
         )
@@ -4019,6 +4227,13 @@ def msi_path(request):
     only, which `_prebuild_jobs` hoists through the same gate."""
     from helpers import windows_installer
 
+    # A hosted runner's run is handed the MSI built unelevated on Windows, already
+    # held to its SHA-256 by the workflow, and builds nothing
+    # (`windows_installer.HANDOVER_ENV`; delayed-testing.md § The verify queue,
+    # *A request that needs administrator rights*).
+    handed = windows_installer.handed_msi()
+    if handed is not None:
+        return handed
     repo = str(_repo_root)
     msi, stamp = windows_installer.msi_paths(repo)
     current_mtime = windows_installer.source_mtime(repo)
@@ -4026,6 +4241,31 @@ def msi_path(request):
         return msi
     request.getfixturevalue("mail_bridge_binary")
     windows_installer.build_msi(repo)
+    os.makedirs(os.path.dirname(stamp), exist_ok=True)
+    with open(stamp, "w") as f:
+        f.write(str(current_mtime))
+    return msi
+
+
+@pytest.fixture(scope="session")
+def nest_msi_path(request):
+    """The nest MSI, `build/installer/Fauna-Nest-Setup-arm64.msi` (installers/
+    windows.md § Direct download, 1), built past a stale stamp of its own or
+    returned cached — its one door, read by
+    `tests/platform/windows/test_nest_installer_structure.py`. `msi_path`'s
+    shape: the link runs here (`helpers/windows_installer.py::build_nest_msi`),
+    its inputs built at collection time for a run that owes it
+    (`windows_installer.nest_msi_build_owed`), the bridge requested on a miss
+    only. No publish: the package carries no app."""
+    from helpers import windows_installer
+
+    repo = str(_repo_root)
+    msi, stamp = windows_installer.nest_msi_paths(repo)
+    current_mtime = windows_installer.nest_source_mtime(repo)
+    if windows_installer.nest_msi_is_cached(repo, current_mtime):
+        return msi
+    request.getfixturevalue("mail_bridge_binary")
+    windows_installer.build_nest_msi(repo)
     os.makedirs(os.path.dirname(stamp), exist_ok=True)
     with open(stamp, "w") as f:
         f.write(str(current_mtime))
@@ -4453,6 +4693,18 @@ def _release_test_scoped_mail_aliases():
     mail_aliases = sys.modules.get("helpers.mail_aliases")
     if mail_aliases is not None:
         mail_aliases.release_test_scoped_aliases()
+
+
+@pytest.fixture(autouse=True)
+def _use_case_walk_start(request):
+    """Every test's frame record starts here (`drivers/gesture_record.py`,
+    main-use-cases.md § The journeys): a session-scoped driver's earlier tests
+    are part of neither a journey's walk nor a test's ledger line
+    (`helpers/frame_ledger.py`). Autouse so it runs before the test's other
+    function fixtures."""
+    from drivers.gesture_record import mark_test_start
+    mark_test_start()
+    yield
 
 
 @pytest.fixture(autouse=True)
@@ -5677,14 +5929,18 @@ def mail_bridge_mta(mail_bridge_binary, seal_helper_binary, nest_instance, tmp_p
     # route the whole 127.0.0.0/8), so binding 127.0.0.2 raises EADDRNOTAVAIL on
     # a bare mac host — which would break the WHOLE mail fixture for every macos
     # mail test, not just the DANE ones. Fall back to a distinct ephemeral port
-    # on 127.0.0.1: the DANE override + TLSA pin are keyed on the MX *host*
-    # (`dane.test`) and the presented cert, not the bind IP, so routing and
-    # validation are unaffected; the distinct-IP isolation is belt-and-suspenders
-    # the Linux/CI DANE suite keeps (no macos-marked test drives the DANE path).
+    # on 127.0.0.1, routed as `localhost`: the bridge keys its TLSA lookup on
+    # the bare host of the override target, so the name keeps the DANE matcher
+    # host apart from the plaintext stub's `127.0.0.1` exactly as the distinct
+    # IP does on Linux/Windows. (Routed as `127.0.0.1` the tests' pin would key
+    # on a host the bridge never asks for, and the mismatch witness reads a
+    # delivery instead of a refusal.) The tests pin `tls_stub_mx.route_host`.
     try:
         tls_stub_mx = StubMX(bind_host="127.0.0.2", enable_starttls=True).start()
     except OSError:
-        tls_stub_mx = StubMX(bind_host="127.0.0.1", enable_starttls=True).start()
+        tls_stub_mx = StubMX(
+            bind_host="127.0.0.1", enable_starttls=True, route_host="localhost"
+        ).start()
     # A third stub on IPv6 loopback only, routed as `v6only.test`: the target
     # the IPv6-off outbound witness needs, reachable over IPv6 and never over
     # IPv4. A box without `::1` gets no route and the witness skips.
@@ -10139,9 +10395,27 @@ def _activate_real_faunamls(app, *, context):
             app.conversations.disable_real_faunamls()
 
 
+class _SeatWithOwner(tuple):
+    """A two-seat fixture's value: ``(bob_app, bob_actor)``, plus ``owner_app``,
+    the seat that plays alice. A tuple, so every consumer's ``bob_app, bob =
+    <fixture>`` still unpacks. ``owner_app`` is alice's ordinary app on every
+    column but android, where one emulator runs one app instance and the roles
+    swap: the phone plays bob — the seat these witnesses are about — and alice
+    signs in on a tui seat of her own identity. A consumer drives alice through
+    ``owner_app``, never through the first-seat fixture directly, or its android
+    column would drive bob as alice. ``helpers/app_log_section.py`` reads
+    ``owner_app`` too, so a red attaches alice's log when she sits apart.
+    Yielded by ``succession_member_app`` and ``_launch_second_real_faunamls_app``."""
+
+    def __new__(cls, bob_app, bob, *, owner_app):
+        seat = super().__new__(cls, (bob_app, bob))
+        seat.owner_app = owner_app
+        return seat
+
+
 def _launch_second_real_faunamls_app(
     request, real_faunamls_app, nest_instance, test_user, *, suppress_push, fixture_name,
-    bob=None, native_seat=None,
+    bob=None, native_seat=None, owner_seat=None,
 ):
     """Shared body behind ``second_real_faunamls_app`` /
     ``second_real_faunamls_app_push_only`` — everything except the one env var
@@ -10161,6 +10435,14 @@ def _launch_second_real_faunamls_app(
     fixture whose promise went unmet rather than "the second app". Derived from
     ``suppress_push`` it would be clever and wrong the day a third combination
     lands.
+
+    ``owner_seat`` is the android role swap: an un-started ``_alice_extra_seat``
+    generator for alice's own tui seat, which the calling fixture builds with
+    the literal ``"tui"`` (that literal is what the prebuild hoist reads —
+    ``_CROSS_APP_FIXTURE_APPS``). One emulator runs one app instance, and bob's
+    receive is what these witnesses are about, so on android the PHONE becomes
+    bob and alice moves to that seat — the ``succession_member_app`` shape.
+    Every caller reads alice from the yielded pair's ``owner_app``.
     """
     alice = real_faunamls_app
     if alice.driver.is_linux():
@@ -10184,6 +10466,9 @@ def _launch_second_real_faunamls_app(
         # launch-gated branch below (real_conversations, not a runtime
         # toggle), like macos/ios.
         app_name = "windows"
+    elif alice.driver.is_android() and owner_seat is not None:
+        # The role swap (docstring): the phone plays bob, alice the tui seat.
+        app_name = "android"
     elif (alice.driver.is_web() or alice.driver.is_android()) and native_seat is not None:
         # A web or android alice with a bob on ANOTHER native app. web: the
         # journeys whose second seat does something web declares absent (the
@@ -10226,6 +10511,13 @@ def _launch_second_real_faunamls_app(
     from tests.api import conv_api
 
     conv_api.accept_contact(nest_instance["port"], bob, test_user["actor_id_hex"])
+
+    if app_name == "android":
+        yield from _phone_as_second_real_seat(
+            request, alice, nest_instance, bob, owner_seat,
+            suppress_push=suppress_push,
+        )
+        return
 
     # Reuse the standard launch config for alice's client (app_path) and add
     # the ticker mute, plus the push-suppression knob when this caller wants
@@ -10318,13 +10610,87 @@ def _launch_second_real_faunamls_app(
                 driver,
                 context=f"the `{fixture_name}` fixture (BOB, the second app)",
             )
-        yield bob_app, bob
+        yield _SeatWithOwner(bob_app, bob, owner_app=alice)
     finally:
         try:
             driver.screenshot("teardown-second-bob")
         except Exception:
             pass
         driver.teardown()
+
+
+#: bob's two receive knobs on the android phone, ``(name, value)``: the
+#: backstop ticker muted always, the push arm suppressed only for the
+#: drain-alone shape. ``tests/test_android_launch_harness.py`` pins that both
+#: ride the two Kotlin doors that turn a launch extra into process env.
+_PHONE_SEAT_TICKER_KNOB = ("FAUNA_CONV_POLL_SECS", "3600")
+_PHONE_SEAT_PUSH_KNOB = ("FAUNA_E2E_SUPPRESS_CONV_PUSH", "1")
+
+
+def _phone_as_second_real_seat(
+    request, phone_app, nest_instance, bob, owner_seat, *, suppress_push,
+):
+    """The android arm of ``_launch_second_real_faunamls_app``: alice signs in
+    on her own tui seat first, so her identity holds a live real-engine device
+    before the phone leaves it; then the phone is RELAUNCHED with bob's receive
+    arms and signed in as bob.
+
+    The relaunch is not optional. bob's two receive knobs — the muted backstop
+    ticker (``FAUNA_CONV_POLL_SECS``) and, for the drain-alone shape, the
+    suppressed push arm (``FAUNA_E2E_SUPPRESS_CONV_PUSH``) — are process env the
+    conversations session reads when it starts at login, and the android app
+    takes process env only from its launch intent (``BridgeHttpServer``'s
+    forwarded keys → ``MainActivity``'s ``Os.setenv``). So the phone's launch
+    environment gains them, ``recover()`` cycles the process, and the
+    ``finally`` takes them back out and cycles it again, so the next test's
+    phone runs on the session's own cadence with its push arm live.
+
+    ``verify_live_actor`` is the barrier on the switch: a declined one would run
+    bob's half as alice. On android ``enable_real_faunamls()`` is the
+    launch-gate branch, which witnesses the phone's real rail itself."""
+    env = phone_app.driver.relaunch_environment()
+    if env is None:
+        raise AssertionError(
+            "the android phone cannot relaunch with an environment, so bob's "
+            "muted ticker and push arm cannot reach it"
+        )
+    knobs = dict([_PHONE_SEAT_TICKER_KNOB])
+    if suppress_push:
+        knobs.update([_PHONE_SEAT_PUSH_KNOB])
+    saved = {key: env.get(key) for key in knobs}
+    owner_app, _owner_driver = next(owner_seat)
+    try:
+        env.update(knobs)
+        assert phone_app.driver.recover(), (
+            "the phone did not come back from the relaunch that hands it bob's "
+            "receive knobs"
+        )
+        _login_app_as(
+            phone_app, request, nest_instance, bob, verify_live_actor=True
+        )
+        phone_app.conversations.enable_real_faunamls()
+        yield _SeatWithOwner(phone_app, bob, owner_app=owner_app)
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+        try:
+            phone_app.driver.recover()
+        finally:
+            owner_seat.close()
+
+
+def _android_owner_seat(alice_app, seat):
+    """``seat`` (an un-started ``_alice_extra_seat`` generator — creating one
+    launches nothing) when ``alice_app`` is the android phone, else ``None``
+    with the generator closed unstarted. The fixtures name the seat's app
+    literally at their own call site, which is what the prebuild hoist reads."""
+    if alice_app.driver.is_android():
+        return seat
+    seat.close()
+    return None
 
 
 @pytest.fixture
@@ -10348,7 +10714,9 @@ def second_real_faunamls_app(request, real_faunamls_app, nest_instance, test_use
     claim: the two direct-Rust clients (linux + tui, which wire the in-process
     ``ConversationsSession`` at every login), **apple** (macos + ios — their
     per-launch isolation supplies the second seat, and bob's own real-rail
-    witness runs there) and **windows**; anything else skips in that helper.
+    witness runs there), **windows** and **android**, where the roles swap —
+    the phone plays bob and alice signs in on a tui seat of her own
+    (``_phone_as_second_real_seat``); anything else skips in that helper.
     Builds a fresh driver **directly** (NOT
     via the session ``_driver_cache``, which is single-app), logs bob in as a
     *distinct* registered identity via ``set_state`` (mirroring
@@ -10359,13 +10727,21 @@ def second_real_faunamls_app(request, real_faunamls_app, nest_instance, test_use
     unlike the throwaway-engine API-tier peers in ``test_fauna_mls_real_roundtrip``
     — he can DECRYPT the Welcome + the pre-join history.
 
-    Yields ``(bob_app, bob_actor)`` where ``bob_actor`` is his
-    ``create_actor_and_register`` dict (signing key / actor id / token), so the
-    test can assert his nest-side key-package effects.
+    Yields a ``_SeatWithOwner``: ``(bob_app, bob_actor)`` where ``bob_actor``
+    is his ``create_actor_and_register`` dict (signing key / actor id / token),
+    so the test can assert his nest-side key-package effects, and whose
+    ``owner_app`` is the seat a consumer drives alice through.
     """
     yield from _launch_second_real_faunamls_app(
         request, real_faunamls_app, nest_instance, test_user,
         suppress_push=True, fixture_name="second_real_faunamls_app",
+        owner_seat=_android_owner_seat(
+            real_faunamls_app,
+            _alice_extra_seat(
+                "tui", request, test_user, nest_instance,
+                screenshot_tag="second-real-owner-alice",
+            ),
+        ),
     )
 
 
@@ -10401,11 +10777,19 @@ def second_real_faunamls_app_push_only(
     ("the NATIVE conv rail's push arm has no
     alone-proof").
 
-    Yields ``(bob_app, bob_actor)``, same shape as ``second_real_faunamls_app``.
+    Yields a ``_SeatWithOwner``, same shape as ``second_real_faunamls_app`` —
+    alice is its ``owner_app`` (a tui seat on android, where the phone plays bob).
     """
     yield from _launch_second_real_faunamls_app(
         request, real_faunamls_app, nest_instance, test_user,
         suppress_push=False, fixture_name="second_real_faunamls_app_push_only",
+        owner_seat=_android_owner_seat(
+            real_faunamls_app,
+            _alice_extra_seat(
+                "tui", request, test_user, nest_instance,
+                screenshot_tag="second-real-push-owner-alice",
+            ),
+        ),
     )
 
 
@@ -10734,10 +11118,19 @@ def succession_member_app(request, succeedable_app, nest_instance):
     in its own ``BrowserContext`` (``alice_second_web_device``'s idiom) over
     the wasm ``WebSuccessionChainSource`` dial, on **macos**, whose member
     seat is a second launch with bob's own real-rail witness, on **ios**,
-    the same on a second simulator, and on
-    **windows**, whose member seat is a second launch on its own agent pipe;
-    every other ``app`` param is declared unbuilt below until its own run is
-    green.
+    the same on a second simulator, on
+    **windows**, whose member seat is a second launch on its own agent pipe,
+    and on **android**, where the roles SWAP: one emulator runs one instance
+    of the app, so the phone becomes bob — the member, this witness's subject
+    — and alice moves to a tui seat of her own identity (the
+    ``android_other_device_seat`` idiom). Every other ``app`` param is
+    declared unbuilt in ``surfaces.toml`` until its own run is green.
+
+    Yields a ``_SeatWithOwner``: it unpacks as ``(bob_app, bob_actor)``, and
+    its ``owner_app`` is the seat that plays alice — ``succeedable_app``'s app
+    on every column but android, the tui seat there. A consumer drives alice
+    through ``owner_app``, never through ``succeedable_app``'s app directly,
+    or its android column would drive bob as alice.
     """
     from helpers.app_surface import require_surface
 
@@ -10773,6 +11166,15 @@ def succession_member_app(request, succeedable_app, nest_instance):
         # `_launch_second_real_faunamls_app` already proves. The
         # agent pipe is the one axis that launch does not move; it moves below.
         app_name = "windows"
+    elif alice_app.driver.is_android():
+        # One emulator runs one instance of the app, so the phone cannot hold
+        # alice AND a second seat. The roles swap instead: the phone becomes
+        # bob, the member whose own client re-points alice (what this
+        # witness is about), and alice signs in on a tui seat of her own
+        # identity — the settled android pattern (`android_other_device_seat`,
+        # `_launch_second_real_faunamls_app`'s `native_seat`). The literal
+        # "tui" below is what the prebuild hoist reads.
+        app_name = "android"
     else:
         # Only an app the registry's `succession-witness-member-seat` entry
         # declares built gets past the gate above, and each of those has its arm.
@@ -10796,6 +11198,27 @@ def succession_member_app(request, succeedable_app, nest_instance):
     conv_api.accept_contact(
         nest_instance["port"], bob, alice_user["actor_id_hex"]
     )
+
+    if app_name == "android":
+        # alice first, on the tui seat, so her identity has a live real-engine
+        # device before the phone leaves it; then the phone switches to bob,
+        # with the live-actor barrier (a declined switch would run bob's half
+        # as alice). `enable_real_faunamls()` is the launch-gate branch on
+        # android: it witnesses the phone's real rail itself.
+        owner_seat = _alice_extra_seat(
+            "tui", request, alice_user, nest_instance,
+            screenshot_tag="succession-owner-alice",
+        )
+        owner_app, _owner_driver = next(owner_seat)
+        try:
+            _login_app_as(
+                alice_app, request, nest_instance, bob, verify_live_actor=True
+            )
+            alice_app.conversations.enable_real_faunamls()
+            yield _SeatWithOwner(alice_app, bob, owner_app=owner_app)
+        finally:
+            owner_seat.close()
+        return
 
     if app_name == "web":
         # The twin page owns no process: no launch config, and nothing to tear
@@ -10833,19 +11256,11 @@ def succession_member_app(request, succeedable_app, nest_instance):
             "nav": {"stack": [{"view": "feed"}]},
         })
         bob_app = ActionLayer(driver)
+        # On the launch-gate apps (macOS, iOS) this is the branch that
+        # witnesses bob's real rail from his own log, so a member seat left on
+        # the mock fails here, not as a witness that never re-points.
         bob_app.conversations.enable_real_faunamls()
-        if driver.is_macos() or driver.is_ios():
-            # On apple `enable_real_faunamls()` returns without asking bob
-            # anything (the launch-gate branch), so witness HIS real rail
-            # here, as `_launch_second_real_faunamls_app` does — a member seat
-            # left on the mock would read as a witness that never re-points.
-            from helpers import real_rail_control
-
-            real_rail_control.witness_real_rail(
-                driver,
-                context="the `succession_member_app` fixture (BOB, the member)",
-            )
-        yield bob_app, bob
+        yield _SeatWithOwner(bob_app, bob, owner_app=alice_app)
     finally:
         try:
             driver.screenshot("teardown-succession-member-bob")
@@ -11089,7 +11504,7 @@ def alice_second_device(request, test_user, nest_instance):
 
 
 @pytest.fixture
-def android_other_device_seat(request, test_user, nest_instance):
+def android_other_device_seat(request):
     """alice's OTHER device on an android run — a tui seat — for a journey that
     swaps roles so the phone is the device the outcome is about (the one that
     adopts a finished export, hears a read, …) and the tui seat does the
@@ -11097,8 +11512,11 @@ def android_other_device_seat(request, test_user, nest_instance):
     for android. Unlike ``alice_second_device`` it is DECLARED, so the hoist
     below builds the tui binary outside the test's own budget, and it is
     launched BEFORE the phone's counterpart acts, not after. Yields ``launch(tag)`` returning ``(seat_app, driver)``
-    on android (``launch(tag, identity=None)``: pass a dedicated actor's dict
-    when the phone is signed in as one), and ``None`` on every other app (whose second device is
+    on android (``launch(tag, identity=None, nest=None)``: pass a dedicated actor's dict
+    when the phone is signed in as one, and a dedicated nest's dict when the phone
+    is signed in on one — ``test_user`` and ``nest_instance`` are resolved only
+    when left out, so a journey on a dedicated nest starts no shared one), and
+    ``None`` on every other app (whose second device is
     ``alice_second_device``, requested after the first device routed mail).
 
     **Declare it in the test's signature, never ``getfixturevalue`` it** — only
@@ -11113,13 +11531,18 @@ def android_other_device_seat(request, test_user, nest_instance):
         return
     live: list = []
 
-    def launch(tag="mail-export-runner", identity=None):
+    def launch(tag="mail-export-runner", identity=None, nest=None):
         # `identity` is the user dict the seat logs in as; a journey on a
         # DEDICATED actor (`dedicated_actor_app`) passes its actor, since the
-        # phone under test is not signed in as the shared `test_user`.
+        # phone under test is not signed in as the shared `test_user`. `nest`
+        # likewise: a journey on a dedicated nest (`atproto_hosted_nest`)
+        # passes it, since the phone is not signed in on `nest_instance`.
+        if identity is None:
+            identity = request.getfixturevalue("test_user")
+        if nest is None:
+            nest = request.getfixturevalue("nest_instance")
         gen = _alice_extra_seat(
-            "tui", request, identity if identity is not None else test_user,
-            nest_instance, screenshot_tag=tag,
+            "tui", request, identity, nest, screenshot_tag=tag,
         )
         seat = next(gen)
         live.append(gen)
@@ -11423,7 +11846,7 @@ def caldav_mailbox_less_attendee_app(request, app, dedicated_caldav_only_nest):
         # to tear down but the page itself (handled below).
         driver = app.driver.open_twin_page()
         node_url = request.getfixturevalue("spa_proxy_for")(nest["url"])
-    elif app_name == "android":
+    elif KIDS_PARENT.get(app_name, app_name) == "android":
         # The session-cached driver: re-pointed, never launched or torn down
         # here (the `_driver_cache` owns its life). The relaunch seam opens the
         # device's reverse to this nest and trusts it — before `set_state`.
@@ -11469,7 +11892,7 @@ def caldav_mailbox_less_attendee_app(request, app, dedicated_caldav_only_nest):
             driver.screenshot("teardown-caldav-mailbox-less-carol")
         except Exception:
             pass
-        if app_name != "android":
+        if KIDS_PARENT.get(app_name, app_name) != "android":
             driver.teardown()
 
 
@@ -11936,6 +12359,13 @@ def folder_share_recipient_app(request, handled_nest):
         yield recipient_app, handled_nest, recipient
 
 
+#: The member apps :func:`cross_nest_folder_seats` seats beside a tui owner,
+#: because the member app cannot be the owner: the owner binds a folder, and
+#: iOS's and android's agents serve no bound folder while web has no agent.
+#: The prebuild hoist's entry for the fixture names the same apps.
+_CROSS_NEST_MEMBER_ONLY_APPS = frozenset({"ios", "android", "web"})
+
+
 @dataclass
 class CrossNestFolderSeats:
     """The two real app seats of a cross-nest shared-folder journey — what
@@ -11960,10 +12390,17 @@ def cross_nest_folder_seats(request, cross_nest_foreign, cross_nest_member_nest)
 
     A composition of the two seat builders every folder-share fixture uses,
     :func:`_folder_share_owner_seat` and :func:`_folder_share_recipient_seat`,
-    never a seat builder of its own. ``request.param`` names the app for both
-    seats; the owner binds a folder, so a new param is an app whose agent serves
-    a bound folder (tui, linux, macOS, windows). Consumers carry the
-    ``real_conversations`` marker, as every folder-share journey does.
+    never a seat builder of its own. ``request.param`` names the MEMBER's app,
+    and the owner's too when that app binds a folder (tui, linux, macOS,
+    windows: the owner binds one, which only an app whose agent serves a bound
+    folder can). A member app that binds none — iOS and android, whose agents
+    serve no bound folder, and web, which has no agent — is seated beside a
+    binding owner instead (``_CROSS_NEST_MEMBER_ONLY_APPS``): the mixed-seat
+    pair, a ``tui`` owner beside that member, so a consumer narrows its columns
+    with an indirect parametrize naming the member, and the prebuild hoist
+    builds the owner's tui (``_CROSS_APP_FIXTURE_APPS``). The fixture's own
+    params stay tui, so a consumer that names no phone runs none. Consumers
+    carry the ``real_conversations`` marker, as every folder-share journey does.
 
     Yields a :class:`CrossNestFolderSeats`.
     """
@@ -11976,9 +12413,15 @@ def cross_nest_folder_seats(request, cross_nest_foreign, cross_nest_member_nest)
         owner_nest, "xnowner" + secrets.token_hex(3),
         domain=owner_nest["authority"], token=True,
     )
-    for owner_app, owner in _folder_share_owner_seat(
-        request.param, owner_nest, request, owner=owner
-    ):
+    if request.param in _CROSS_NEST_MEMBER_ONLY_APPS:
+        # The mixed-seat pair: this member app's agent serves no bound folder
+        # (iOS, android) or it has no agent at all (web).
+        owner_seat = _folder_share_owner_seat("tui", owner_nest, request, owner=owner)
+    else:
+        owner_seat = _folder_share_owner_seat(
+            request.param, owner_nest, request, owner=owner
+        )
+    for owner_app, owner in owner_seat:
         for member_app, member in _folder_share_recipient_seat(
             request.param, member_nest, request,
             handle_prefix="xnmember",
@@ -12874,6 +13317,34 @@ def _ensure_ios_app_built() -> str | None:
     return _memoized_build("ios-app", _build_ios_app)
 
 
+#: The derived-data trees holding Clang modules precompiled from headers the
+#: build itself copies in (`FaunaFFIFFI.h` among them), under `Intermediates.noindex`.
+_EXPLICIT_MODULE_CACHES = ("SwiftExplicitPrecompiledModules", "ExplicitPrecompiledModules")
+
+
+def _drop_explicit_module_caches_on_new_ffi(derived: Path, stamp: Path, fingerprint: str) -> None:
+    """Delete the project build's explicit-module caches when the stamp records
+    another FFI generation than the one staged now.
+
+    A new generation rewrites `FaunaFFIFFI.h`, and xcodebuild reuses the `.pcm`
+    it precompiled from the old one and fails the `FaunaFFISwift` compile with
+    "file … FaunaFFIFFI.h has been modified since the module file … was built"
+    (measured 2026-11-23: a `--store-listing` run staged the store-safe FFI over
+    the generation the File Provider app was last built against). The
+    SDK's own modules (`SDKExplicitPrecompiledModules`) are kept."""
+    try:
+        recorded = stamp.read_text(encoding="utf-8").strip()
+    except OSError:
+        return
+    if recorded == fingerprint:
+        return
+    for name in _EXPLICIT_MODULE_CACHES:
+        cache = derived / "Build" / "Intermediates.noindex" / name
+        if cache.exists():
+            print(f"[prebuild] new FFI generation: dropping {cache}", flush=True)
+            shutil.rmtree(cache, ignore_errors=True)
+
+
 def _build_fp_app(scheme: str, product: str, stamp_name: str, settings: list[str]) -> str:
     """One File Provider suite's `Fauna.xcodeproj` app build; returns the built
     bundle. The same shape as `_build_ios_app` — the shared gate read outside
@@ -12896,6 +13367,7 @@ def _build_fp_app(scheme: str, product: str, stamp_name: str, settings: list[str
     bis = _load_build_if_stale()
     # Read BEFORE the build: the generation the compile is about to link.
     fingerprint = _apple_app_ffi_fingerprint(package_dir)
+    _drop_explicit_module_caches_on_new_ffi(derived, stamp, fingerprint)
     result, instant = bis.run_for_stamp(
         _build_slot_cmd(_repo_root, DISK_GB_XCODE) + [
             "xcodebuild",
@@ -12923,11 +13395,20 @@ def _build_fp_app(scheme: str, product: str, stamp_name: str, settings: list[str
 def _build_ios_fp_app() -> str:
     """The Debug simulator `Fauna-iOS` app (it embeds the File Provider appex),
     ad-hoc signed so the simulator entitlements — the app group and the File
-    Provider testing mode — are carried."""
+    Provider testing mode — are carried.
+
+    In a `--store-listing` run it compiles under the store excisions
+    (`STORE_SAFE_SWIFT_FLAGS`), as the SPM app does: that run stages the
+    store-safe FFI, which has no device-to-device sharing types, so a build
+    without the conditions cannot find them (`FfiCeremonySeat`, measured
+    2026-11-23). The FFI generation is in the stamp, so a switch between the
+    two builds rebuilds."""
+    excisions = (STORE_SAFE_SWIFT_FLAGS,) if _ios_build_variant() == "store-safe" else ()
     return _build_fp_app(
         "Fauna-iOS", "Debug-iphonesimulator/Fauna-iOS.app", ".fauna-ios-fp-app.stamp",
         ["-sdk", "iphonesimulator", "ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO",
-         "CODE_SIGN_IDENTITY=-", "CODE_SIGNING_ALLOWED=YES", "CODE_SIGNING_REQUIRED=NO"],
+         "CODE_SIGN_IDENTITY=-", "CODE_SIGNING_ALLOWED=YES", "CODE_SIGNING_REQUIRED=NO",
+         *excisions],
     )
 
 
@@ -13488,6 +13969,80 @@ def _prewarm_ios_seat(ordinal: int) -> None:
     _get_ios_seat_udid(ordinal, in_test=False)
 
 
+_ios_ipad_udid_cache: str | None = None
+_ios_ipad_setup_done = False
+
+
+def _get_ios_ipad_udid(*, in_test: bool = True) -> str | None:
+    """The iPad lane's device (`IOS_SIM_IPAD_DEVICE_NAME`): a session-scoped
+    ephemeral device of the iPad type — cloned from its own golden device,
+    leased from the drain's park by its device type — booted held like every
+    seat. It is a device of its own, never `_get_ios_setup`'s iPhone, so an
+    `ipad_app` launch tears down no other seat. `None` when this Xcode has no
+    iPad type or the create fails (the fixture skips as an environment
+    absence)."""
+    global _ios_ipad_udid_cache, _ios_ipad_setup_done
+    if _ios_ipad_setup_done:
+        return _ios_ipad_udid_cache
+    _ios_ipad_setup_done = True
+    udid = _create_ephemeral_simulator(
+        golden_wait_s=_IOS_GOLDEN_IN_TEST_WAIT_S if in_test else None,
+        device_name=IOS_SIM_IPAD_DEVICE_NAME)
+    if udid:
+        _boot_simulator_held(udid, in_test=in_test)
+    _ios_ipad_udid_cache = udid
+    return udid
+
+
+_ios_device_seat_cache: dict[str, str | None] = {}
+
+
+def _get_ios_device_seat(device_name: str, *, in_test: bool = True) -> str | None:
+    """A session-scoped seat of the device type `device_name` — made from its
+    golden device and booted held, as the iPad lane's is (`_get_ios_ipad_udid`),
+    normally by the warm pass (`_prewarm_ios_device_seat`), so the fixture's
+    call is a cache hit. The store-listing screenshots take one per display
+    class (`store_listing_ios_app`); `None` when this Xcode has no such type or
+    the create fails."""
+    if device_name not in _ios_device_seat_cache:
+        udid = _create_ephemeral_simulator(
+            golden_wait_s=_IOS_GOLDEN_IN_TEST_WAIT_S if in_test else None,
+            device_name=device_name)
+        if udid:
+            _boot_simulator_held(udid, in_test=in_test)
+        _ios_device_seat_cache[device_name] = udid
+    return _ios_device_seat_cache[device_name]
+
+
+def _prewarm_ios_device_seat(device_name: str) -> None:
+    """The warm pass's job for a store-listing display class's device: its
+    golden device made once per pin and a clone booted held before the lane,
+    with no bound on the wait. Made inside the test, the golden's first boot
+    waited for its `sim_boot` grant on the test's 900 s clock and lost it on a
+    loaded box (2026-11-23)."""
+    _get_ios_device_seat(device_name, in_test=False)
+
+
+def _store_listing_device_names(session) -> list[str]:
+    """The device types the selected `store_listing_ios_app` items run on, in
+    item order, each once: the `display_class` parameter's `device_name`."""
+    names: list[str] = []
+    for item in session.items:
+        if "store_listing_ios_app" not in _real_fixture_closure(item):
+            continue
+        cls = getattr(item, "callspec", None) and item.callspec.params.get("display_class")
+        name = getattr(cls, "device_name", None)
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _prewarm_ios_ipad_seat() -> None:
+    """The warm pass's job for the iPad lane: its device made and booted
+    before the lane, when an item asks for `ipad_app`."""
+    _get_ios_ipad_udid(in_test=False)
+
+
 #: The device type the File Provider suites' `fp_device` runs on — a device
 #: `simctl create`d fresh for each test (its domain registration, enablement
 #: and replica are the test's own state, so no two tests share one).
@@ -13600,7 +14155,7 @@ def _restore_full_apple_ffi() -> None:
     # The same recipe `app[ios]` (or `app[ios-kids]`) took — another shape would
     # rebuild here.
     _build_via_just(
-        "apple-ffi-kids-test-sim" if _ios_kids_run() else "apple-ffi-test-sim",
+        _ios_ffi_recipe(),
         "restoring the full FaunaFFI.xcframework",
     )
 
@@ -13658,12 +14213,18 @@ def _build_app_via_just(app_name: str) -> None:
         # carry. `just apple-ffi` is the PRODUCTION flavor and would not link
         # (testing.md § convention 15). The `-sim` slice set: the app is built
         # for the iOS Simulator, so the device slice would link nowhere.
-        "ios": "apple-ffi-test-sim",
+        # A `--store-listing` run's store-safe build takes its own flavor
+        # (`_ios_ffi_recipe`).
+        "ios": _ios_ffi_recipe() if not _ios_kids_run() else "apple-ffi-test-sim",
         # The kids column's (feature-catalog.md § Cell semantics): the kids
         # flavor plus the seams, the same `sim` slices. `_build_ios_app` then
         # compiles the app under the kids conditions over it.
         "ios-kids": "apple-ffi-kids-test-sim",
-        "android": "android-debug",
+        "android": _android_recipe("android"),
+        # The kids column's (feature-catalog.md § Cell semantics): the drivable
+        # `kidsDebug` build over the kids flavor plus the seams
+        # (`android-ffi-kids-test`), its bridge APK beside it.
+        "android-kids": "android-kids-debug",
         "tui": "tui-debug",
     }
     recipe = recipes.get(app_name)
@@ -13706,6 +14267,14 @@ def _strip_drain_pipes_tag(line: str) -> str:
     return line
 
 
+#: A `build` acquire the slot tool REFUSED (`scripts/build-slot.py`'s
+#: `REFUSE_EXIT_CODE` and the text every `SlotRefusedError` of a `build` acquire
+#: carries — refuse mode under a held lane, or the preflight's plan probe):
+#: deterministic for as long as the caller's refusal is set, so never retried.
+_SLOT_REFUSED_EXIT = 75
+_SLOT_REFUSED_PHRASE = "refused a 'build' slot"
+
+
 def _build_via_just(recipe: str, what: str) -> None:
     """Run `just <recipe>`, streaming its output, and raise with a bounded tail
     on failure. `what` names the caller's intent for the error message.
@@ -13731,8 +14300,23 @@ def _build_via_just(recipe: str, what: str) -> None:
     the first ruling correctly flagged. Every other failure, including the
     actual 2026-07-29 signature, is retried once; a genuine compile error
     fails the same way both times and still raises, with both attempts'
-    tails quoted so they can be compared.
+    tails quoted so they can be compared. A `build` acquire the slot REFUSED
+    (`_SLOT_REFUSED_EXIT` with `_SLOT_REFUSED_PHRASE`) is not retried either:
+    the refusal holds for the caller's whole refuse mode or plan probe.
+
+    A hosted runner's run builds nothing (`windows_installer.HANDOVER_ENV`): it
+    has no `just` and no toolchain, and every input it reads was built on Windows
+    and handed over. A build reaching this line there is one the hand-over did
+    not cover, so it fails naming the recipe, never a bare "just: not found".
     """
+    from helpers import windows_installer as _windows_installer
+
+    if _windows_installer.handover_dir():
+        raise RuntimeError(
+            f"{what}: a hosted run builds nothing, and `just {recipe}` reached the "
+            f"build anyway — the hand-over ({_windows_installer.HANDOVER_ENV}) does not "
+            f"carry what this run needs (the hosted witness builds and packs it on Windows)"
+        )
     # Announce WHAT is being built before building it. Without this line a
     # warm build is textually invisible, so a log reader cannot tell
     # "the build gate ran and had nothing to do" from "the gate never
@@ -13774,6 +14358,7 @@ def _build_via_just(recipe: str, what: str) -> None:
 
     failed_attempts = []
     skip_reason = None
+    skip_note = ""
     for attempt in (1, 2):
         label = "" if attempt == 1 else " (retry)"
         print(f"[build] {what} -> just {recipe}{label}", flush=True)
@@ -13833,6 +14418,28 @@ def _build_via_just(recipe: str, what: str) -> None:
                     "the failure was a build-slot WAIT timeout, not a compile "
                     "break — retrying would only queue another long wait"
                 )
+                skip_note = (
+                    "transient build-slot contention is unlikely here — this was a "
+                    "WAIT timeout, so check who is holding both machine-wide build "
+                    "slots."
+                )
+            # A REFUSED acquire is not contention either: refuse mode (a held
+            # e2e lane) or the preflight's plan probe refuses every `build`
+            # acquire for as long as it is set, so the retry is refused on the
+            # spot and only doubles the recipe's wall — every stale job of a
+            # `--plan` run twice, measured on Windows 2026-11-16. The slot tool
+            # exits `REFUSE_EXIT_CODE` with its `SlotRefusedError` text.
+            elif rc == _SLOT_REFUSED_EXIT and any(_SLOT_REFUSED_PHRASE in line for line in recent):
+                skip_reason = (
+                    "the build slot REFUSED the acquire (refuse mode or the "
+                    "preflight's plan probe) — the retry would be refused the "
+                    "same way; nothing was built"
+                )
+                skip_note = (
+                    "this is no break: the caller asked the slot to refuse a "
+                    "compile, and the recipe would have compiled."
+                )
+            if skip_reason:
                 print(
                     f"[build] {what} FAILED (exit {rc}) — {skip_reason}, so "
                     f"NOT retrying",
@@ -13874,11 +14481,7 @@ def _build_via_just(recipe: str, what: str) -> None:
         )
     if skip_reason:
         summary = f"{what} failed and was NOT retried: {skip_reason}.\n"
-        repro_note = (
-            f"transient build-slot contention is unlikely here — this was a "
-            f"WAIT timeout, so check who is holding both machine-wide build "
-            f"slots."
-        )
+        repro_note = skip_note
     else:
         summary = f"{what} failed on BOTH the original attempt and the retry.\n"
         repro_note = (
@@ -14470,10 +15073,12 @@ def _apply_acme_pebble_env(env: dict, request) -> None:
     the `test-hooks` nest's own launch environment (`_nest_launch_seed_env`),
     whose relayed probe and challenge mirror read it.
 
-    **A box with no docker seeds nothing** and keeps production's constant: this
-    runs at every launch of the selection, marked test or not, so asking for the
-    stack here would fail each of them. The marked tests themselves skip before
-    any fixture (`_skip_acme_pebble_without_docker`).
+    **A harness that cannot reach the shared venue seeds nothing** and keeps
+    production's constant (`e2e-gated-seeds.md` § The ACME directory seed →
+    *The shared venue*, decision 7): this runs at every launch of the selection,
+    marked test or not, so asking for the stack here would fail each of them.
+    The marked tests themselves skip, or on the Linux dev VM fail, before any fixture
+    (`_skip_acme_pebble_without_venue`).
     """
     seed = _acme_pebble_seed(request)
     if seed:
@@ -14481,14 +15086,14 @@ def _apply_acme_pebble_env(env: dict, request) -> None:
 
 
 def _acme_pebble_seed(request) -> dict:
-    """The pebble stack's seed when this session selects an `acme_pebble`-marked
-    test on a box with docker, else ``{}`` — the one gate both readings share
+    """The shared venue's seed when this session selects an `acme_pebble`-marked
+    test and the venue answers, else ``{}`` — the one gate both readings share
     (the app's launch environment and the nest's)."""
     from helpers import acme_pebble
 
     if not any(item.get_closest_marker("acme_pebble") for item in request.session.items):
         return {}
-    if not acme_pebble.docker_usable():
+    if not acme_pebble.venue_ready()[0]:
         return {}
     return request.getfixturevalue("acme_pebble").env()
 
@@ -14521,27 +15126,46 @@ def _nest_launch_seed_env(request) -> dict:
     The session nest and every other dedicated nest name none, so their check
     never runs and no request reaches a release host."""
     seed = _acme_pebble_seed(request)
-    return {k: seed[k] for k in _NEST_LAUNCH_SEED_KEYS if seed.get(k)}
+    out = {k: seed[k] for k in _NEST_LAUNCH_SEED_KEYS if seed.get(k)}
+    # The nest's name-server reading is loopback-only (it panics on anything
+    # else) and serves web alone, which runs on the Linux dev VM with the venue's
+    # loopback reach. A private-address seed — every macOS/Windows run, and the
+    # `--acme-venue-reach private` proof on Linux — is the native apps' alone:
+    # handed to a nest it would end every nest of the run at startup
+    # (`e2e-gated-seeds.md` § The ACME directory seed → *The shared venue*).
+    ns = out.get("FAUNA_E2E_ACME_NAMESERVER")
+    if ns and ns.rsplit(":", 1)[0] != "127.0.0.1":
+        del out["FAUNA_E2E_ACME_NAMESERVER"]
+    return out
 
 
-def _skip_acme_pebble_without_docker(item) -> None:
-    """An `acme_pebble`-marked test on a box with no docker is an environment
-    skip, taken in `pytest_runtest_setup` so it costs no app launch."""
+def _skip_acme_pebble_without_venue(item) -> None:
+    """An `acme_pebble`-marked test whose harness cannot reach the shared venue,
+    decided in `pytest_runtest_setup` so it costs no app launch (`e2e-gated-seeds.md`
+    § The ACME directory seed → *The shared venue*, decision 7): on the Linux dev VM, the
+    venue's own machine, a venue still down after `venue_ready`'s ensure is a
+    FAILURE — the box that should hold it does not; on the macOS and Windows VMs it is an
+    environment skip naming the venue."""
     from helpers import acme_pebble
     from helpers.app_surface import skip_environment
 
-    if item.get_closest_marker("acme_pebble") and not acme_pebble.docker_usable():
-        skip_environment(
-            "the acme_pebble stack needs docker, which this box does not have"
-        )
+    if not item.get_closest_marker("acme_pebble"):
+        return
+    ok, why = acme_pebble.venue_ready()
+    if ok:
+        return
+    if acme_pebble.host_os() == acme_pebble.VENUE_OS:
+        pytest.fail(why, pytrace=False)
+    skip_environment(why)
 
 
 @pytest.fixture(scope="session")
 def acme_pebble():
-    """The pebble ACME CA + fake name server stack (`helpers/acme_pebble.py`),
-    for the session. Requested by `_apply_acme_pebble_env` when a selected test
-    carries the `acme_pebble` marker, and by that test to publish the challenge
-    TXT the admin would paste."""
+    """The shared venue's pebble ACME CA + fake name server
+    (`helpers/acme_pebble.py`), as this session sees it: reached, its authority
+    read. Requested by `_apply_acme_pebble_env` when a selected test carries the
+    `acme_pebble` marker, and by that test to publish the challenge TXT the
+    admin would paste. Its teardown leaves the venue standing."""
     from helpers.acme_pebble import AcmePebble
 
     stack = AcmePebble().start()
@@ -14867,7 +15491,10 @@ PLACE_ACCEPTS_HELD_LINE = "place does not accept remote changes;"
 
 def _apply_place_accepts_log_env(env: dict) -> None:
     """Turn on the engine's held-pass line in the direct-spawned agent, which
-    inherits this env. `local-folder-sync` outcome 15's journey counts it: a
+    inherits this env (windows' detached agent too: the spawner passes the
+    app's env down). Every app branch that runs the hold journey calls this; a
+    branch that forgets reds the journey with the hold in force, since the line
+    is debug on its own target. `local-folder-sync` outcome 15's journey counts it: a
     pass that declined AFTER the held files reached the nest is the
     state-defined moment at which "this device stopped receiving them" can be
     asserted (convention 14), with no wall clock. One line per declined pass,
@@ -15193,8 +15820,17 @@ def _macos_spawns_a_real_sync_agent(items) -> bool:
     """Whether a run's macos launches spawn a real agent — the session-wide
     `real_sync_agent` posture `_apply_real_sync_agent_env` turns on — so the
     prebuild builds `macos_sync_agent_binary`, which the launch reaches only
-    through `request.getfixturevalue` and no item's closure names."""
-    return any(item.get_closest_marker("real_sync_agent") for item in items)
+    through `request.getfixturevalue` and no item's closure names.
+
+    A seat that pins its own agent (`sync_seats.pin_macos_seat_sync_agent`, or a
+    test reaching `macos_sync_agent_binary` itself) spawns one the same invisible
+    way, with no marker: its module source names the one or the other."""
+    return any(
+        item.get_closest_marker("real_sync_agent")
+        or _item_module_names(item, "pin_macos_seat_sync_agent")
+        or _item_module_names(item, "macos_sync_agent_binary")
+        for item in items
+    )
 
 
 @pytest.fixture(scope="session")
@@ -15499,6 +16135,12 @@ def _build_app_config(app_name: str, nest_instance: dict, request) -> dict:
         _apply_release_feed_env(env, request)
         _apply_acme_pebble_env(env, request)
         _apply_apple_opener_env(env, request)
+        # The share plane's knobs — iOS runs the plane through the FFI host in
+        # the app (the File Provider extension is its state writer), like
+        # macOS. Missing here until 2026-11-15, so an iOS member pumped at the
+        # production 60 s cadence and its kept log carried no share-pump debug
+        # line: the iOS cap journey's empty pass could not name its `since`.
+        _apply_share_plane_env(env, app_name)
         node = getattr(request, "node", None)
         if node is not None and node.get_closest_marker("ios_file_provider_app"):
             # The seat installs the appex-embedding app (`_ios_seat_app_path`),
@@ -15734,6 +16376,14 @@ def _build_app_config(app_name: str, nest_instance: dict, request) -> dict:
             # The share plane's knobs — windows runs the plane through the FFI
             # host, like macOS (see the macOS branch for what their absence cost).
             _apply_share_plane_env(env, app_name)
+            # The engine's held-pass line. The detached agent inherits this env
+            # (`WindowsDetachedSpawner` hands the app's own down), so the line
+            # lands in the agent's log, where outcome 15's journey counts it.
+            # Missing here until 2026-11-16: the windows arm of
+            # `test_folder_place_accepts_hold.py` went red with the hold in
+            # force, because a debug line on a target nothing enabled reads
+            # exactly like a seat that never declined.
+            _apply_place_accepts_log_env(env)
             # The actuation gate (convention 11 one layer down), same two flags as
             # apple, linux and tui. Refusal is windows' DEFAULT since 2026-09-14
             # (`flaui-bridge/ActuationGate.cs::
@@ -15817,8 +16467,8 @@ def _build_app_config(app_name: str, nest_instance: dict, request) -> dict:
             _apply_release_feed_env(config["environment"], request)
             _apply_acme_pebble_env(config["environment"], request)
             _apply_drafts_autosave_window_env(config["environment"], request)
-        elif app_name == "android":
-            config["app_path"] = str(_repo_root / APP_PATHS["android"])
+        elif KIDS_PARENT.get(app_name, app_name) == "android":
+            config["app_path"] = str(_repo_root / _android_apk_path(app_name))
             # The bridge APK and the run's device (`--device-serial` /
             # `E2E_DEVICE_SERIAL`), from the one home the launch harness reads
             # too (`helpers/android_device.run_launch_facts`). The driver has
@@ -15826,7 +16476,8 @@ def _build_app_config(app_name: str, nest_instance: dict, request) -> dict:
             # one attached device".
             from helpers import android_device
 
-            config.update(android_device.run_launch_facts(_repo_root))
+            config.update(android_device.run_launch_facts(
+                _repo_root, app_name, store_listing=_android_store_listing_run()))
             # Real-conversations launch gate (the `real_conversations` marker):
             # forwarded over the bridge's /session POST as an
             # FAUNA_E2E_REAL_CONVERSATIONS intent extra -- android's twin of the
@@ -15866,14 +16517,13 @@ def _build_app_config(app_name: str, nest_instance: dict, request) -> dict:
             # multi-nest run that are known at launch time. A nest started after
             # the app launched takes `AndroidBridgeDriver.ensure_reverse`.
             # Pebble's ACME directory rides the same list: the app's order
-            # reaches it only as the device's own loopback, and in a venue run
-            # its port is a free port like a nest's
-            # (`helpers/acme_pebble.free_directory_port`). The seed's fake name
-            # server rides it too: it is published to loopback on a free port
-            # of its own (`free_name_server_port`), and the propagation probe's
-            # TCP retry is what crosses the TCP-only reverse
-            # (`e2e-automation-surface-gating.md` § The ACME directory seed →
-            # *The name server's reach*).
+            # reaches it only as the device's own loopback, and its port is the
+            # shared venue's fixed directory port on the Linux dev VM's loopback
+            # (`helpers/acme_pebble.VENUE_DIRECTORY_PORT`). The seed's fake name
+            # server rides it too, on the venue's fixed name-server port, and
+            # the propagation probe's TCP retry is what crosses the TCP-only
+            # reverse (`e2e-gated-seeds.md` § The ACME directory seed → *The
+            # name server's reach*, *The shared venue*).
             from helpers.acme_pebble import directory_port, name_server_port
 
             # The mail-import seeds ride it too: the Microsoft authority and the
@@ -16299,6 +16949,9 @@ def pytest_runtest_teardown(item, nextitem):
     if driver is not None:
         _post_frame_invariant_probe(driver, item)
         _record_foreground_takes(driver, item)
+        from helpers import frame_ledger
+
+        frame_ledger.write(item, driver, Path(__file__).parent)
     nest = funcargs.get("nest_instance")
     yield
     # After the finalizers: a discarded driver's retirement (convention 10) has
@@ -16410,6 +17063,78 @@ def logged_in_app(request, app, nest_instance, test_user):
     """
     _login_app_as(app, request, nest_instance, test_user)
     return app
+
+
+@pytest.fixture
+def ipad_app(request, app, nest_instance, test_user):
+    """The iPad lane: a logged-in ios app on an iPad simulator
+    (`IOS_SIM_IPAD_DEVICE_NAME`, `_get_ios_ipad_udid`), whose window reads
+    medium and wider (`docs/goal/ui/README.md` § Navigation model) — where
+    every other ios fixture drives an iPhone, compact at every orientation.
+
+    An ios-only fixture (the test carries `pytest.mark.ios`): it takes `app`
+    for the session's ios setup — the app build and the iPhone seat, which it
+    leaves untouched — and launches a driver of its own on the iPad device,
+    quit at teardown. The launch config is the standard one
+    (`_build_app_config`) with the device swapped, so every env knob the
+    iPhone seat carries rides along."""
+    from helpers.app_surface import skip_environment
+
+    if not app.driver.is_ios():
+        pytest.fail("ipad_app is an ios fixture: mark the test pytest.mark.ios")
+    udid = _get_ios_ipad_udid()
+    if udid is None:
+        skip_environment(
+            f"ios: no {IOS_SIM_IPAD_DEVICE_NAME} simulator could be made on this box "
+            "(`xcrun simctl list devicetypes` shows what this Xcode offers)"
+        )
+    config = _build_app_config("ios", nest_instance, request)
+    config["udid"] = udid
+    config["device_name"] = IOS_SIM_IPAD_DEVICE_NAME
+    driver = create_driver("ios")
+    driver.launch(config)
+    try:
+        layer = ActionLayer(driver)
+        _login_app_as(layer, request, nest_instance, test_user)
+        yield layer
+    finally:
+        try:
+            driver.screenshot(f"post-test-ipad-{request.node.name}")
+        except Exception:
+            pass
+        driver.teardown()
+
+
+@pytest.fixture
+def store_listing_ios_app(request, app, nest_instance, test_user):
+    """A logged-in ios app on the device of one App Store display class — the
+    `display_class` is a `helpers.store_listing.DisplayClass`. The `ipad_app` shape: it takes `app`
+    for the session's ios setup (in a `--store-listing` run, the store-safe
+    build, `_ios_build_variant`), leaves the iPhone seat untouched, and launches
+    a driver of its own on the class's device, quit at teardown. The test
+    names the class as its `display_class` parameter."""
+    from helpers.app_surface import skip_environment
+
+    display_class = request.getfixturevalue("display_class")
+    if not app.driver.is_ios():
+        pytest.fail("store_listing_ios_app is an ios fixture: mark the test pytest.mark.ios")
+    udid = _get_ios_device_seat(display_class.device_name)
+    if udid is None:
+        skip_environment(
+            f"ios: no {display_class.device_name} simulator could be made on this box "
+            "(`xcrun simctl list devicetypes` shows what this Xcode offers)"
+        )
+    config = _build_app_config("ios", nest_instance, request)
+    config["udid"] = udid
+    config["device_name"] = display_class.device_name
+    driver = create_driver("ios")
+    driver.launch(config)
+    try:
+        layer = ActionLayer(driver)
+        _login_app_as(layer, request, nest_instance, test_user)
+        yield layer
+    finally:
+        driver.teardown()
 
 
 def _kept_login_holds(driver, nest_instance, user) -> bool:
@@ -17310,8 +18035,19 @@ def _login_app_as(app, request, nest_instance, user, spa_url_fixture="spa_url",
             # Read before the assert, never inside its message: the message is
             # built only on failure, but a reader fault must not replace it.
             launch_lines = launch_log_lines(app)
+            # What the app itself says about the switch: its own refusal line
+            # (convention 11 puts a declined patch there) and how many
+            # teardowns it has initiated — an unmoved count is a patch that
+            # never reached the switch, a moved one a read of a stale frame.
+            try:
+                switch_state = (
+                    f"error-message={app.driver.get_text('error-message')!r}, "
+                    f"session_generation={app.driver.get_state('session_generation')!r}"
+                )
+            except Exception as exc:
+                switch_state = f"<unreadable: {type(exc).__name__}: {exc}>"
         else:
-            launch_lines = ""
+            launch_lines = switch_state = ""
         assert expected.lower() in seen.lower(), (
             f"the login as the dedicated actor never reached the LIVE session: "
             f"account-actor-id={seen!r}, expected {expected!r}. The app is still "
@@ -17321,8 +18057,8 @@ def _login_app_as(app, request, nest_instance, user, spa_url_fixture="spa_url",
             f"(e2e-conventions.md convention 11). "
             f"An EMPTY id means the page shows no live identity at all (a boot "
             f"that came up signed out, or one never connected), not one still "
-            f"running as the previous actor; the page's launch log says:"
-            f"{launch_lines}"
+            f"running as the previous actor. The app reports {switch_state}; "
+            f"the page's launch log says:{launch_lines}"
         )
         # Restore the landing the session patch asked for; the barrier above
         # left the app on a Settings sub-page.
@@ -17582,7 +18318,7 @@ def empty_media_app(request, app, nest_instance):
 
     Dedicated (NOT the shared session ``test_user``) because such a test
     **creates a folder**, and the shared user's emptiness is load-bearing for
-    ``test_media_upload_no_set_error`` — mutating it would make that test's
+    ``test_media_first_upload_makes_the_first_folder`` — mutating it would make that test's
     verdict depend on execution order."""
     user = _make_user(nest_instance)
     _login_app_as(app, request, nest_instance, user, verify_live_actor=True)
@@ -17948,7 +18684,7 @@ def ios_setup():
     _ensure_app_built(ios_app)
     setup = _get_ios_setup()
     if setup is None:
-        recipe = "apple-ffi-kids-test-sim" if ios_app == "ios-kids" else "apple-ffi-test-sim"
+        recipe = _ios_ffi_recipe()
         skip_environment(
             f"{ios_app}: the iOS simulator/app is not on this box — "
             f"run 'just {recipe}' first"
@@ -18006,16 +18742,27 @@ def android_app_path():
     step can provide."""
     from helpers.app_surface import skip_environment
 
-    path = _repo_root / APP_PATHS["android"]
+    # `--app android-kids`: the drivable kids build (`_android_app`).
+    app = _android_app()
+    path = _repo_root / _android_apk_path(app)
     if not path.exists():
+        recipe = _android_recipe(app)
         skip_environment(
-            "android: the Android debug APK is not on this box — "
-            "run 'just android-debug' first"
+            f"{app}: the Android debug APK is not on this box — "
+            f"run 'just {recipe}' first"
         )
     return str(path)
 
 
 def pytest_addoption(parser):
+    parser.addoption("--acme-venue-reach", action="store", default=None,
+                     choices=("loopback", "private"),
+                     help="Which address of the shared ACME venue (on the Linux dev VM) the harness seeds "
+                          "for an acme_pebble-marked walk: `loopback` (the default on Linux) "
+                          "or `private`, the venue VM's address on the VMs' private network (the "
+                          "default on macOS and Windows). Verifier wiring, not a product knob "
+                          "(e2e-gated-seeds.md § The ACME directory seed → *The shared "
+                          "venue*).")
     parser.addoption("--app", action="store", default=None,
                      help="Comma-separated list of apps to test (e.g. --app ios,web). "
                           "When set, deselects tests that don't exercise the chosen app(s). "
@@ -18235,6 +18982,10 @@ def pytest_addoption(parser):
                           "whose ONLY other bound is the armed gate's own — a measuring "
                           "run launched on its own once held the one-wide e2e_other lane "
                           "for 13 h. Off by default: the inner loop names its tests.")
+    # The run record and --resume: the whole run in legs (helpers/run_record.py;
+    # merge-gate-check-win.md § Merge-gate check (win), gate 10).
+    from helpers import run_record as _run_record
+    _run_record.add_options(parser)
     parser.addoption("--feature", action="append", default=[], metavar="SLUG",
                      help="Select only tests carrying @pytest.mark.feature(SLUG). "
                           "Repeatable; combines with --app and --nest, which is the "
@@ -18255,6 +19006,22 @@ def pytest_addoption(parser):
                           "candidate preconditions itself — clean tree, HEAD equal to "
                           "the image's FAUNA_BUILD_COMMIT, a registry digest — so the "
                           "recipe is the convenient door and this is the gate.")
+    parser.addoption("--candidate-reading", action="store_true", default=False,
+                     help="The candidate READING (release-table.md § Release-candidate "
+                          "run, part (a)): stamp this run's ledger lines "
+                          "`<version>+reading.<short commit> docker` and write no "
+                          "release-table row. Honoured only after the plugin re-verifies "
+                          "the same preconditions as --release-candidate — clean tree, "
+                          "HEAD equal to the image's FAUNA_BUILD_COMMIT, a registry "
+                          "digest — and never beside it. Takes the release-candidate "
+                          "lane, as the candidate run does.")
+    parser.addoption("--digest-set", action="store_true", default=False,
+                     help="The candidate run's DIGEST SET (release-table.md § "
+                          "Release-candidate run, part (b)), beside --release-candidate: "
+                          "select only the tests marked `release_digest` or "
+                          "`release_gate`, refuse unless a green candidate reading of "
+                          "HEAD is on record, and mark the release row as a digest-set "
+                          "run carrying that reading — what `just release-tag` reads.")
     parser.addoption("--long-run", action="store", default=None, metavar="WHY",
                      help="The warrant for a LONG run — one selecting at least "
                           "build-slot.py's LONG_LANE_MIN_HEAVY_TESTS tier_2/3/4 tests. "
@@ -18320,15 +19087,33 @@ def pytest_configure(config):
     """
     take_elevated_temproot(config)
     from helpers import app_deaths, app_surface, nest_mode as nest_mode_mod, nest_surface
+    from helpers import run_record
+
+    run_record.configure(config)
+    from helpers import process_sched_state
 
     _install_proof_hook(config)
+    # A test that changes this process's priority fails at that test, and on Windows
+    # the process is put back (`helpers/process_sched_state.py`; testing.md § The
+    # four-tier taxonomy, tier_1).
+    if not config.pluginmanager.has_plugin(process_sched_state.PLUGIN_NAME):
+        config.pluginmanager.register(process_sched_state, process_sched_state.PLUGIN_NAME)
     # Convention 6's close rider: an app a driver's close found already dead of a
     # crash fails the phase that found it (`helpers/app_deaths.py` says why a
     # registry and phase wrappers, not a raise at the close).
     if not config.pluginmanager.has_plugin(app_deaths.PLUGIN_NAME):
         config.pluginmanager.register(app_deaths, app_deaths.PLUGIN_NAME)
+    # A refused collection must reach the user as itself (`_COLLECTION_REFUSED`).
+    if not config.pluginmanager.has_plugin(_COLLECTION_REFUSAL_PLUGIN):
+        config.pluginmanager.register(_CollectionRefusalNote(), _COLLECTION_REFUSAL_PLUGIN)
     app_surface.set_strict_app(bool(config.getoption("strict_app")))
     nest_surface.set_strict_nest(bool(config.getoption("strict_nest")))
+    # The shared ACME venue's reach (`helpers/acme_pebble.py`): derived from
+    # the machine unless the run names one — the hook-less call sites
+    # (`_acme_pebble_seed`, the skip) read it from the module.
+    from helpers import acme_pebble as _acme_pebble_mod
+
+    _acme_pebble_mod.set_reach_override(config.getoption("acme_venue_reach"))
     # The artifact mode is read by `_build_app_via_just` and
     # `_build_app_config`, neither of which is handed the pytest `config`
     # (the first takes only a client name; the second is memoized behind the
@@ -18872,7 +19657,7 @@ def pytest_runtest_setup(item):
     # recorded as nothing.
     _apply_host_platform_markers(item)
     _apply_surface_markers(item, param_apps)
-    _skip_acme_pebble_without_docker(item)
+    _skip_acme_pebble_without_venue(item)
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -18950,7 +19735,7 @@ def _pass_hold_mark(report) -> bool:
         return False
     if marks.is_marked(report.nodeid):
         return True
-    if not report.failed:
+    if report.outcome != "failed":
         return False
     from helpers import last_green, pass_hold
 
@@ -19170,6 +19955,13 @@ def _write_feature_ledger(session):
     # that ran no test (a collection refusal, exit 4) is no run at all, and the record
     # carries the publish-gate entries its SHAs need — both decided in
     # `release_gate.record_candidate`, the one home of the candidate's record.
+    if _feature_run.get("reading"):
+        # A candidate reading is no release record: the release gate's `reading`
+        # verb grades the stamped records (release-table.md § Release-candidate
+        # run, part (a)).
+        print("release table: not written — a candidate reading records its cells only; "
+              "the release gate's `reading` verb grades them")
+        return
     if not _feature_run.get("candidate"):
         return
     try:
@@ -19193,7 +19985,8 @@ def _write_feature_ledger(session):
             commit=_feature_run.get("version_commit") or _feature_run["commit"],
             image_digest=_feature_run["image_digest"], image=_feature_run.get("image"),
             public_commit=_feature_run.get("public_commit"),
-            tests_run=len(_baseline_results), correction=correction)
+            tests_run=len(_baseline_results), correction=correction,
+            digest_set=bool(_feature_run.get("digest_set")))
     except (OSError, ValueError, StopIteration, ImportError, json.JSONDecodeError) as exc:
         print(f"\nrelease table: NOT written ({type(exc).__name__}: {exc}) — "
               f"`just release-tag` will refuse until this run is recorded")
@@ -19520,7 +20313,9 @@ _WARM_KEPT_MEMO_KEYS = frozenset({"ios-setup"})
 #: accumulates in `_PREBUILD_SETUP_S`; `_timed_prebuild` reads the hold's
 #: delta, so the warm pass's share is never charged to the hold.
 _SESSION_SETUP_BUILDERS = frozenset({
-    "_get_ios_setup", "_prewarm_ios_seat", "_prewarm_ios_fp_seat", "_recheck_ios_simulators",
+    "_get_ios_setup", "_prewarm_ios_seat", "_prewarm_ios_fp_seat", "_prewarm_ios_ipad_seat",
+    "_prewarm_ios_device_seat",
+    "_recheck_ios_simulators",
 })
 
 #: The session-setup jobs that CREATE AND BOOT a simulator (every seat kind).
@@ -19534,7 +20329,10 @@ _SESSION_SETUP_BUILDERS = frozenset({
 #: verify drain the park outlives the process (`helpers/sim_park.py`): the
 #: shard's seat jobs lease what an earlier request's process handed back,
 #: booted, and boot only what the park lacks.
-_SEAT_BOOT_BUILDERS = frozenset({"_get_ios_setup", "_prewarm_ios_seat", "_prewarm_ios_fp_seat"})
+_SEAT_BOOT_BUILDERS = frozenset({
+    "_get_ios_setup", "_prewarm_ios_seat", "_prewarm_ios_fp_seat", "_prewarm_ios_ipad_seat",
+    "_prewarm_ios_device_seat",
+})
 
 #: Wall seconds spent in `_SESSION_SETUP_BUILDERS` jobs by this process, summed
 #: over every `_prebuild_binaries` pass (read as a delta by `_timed_prebuild`).
@@ -19621,6 +20419,27 @@ PLAN_ONLY_ENV = "FAUNA_E2E_PLAN_ONLY"
 #: The prefix of every plan header line — what a grade greps for.
 PLAN_PREFIX = "[e2e-plan]"
 
+#: Set by `just e2e-host-check` (e2e-warm-pass.md § The host check): after
+#: collection, the prebuild job list is read against this host's runnable
+#: builders (`helpers/prebuild_hosts.py`) and the run exits 0 or 1 — no
+#: freshness probe, nothing built, no slot or lane named. Internal wiring
+#: between the recipe and this hook, never a knob a person sets.
+HOST_CHECK_ENV = "FAUNA_E2E_HOST_CHECK"
+
+
+def _host_check(session) -> None:
+    """The host check's verdict over the collected run: one `[e2e-host]` line per
+    job this host cannot run, then a GREEN/RED line, then the exit."""
+    from helpers import prebuild_hosts
+
+    jobs = _web_spa_jobs(session) + _prebuild_jobs(session)
+    rc, lines = prebuild_hosts.report(jobs)
+    print(f"{prebuild_hosts.PREFIX} run: {len(session.items)} item(s), "
+          f"{len(jobs)} prebuild job(s)", flush=True)
+    for line in lines:
+        print(line, flush=True)
+    pytest.exit(lines[-1], returncode=rc)
+
 #: The phase line (e2e-conventions.md point 9 → *A run names its phase while it
 #: runs*): `[e2e-phase] <phase> — <detail> @<ISO local time>`, one per boundary,
 #: `<phase>` from the fixed vocabulary — `collect`, `warm pass`, `prebuild`,
@@ -19703,13 +20522,15 @@ def _prewarm_prebuilds(session) -> list:
         flush=True,
     )
     started = time.time()
+    web_rebuilt = False
     try:
-        _prebuild_web_spa(session)
+        web_rebuilt = _noting_rebuilds("web SPA", lambda: _prebuild_web_spa(session))
     except Exception as exc:
         print(f"[prebuild] warm pass: web SPA build FAILED ({exc}); retried in the hold", flush=True)
         failed.append(f"web SPA: {exc}")
-    _prebuild_binaries(session, prewarm=True)
+    ran, rebuilt = _prebuild_binaries(session, prewarm=True) or (0, 0)
     _print_kache_report(started)
+    print(_warm_pass_wall_line(time.time() - started, ran + 1, rebuilt + web_rebuilt), flush=True)
     for key, (kind, value) in list(_BINARY_BUILD_MEMO.items()):
         if kind == "ok":
             if key not in _WARM_KEPT_MEMO_KEYS:
@@ -19759,11 +20580,18 @@ def _plan_probe_job(mod, builder: str, args) -> str:
     """One prebuild job's state, from its own freshness gate: the builder runs
     with every `build` acquire refused (`PLAN_PROBE_ENV`), so a warm job returns
     after its stamp read and a stale one is refused at the slot, naming the
-    command it would have compiled. Nothing compiles and no slot is taken."""
+    command it would have compiled. Nothing compiles and no slot is taken.
+
+    A refusal the builder memoized (`_memoized_build` records it as a failure)
+    is forgotten as the probe ends: another job reaching the same memo key —
+    `windows`'s `windows_app_path` and `app[windows]` — asks its own gate
+    instead of replaying this probe's refusal as an `error` (measured on Windows
+    2026-11-16, the warm-up then read `unknown`)."""
     marker_fd, marker = tempfile.mkstemp(prefix="e2e-plan-probe-", suffix=".txt")
     os.close(marker_fd)
     os.environ[mod.REFUSE_BUILD_ENV] = marker
     os.environ[mod.PLAN_PROBE_ENV] = "1"
+    memo_before = set(_BINARY_BUILD_MEMO)
     error: Exception | None = None
     try:
         globals()[builder](*args)
@@ -19772,6 +20600,9 @@ def _plan_probe_job(mod, builder: str, args) -> str:
     finally:
         os.environ.pop(mod.REFUSE_BUILD_ENV, None)
         os.environ.pop(mod.PLAN_PROBE_ENV, None)
+        for key, (kind, _value) in list(_BINARY_BUILD_MEMO.items()):
+            if kind == "failed" and key not in memo_before:
+                del _BINARY_BUILD_MEMO[key]
         try:
             with open(marker, encoding="utf-8") as fh:
                 refused = [line.strip() for line in fh if line.strip()]
@@ -19841,18 +20672,31 @@ def _plan_header(session, mod, e2e_pool: str, apps) -> None:
         print(f"{PLAN_PREFIX} lane {e2e_pool}: {line.strip()}", flush=True)
     jobs = _web_spa_jobs(session) + _prebuild_jobs(session)
     unavailable = _plan_probe_unavailable(mod)
+    # One probe per (builder, arguments): a fixture's job and an app's job can be
+    # one build (`windows_app_path` and `app[windows]`), and on Windows every probe
+    # is a `just` start or several.
+    probed: dict = {}
     for label, builder, args in jobs:
         if builder in _PLAN_UNPROBED_BUILDERS:
             state = "would run (session setup — the plan does not run it)"
         elif unavailable:
             state = f"unknown ({unavailable})"
         else:
-            state = _plan_probe_job(mod, builder, args)
+            key = (builder, repr(tuple(args)))
+            if key not in probed:
+                probed[key] = _plan_probe_job(mod, builder, args)
+            state = probed[key]
             if state.startswith("stale"):
                 state += f" — {_prebuild_donor.cold_cost(label)}"
         print(f"{PLAN_PREFIX} job {label}: {state}", flush=True)
     if not jobs:
         print(f"{PLAN_PREFIX} job (none): the selection reaches no prebuild", flush=True)
+    # A job this host cannot run fails on both tries of the warm pass: named here,
+    # before anything builds (`helpers/prebuild_hosts.py`; the host check reds on it).
+    from helpers import prebuild_hosts
+
+    for label, why in prebuild_hosts.unrunnable(jobs):
+        print(f"{PLAN_PREFIX} UNRUNNABLE {label}: {why}", flush=True)
     print(f"{PLAN_PREFIX} {_prebuild_donor.donor_line()}", flush=True)
     if mod is not None:
         print(f"{PLAN_PREFIX} {_plan_kache_state(mod)}", flush=True)
@@ -19860,15 +20704,64 @@ def _plan_header(session, mod, e2e_pool: str, apps) -> None:
     _forget_prebuilds_for_retry()
 
 
+#: Set when a `pytest_collection_modifyitems` implementation raised: pytest calls
+#: `pytest_collection_finish` from a `finally`, so without this the finish hook
+#: ran over the UNFILTERED items and its own refusal replaced the real one — a
+#: `--release-candidate` dirty-tree refusal surfaced as the drafts-collision
+#: error over the whole suite, the `-m` deselection never having run (0.1.7).
+_COLLECTION_REFUSED = pytest.StashKey[BaseException]()
+_COLLECTION_REFUSAL_PLUGIN = "fauna-collection-refusal-note"
+
+
+class _CollectionRefusalNote:
+    """A plugin of its own (registered in `pytest_configure`), because this module's
+    `pytest_collection_modifyitems` name is taken by the hook it wraps: a wrapper
+    around EVERY implementation — this conftest's and pytest's own `-m`/`-k`
+    deselection alike — that notes a refusal and re-raises it unchanged."""
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_collection_modifyitems(self, config, items):
+        try:
+            return (yield)
+        except BaseException as exc:
+            config.stash[_COLLECTION_REFUSED] = exc
+            raise
+
+
+def _collection_refused(session) -> bool:
+    config = getattr(session, "config", None)
+    stash = getattr(config, "stash", None)
+    return stash is not None and _COLLECTION_REFUSED in stash
+
+
 def pytest_collection_finish(session):
     """Warm the prebuilds, then acquire this run's machine-wide e2e lane, then
     re-check the prebuilds inside the hold — when this run drives real
-    drivers/nests."""
+    drivers/nests. A collection a `pytest_collection_modifyitems` hook refused
+    does none of it: that refusal is the run's answer and must reach the user
+    as itself (`_COLLECTION_REFUSED`). Nor does a collection with an error in it:
+    pytest's run loop interrupts on it before the first test, so a warm pass
+    and a lane would buy nothing — on Windows one module-level `import pwd` once
+    cost a tier_1 run 85 minutes of prebuild before its exit 2."""
     global _E2E_SLOT
     if session.config.option.collectonly:
         return
+    if _collection_refused(session):
+        return
+    collect_errors = getattr(session, "testsfailed", 0)
+    if collect_errors and not getattr(
+        session.config.option, "continue_on_collection_errors", False
+    ):
+        _phase(
+            "collect",
+            f"{collect_errors} collection error(s) — the run ends before its first "
+            "test, so nothing is warmed and no lane is taken",
+        )
+        return
     _phase("collect", f"{len(session.items)} items collected")
     _refuse_drafts_window_collision(session)
+    if os.environ.get(HOST_CHECK_ENV):
+        _host_check(session)
     heavy = {"tier_2", "tier_3", "tier_4"}
     plan_only = bool(os.environ.get(PLAN_ONLY_ENV))
     prewarm_only = plan_only or bool(os.environ.get(PREWARM_ONLY_ENV))
@@ -20145,19 +21038,15 @@ def _prewarm_tier_1_run(session) -> None:
     (the merge-gate check's `--tier 1` pytest, ~20 times a day on macOS).
     Freshness-gated, so a warm tree pays a stamp read. A failure is printed
     and left to the loader to raise at its own import, as in a lane run.
-    The helper binaries the items reach (`_helper_bin_jobs`) are built here
-    too: their accessor never builds, so a tier_1 caller needs them prebuilt
-    like a lane run's."""
-    requested: set = set()
-    for item in session.items:
-        requested.update(_real_fixture_closure(item))
-    for label, builder, args in _helper_bin_jobs(session, requested):
-        print(f"[prebuild] {label} — tier_1-only run, before the 'tier_1' take", flush=True)
-        try:
-            globals()[builder](*args)
-        except Exception as exc:
-            print(f"[prebuild] {label} FAILED — tests that run it will error with "
-                  f"this failure: {exc}", flush=True)
+
+    No helper binary (`_helper_bin_jobs`) is built here: a tier_1 item runs no
+    external process (testing.md § The four-tier taxonomy), so an entry its
+    file reaches by import is a lazy import it never executes, and its accessor
+    names the tier in its miss. Measured 2026-11-18 on Windows: the one reach in a
+    whole `--tier 1` run was four byte-level tests' import of a helper whose
+    function-local `conv_api` import reaches the MLS key-package helpers — two
+    `build` grants and two cargo runs a gate pass, 14 min on a warm tree and
+    49 min queued on a cold one."""
     if not any(_item_reaches_fauna_ffi(item) for item in session.items):
         return
     _phase("prebuild", "fauna-ffi cdylib (build) — tier_1-only run")
@@ -20238,13 +21127,23 @@ def _refuse_mode_available(mod) -> bool:
 
 
 def _is_release_candidate(session) -> bool:
-    """The run carries `--release-candidate` (the release-candidate run,
-    release-table.md § Release-candidate run). False wherever the option is
-    not registered."""
-    try:
-        return bool(session.config.getoption("release_candidate"))
-    except (AttributeError, ValueError):
-        return False
+    """The run takes the release-candidate lane: it carries `--release-candidate`
+    (the digest set) or `--candidate-reading` (the reading) — release-table.md
+    § Release-candidate run, both parts on `e2e_rc`. False wherever neither
+    option is registered."""
+    return _candidate_kind(session) is not None
+
+
+def _candidate_kind(session) -> str | None:
+    """`release-candidate`, `candidate-reading`, or None — the run's warrant name."""
+    for option, name in (("release_candidate", "release-candidate"),
+                         ("candidate_reading", "candidate-reading")):
+        try:
+            if session.config.getoption(option):
+                return name
+        except (AttributeError, ValueError):
+            continue
+    return None
 
 
 def _long_lane_mutex(mod, heavy_tests: int, release_candidate: bool) -> str | None:
@@ -20284,7 +21183,7 @@ def _long_run_warrant(session) -> str | None:
         why = " ".join(str(why).replace("[", "(").replace("]", ")").split())
         if why:
             return why
-    return "release-candidate" if _is_release_candidate(session) else None
+    return _candidate_kind(session)
 
 
 def _long_lane_tag(warrant: str | None) -> str:
@@ -20735,6 +21634,17 @@ _CROSS_APP_FIXTURE_APPS = {
     # The tui seat that runs a mail export the android phone adopts
     # (`test_mail_export.py`'s another-device journeys).
     "android_other_device_seat": {"android": "tui"},
+    # The successor's new device in the cross-device keep journey
+    # (`test_identity_succession_cross_device.py`): a tui seat beside the
+    # android phone; every other column's is client-matched.
+    "succession_fresh_seat": {"android": "tui"},
+    # alice's seat on the succession member witness's android column, where
+    # the phone plays bob (one emulator runs one app instance).
+    "succession_member_app": {"android": "tui"},
+    # The same role swap for the two second-real-engine seats
+    # (`_phone_as_second_real_seat`): the phone plays bob, alice the tui seat.
+    "second_real_faunamls_app": {"android": "tui"},
+    "second_real_faunamls_app_push_only": {"android": "tui"},
     # The user's other computer on a viewer column (web and the mobiles make no
     # index pin and never build): `test_task_delegation.py::_Seats` launches tui.
     "delegation_seats": "tui",
@@ -20750,6 +21660,17 @@ _CROSS_APP_FIXTURE_APPS = {
     # The linux seat that fills the mailbox on web's mail-export archive column
     # (web cannot start a fresh import; `test_mail_export_archive.py`).
     "mail_export_import_seat": {"web": "linux"},
+    # The cross-nest pair's binding owner beside a member that binds no folder
+    # (the mixed-seat pair, `_CROSS_NEST_MEMBER_ONLY_APPS`; the ios, android and
+    # web columns of `test_tui_media_foreign_versions.py`): the owner is a tui
+    # seat.
+    "cross_nest_folder_seats": {"ios": "tui", "android": "tui", "web": "tui"},
+    # The co-present ceremony's desktop SHARER of a phone recipient
+    # (`test_offline_share_two_seat.py::_PHONE_SHARER`): one simulator or
+    # emulator hosts one seat, so an `[ios]` item launches macOS and an
+    # `[android]` one tui. Without it every warm-only `e2e:ios` run naming the
+    # file ended `notwarm` on the sharer's `just mac-debug` (2026-11-16).
+    "ceremony_seats": {"ios": "macos", "android": "tui"},
 }
 
 
@@ -20867,6 +21788,30 @@ def _prebuild_app_set(session, requested: set) -> set:
         else:
             seats = {implied}
         apps.update(seats & machine_apps)
+    # `helpers.fleet.SiblingSeats` launches a tui seat beside whatever app the
+    # item is parametrized by, from a module-local fixture no shared name can
+    # key, so it is read off the module's source like the room seats. Bounded by
+    # the SELECTION (`available`), unlike the table above: SiblingSeats skips
+    # unless tui is in `--app`, so a run without it never launches the seat. The
+    # background tester runs such a key as a `tui,<app>` shard, and without this
+    # its warm step left `tui-debug` unbuilt and the warm-only guard ended every
+    # `[macos]`/`[ios]` run of the file at the seat's launch (2026-11-15).
+    if "tui" in available and "tui" in machine_apps and any(
+        _item_module_names(item, "SiblingSeats") for item in session.items
+    ):
+        apps.add("tui")
+    # `helpers.sync_seats.make_seat("tui", …)` launches a tui seat whatever
+    # `--app` names (the iOS and macOS File Provider relay seats' seat b, the
+    # metadata-only relay's), so — like the table above, unlike SiblingSeats —
+    # it is bounded by the machine. Read off the module source: the seat is a
+    # module-local helper no fixture name keys. Without it every warm-only
+    # `e2e:ios` run naming the iOS relay-seat file ended `notwarm` on
+    # `just tui-debug` inside the test (2026-11-17). A `"native"` seat is the
+    # platform's own app, which the item's own scan already names.
+    if "tui" in machine_apps and any(
+        _item_launches_hard_named_tui_seat(item) for item in session.items
+    ):
+        apps.add("tui")
     # The installer full-journey suite drives the MSI-INSTALLED app — never
     # prebuild the dev app it won't launch (mirrors _build_app_config).
     if "windows" in apps and any(
@@ -20874,6 +21819,16 @@ def _prebuild_app_set(session, requested: set) -> set:
     ):
         apps.discard("windows")
     return apps
+
+
+def _installed_windows_journey(session) -> bool:
+    """Whether the run selects a windows `installed_product` test: its driver
+    launches the MSI-installed app (`_installed_windows_app_override`) rather than
+    the dev build, through the same FlaUI bridge."""
+    return any(
+        item.get_closest_marker("installed_product") and item.get_closest_marker("windows")
+        for item in session.items
+    )
 
 
 #: Fixtures (by name, in an iOS item's real fixture closure) that launch a
@@ -20889,13 +21844,26 @@ _IOS_SECOND_SEAT_FIXTURES = frozenset({
     "alice_second_device", "alice_builder_seats", "succession_member_app",
     "caldav_mailbox_less_attendee_app", "caldav_mailbox_less_organizer_app",
     "media_member", "android_other_device_seat",
+    # The successor's new device (`test_identity_succession_cross_device.py`),
+    # through `_second_seat_config`; and the member's second device
+    # (`test_use_case_member_journeys.py`), which opens its seat the same way.
+    "succession_fresh_seat", "new_device_seat",
     # The folder-share seats reach it through `_launch_fresh_share_driver`
     # (the recipient's `second_seat`; the owner's and the stranger's only by
     # the helper's reach — a spare held boot at most, and the stranger is
     # never an iOS item).
     "folder_share_owner_app", "folder_share_recipient_app", "folder_share_stranger_app",
-    # The cross-nest pair composes the same two seat builders (tui-only today).
+    # The cross-nest pair composes the same two seat builders; its iOS member
+    # (the mixed-seat pair beside a tui owner) is the recipient's `second_seat`.
     "cross_nest_folder_seats",
+    # The served-folder member (`test_webdav_shared_set.py`), the recipient seat
+    # over its own member apps; and two seats that reach the helpers by their
+    # reach alone, each hard-naming a non-iOS app — a spare held boot at most:
+    # `test_mail_export_archive.py`'s linux import seat and
+    # `test_home_screen_widget_taskbar_badge.py`'s tui other device. All three
+    # were hidden from the pin by a scan that skipped modules not spelling the
+    # seat getter itself (2026-11-18).
+    "served_share_member", "mail_export_import_seat", "badge_other_device",
     # tests/test_subscriptions.py's own second-seat fixture.
     "subs_author_app",
     # The real-binary skew grid's receiver (helpers/skew_client.py::launch_build).
@@ -20930,6 +21898,17 @@ def _item_module_names(item, needle: str) -> bool:
         except OSError:
             _ROOM_SEAT_MODULES[path] = ""
     return needle in _ROOM_SEAT_MODULES[path]
+
+
+_HARD_NAMED_TUI_SEAT_RE = re.compile(r"make_seat\(\s*[\"']tui[\"']")
+
+
+def _item_launches_hard_named_tui_seat(item) -> bool:
+    """Whether `item`'s module calls `sync_seats.make_seat("tui", …)` — a tui
+    seat launched whatever the run's `--app` selection."""
+    _item_module_names(item, "")  # reads and caches the module source
+    path = str(getattr(item, "fspath", None) or getattr(item, "path", None) or "")
+    return bool(_HARD_NAMED_TUI_SEAT_RE.search(_ROOM_SEAT_MODULES.get(path, "")))
 
 
 def _item_launches_room_seats(item) -> bool:
@@ -21012,7 +21991,7 @@ def _prebuild_binaries(session, *, prewarm: bool = False):
     no longer charged to any test's clock. Proofs:
     test_harness_self_termination.py § 5.
     """
-    _run_prebuild_jobs(_prebuild_jobs(session), prewarm=prewarm)
+    return _run_prebuild_jobs(_prebuild_jobs(session), prewarm=prewarm)
 
 
 def _prebuild_jobs(session) -> list:
@@ -21108,7 +22087,8 @@ def _prebuild_jobs(session) -> list:
     # asks for it through `getfixturevalue` on a cache miss only, invisible to the
     # closure scan. Its release binaries are registry entries behind the same gate.
     msi_inputs_owed = _helper_bins.windows_msi_inputs_owed(session.items)
-    if msi_inputs_owed:
+    # The nest MSI's door asks for the same bridge the same way (`nest_msi_path`).
+    if msi_inputs_owed or _helper_bins.windows_nest_msi_inputs_owed(session.items):
         requested.add("mail_bridge_binary")
 
     jobs = [
@@ -21142,8 +22122,10 @@ def _prebuild_jobs(session) -> list:
     # (`drivers/windows.py::_ensure_bridge_built`) — inside the lane, at the first
     # test, unless the warm pass has built it: measured 2026-11-03 on Windows, a
     # warm-only shard compiled it cold under its lane. Freshness-gated outside its
-    # `build` slot, so the driver's own call is then a stamp read.
-    if "windows" in apps:
+    # `build` slot, so the driver's own call is then a stamp read. The installer
+    # full journey drives the INSTALLED app, so `apps` has lost its dev windows app
+    # (`_prebuild_app_set`), but its driver is the same bridge.
+    if "windows" in apps or _installed_windows_journey(session):
         jobs.append(("windows flaui bridge", "_ensure_windows_flaui_bridge_built", ()))
     # LAST, and only when both apple apps are selected: the macOS app build
     # (`just mac-debug` → `just apple-ffi-host-test`) deletes the multi-slice
@@ -21160,7 +22142,12 @@ def _prebuild_jobs(session) -> list:
     # The File Provider suites' apps, there for the same reason: after the
     # restore, so no FFI flavor swap can stale their stamps in the hold. Keyed
     # on the fixture, which the deposit-adoption suites adopt by import.
-    if "fauna_ios_fp_app" in requested:
+    # Off macOS none of them: the File Provider suites are collected everywhere and
+    # skip at run time, so their fixtures sit in a Linux or Windows run's closure
+    # too, and the simulator slice's recipe compiles for a target only macOS
+    # carries — it failed every Linux whole-suite prewarm.
+    on_macos = detect_platform() == "macos"
+    if on_macos and "fauna_ios_fp_app" in requested:
         # The app links the xcframework's simulator slice, which only an iOS
         # run's own app build (`app[ios]`, or the restore) writes. A run whose
         # app set has no iOS — a selection of `tests/platform/ios/` and tier_1
@@ -21182,7 +22169,7 @@ def _prebuild_jobs(session) -> list:
                          "_prewarm_ios_fp_seat", (ordinal,)))
         if "ios" not in _as_marks(apps) and _ios_fp_seats_needed(session):
             jobs.append(("ios simulators (still booted?)", "_recheck_ios_simulators", ()))
-    if "fauna_fp_host_app" in requested:
+    if on_macos and "fauna_fp_host_app" in requested:
         jobs.append(("macos file-provider app (xcodebuild)", "_ensure_fp_host_app_built", ()))
     # iOS's simulator is the same bound inversion as a binary build, and a worse
     # one: `_get_ios_setup` creates a throwaway device and boots it, and a device
@@ -21204,6 +22191,16 @@ def _prebuild_jobs(session) -> list:
         for ordinal in range(1, _ios_seats_needed(session)):
             jobs.append((f"ios simulator seat {ordinal} (create + finish booting)",
                          "_prewarm_ios_seat", (ordinal,)))
+        # The iPad lane's device (`ipad_app`), when an item asks for it — its
+        # golden device made once per pin, then a clone booted held.
+        if any("ipad_app" in _real_fixture_closure(item) for item in session.items):
+            jobs.append(("ios ipad seat (create + finish booting)",
+                         "_prewarm_ios_ipad_seat", ()))
+        # The store listing's display-class devices (`store_listing_ios_app`),
+        # one per class the items name — the iPad lane's shape.
+        for device_name in _store_listing_device_names(session):
+            jobs.append((f"ios {device_name} seat (create + finish booting)",
+                         "_prewarm_ios_device_seat", (device_name,)))
         # In the hold only (`_NOT_PREWARMED_BUILDERS`): the devices the warm
         # pass booted are looked at once, and one found shut down is booted
         # again under its grant.
@@ -21221,13 +22218,16 @@ def _prebuild_jobs(session) -> list:
 _PREBUILD_TARGET_STATE = None
 
 
-def _run_prebuild_jobs(jobs, *, prewarm: bool) -> None:
+def _run_prebuild_jobs(jobs, *, prewarm: bool) -> tuple[int, int]:
     """Run `_prebuild_binaries`' jobs — `(label, builder name, args)` each — in
     order, one `[e2e-phase] prebuild` line per job it runs (the warm pass skips
-    `_NOT_PREWARMED_BUILDERS`). A failure is printed and memoized by the builder,
-    never raised; a session-setup builder's time is charged to the hold."""
+    `_NOT_PREWARMED_BUILDERS`), and one `[prebuild] rebuilt` line per job whose
+    gate built (`_noting_rebuilds`). A failure is printed and memoized by the
+    builder, never raised; a session-setup builder's time is charged to the
+    hold. Returns (jobs run, jobs rebuilt)."""
     global _PREBUILD_SETUP_S, _PREBUILD_TARGET_STATE
     prewarm_only = prewarm and bool(os.environ.get(PREWARM_ONLY_ENV))
+    ran = rebuilt = 0
     for label, builder, args in jobs:
         if prewarm and builder in _NOT_PREWARMED_BUILDERS:
             continue
@@ -21247,8 +22247,10 @@ def _run_prebuild_jobs(jobs, *, prewarm: bool) -> None:
         )
         started = time.monotonic()
         ok = False
+        ran += 1
+        reasons: list[str] = []
         try:
-            globals()[builder](*args)
+            _noting_rebuilds(label, lambda: globals()[builder](*args), reasons)
             ok = True
         except Exception as exc:
             print(
@@ -21257,11 +22259,72 @@ def _run_prebuild_jobs(jobs, *, prewarm: bool) -> None:
                 flush=True,
             )
         finally:
+            rebuilt += bool(reasons)
             if builder in _SESSION_SETUP_BUILDERS:
                 _PREBUILD_SETUP_S += time.monotonic() - started
             else:
                 state, commit = _PREBUILD_TARGET_STATE
                 _prebuild_donor.record_job(label, commit, state, time.monotonic() - started, ok)
+    return ran, rebuilt
+
+
+#: build-if-stale.py's `REASON_LOG_ENV`: each stamp gate that decides to build
+#: appends `<gate>\t<reason>` to the file it names (e2e-warm-pass.md, *The warm
+#: pass names every rebuild*).
+REBUILD_REASON_ENV = "FAUNA_BUILD_REASON_LOG"
+REBUILT_PREFIX = "[prebuild] rebuilt"
+WARM_WALL_PREFIX = "[prebuild] warm pass wall:"
+
+
+def _rebuilt_line(label: str, entries: list[str]) -> str:
+    """`[prebuild] rebuilt <label>: <gate> <reason>; …` — the job's gates' own
+    words, in the order they decided, each `<gate>\t<reason>` log entry once."""
+    seen: list[str] = []
+    for entry in entries:
+        gate, _, reason = entry.partition("\t")
+        text = f"{gate} {reason}".strip() if reason else gate
+        if text not in seen:
+            seen.append(text)
+    return f"{REBUILT_PREFIX} {label}: {'; '.join(seen)}"
+
+
+def _warm_pass_wall_line(wall_s: float, ran: int, rebuilt: int) -> str:
+    minutes, seconds = divmod(int(round(wall_s)), 60)
+    return (f"{WARM_WALL_PREFIX} {minutes} min {seconds:02d} s — "
+            f"{rebuilt} of {ran} job(s) rebuilt")
+
+
+def _noting_rebuilds(label: str, fn, reasons: list | None = None) -> bool:
+    """Run `fn()` with a fresh rebuild-reason log named in `REBUILD_REASON_ENV`
+    (inherited by every `just` recipe the job runs), then print one
+    `_rebuilt_line` when any gate built — nothing for a warm job. The reasons
+    land in `reasons` too, and are printed even when `fn` raises. Returns
+    whether the job rebuilt. A job nested in another keeps its own log, and the
+    outer one is restored after it."""
+    fd, path = tempfile.mkstemp(prefix="e2e-rebuild-reasons-", suffix=".txt")
+    os.close(fd)
+    outer = os.environ.get(REBUILD_REASON_ENV)
+    os.environ[REBUILD_REASON_ENV] = path
+    entries = reasons if reasons is not None else []
+    try:
+        fn()
+    finally:
+        if outer is None:
+            os.environ.pop(REBUILD_REASON_ENV, None)
+        else:
+            os.environ[REBUILD_REASON_ENV] = outer
+        try:
+            with open(path, encoding="utf-8") as fh:
+                entries.extend(line.rstrip("\n") for line in fh if line.strip())
+        except OSError:
+            pass
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        if entries:
+            print(_rebuilt_line(label, entries), flush=True)
+    return bool(entries)
 
 
 def _login_admin_as(app, request, nest, *, spa_url_fixture: str, fixture_name: str) -> None:
@@ -21345,15 +22408,24 @@ def admin_main_app(request, app, nest_instance):
     admin, stay on the primary view, and assert the gate revealed `admin-tab`.
     See `test_admin_tab_visible_for_admin`.
     """
+    return _login_admin_on_primary(app, request, nest_instance,
+                                   spa_url_fixture="spa_url", fixture_name="admin_main_app")
+
+
+def _login_admin_on_primary(app, request, nest, *, spa_url_fixture: str, fixture_name: str):
+    """Log ``app`` in as ``nest``'s admin and land it on the PRIMARY view (the
+    feed) — ``admin_main_app``'s login, for any nest: a journey on a dedicated
+    nest starts where an admin is after signing in, as on the shared one
+    (``main-use-cases.md`` § Moments: the path starts from the landing page)."""
     from drivers.http_bridge import HttpBridgeDriver
 
     if not isinstance(app.driver, HttpBridgeDriver):
-        pytest.skip("admin_main_app requires a bridge-backed driver (web/linux/...)")
-    admin_secret = nest_instance["admin"]["signing_key"].encode().hex()
+        pytest.skip(f"{fixture_name} requires a bridge-backed driver (web/linux/...)")
+    admin_secret = nest["admin"]["signing_key"].encode().hex()
     node_url = (
-        request.getfixturevalue("spa_url")
+        request.getfixturevalue(spa_url_fixture)
         if app.driver.is_web()
-        else nest_instance["url"]
+        else nest["url"]
     )
     app.driver.set_state({
         "session": {
@@ -21767,6 +22839,7 @@ _CLIENT_INDEPENDENT_FILES = {
     "test_nest_mode_axis.py",  # tier_1 nest-mode seam/flag pins (docker-mode cases need docker) — no driver/app
     "test_root_build_guard.py",  # tier_1 proofs for the sudo-run/root-build guard — no driver/app
     "test_run_ceiling.py",  # tier_1 proofs for the --max-run-secs run ceiling — no driver/app
+    "test_run_record.py",  # tier_1 proofs for the run record, --resume and tier1-run.py — no driver/app
     "test_rust_toolchain_action_block_parity.py",  # tier_1 YAML analysis of the rust-toolchain workflow block — no driver/app
     "test_shared_crate_seam_gating.py",  # convention 15 tier_1 scan of `_for_test` seams — no driver/app
     "test_workflow_permissions_declared.py",  # tier_1 YAML analysis of workflow permissions blocks — no driver/app
@@ -21780,6 +22853,7 @@ _CLIENT_INDEPENDENT_FILES = {
     "test_android_emu.py",  # tier_1 pins for the android emulator's constants, generated blocks and probe — no driver/app
     "test_windows_driver_infobar_text.py",  # tier_1 pins of the windows driver's InfoBar-text strip against a canned read — no driver/app
     "test_win_kache_wrapper_scope.py",  # tier_1 pins of win's dev-loop-only kache wiring (cargo-win-kache.cmd + build-slot.py _kache_env) — no driver/app
+    "test_place_accepts_log_env.py",  # tier_1 source pin: every hold-journey app branch turns on the held-pass log target — no driver/app
     "test_win_pass_exit_watch.py",  # tier_1 pins of the Windows gate-check pass's exit watch — no driver/app
     "test_mac_kache_wrapper_scope.py",  # tier_1 pins of mac's dev-loop kache decision (build-slot.py _kache_env) — no driver/app
     "test_linux_kache_wrapper_scope.py",  # tier_1 pins of the Linux dev-loop kache decision, the bwrap launcher and its live egress witness — no driver/app
@@ -21932,7 +23006,10 @@ def pytest_ignore_collect(collection_path, config):
     # trips over the real binary, and by the convention's own wording a
     # SCHEDULED sweep, never inner-loop. Pruned rather than skipped for the same
     # reason as the two directories above: a skip still imports the module and
-    # leaves a tier filter or a `just` recipe able to pull it in.
+    # leaves a tier filter or a `just` recipe able to pull it in. (Like every
+    # prune here it acts on the directory walk only: pytest never asks this hook
+    # about a file named on the command line, so a named walk/ module is
+    # collected and runs under whichever `--app` it is given.)
     if "walk" in path.parts and not config.getoption("--walk-sweep"):
         return True
     # The store-listing screenshots (tests/store_listing/) write PNGs into the
@@ -22211,8 +23288,23 @@ def _apply_feature_axis(config, items) -> None:
 
     mode = nest_mode_mod.run_mode()
     candidate = bool(config.getoption("release_candidate"))
+    reading = bool(config.getoption("candidate_reading", default=False))
     public_commit = None
     version_commit, carried = commit, []
+    if reading:
+        if candidate:
+            raise pytest.UsageError(
+                "--candidate-reading and --release-candidate are the two parts of the "
+                "candidate run, never one invocation (release-table.md § Release-candidate "
+                "run)")
+        refusal = feature_ledger.candidate_reading_refusal(
+            mode, public_clone=config.getoption("public_clone", default=None))
+        if refusal:
+            raise pytest.UsageError(
+                "--candidate-reading refused: " + refusal
+                + "\n\nA reading's stamp names the commit whose image it ran against, so "
+                  "the plugin re-verifies the candidate preconditions itself rather than "
+                  "trusting the recipe (release-table.md § Release-candidate run).")
     if candidate:
         check = feature_ledger.release_candidate_check(
             mode, public_clone=config.getoption("public_clone", default=None))
@@ -22228,6 +23320,29 @@ def _apply_feature_axis(config, items) -> None:
                   "re-verifies the preconditions itself rather than trusting the "
                   "recipe (feature-catalog.md § Release-candidate run)."
             )
+    digest_set = bool(config.getoption("digest_set", default=False))
+    if digest_set:
+        # The digest set starts only on a green candidate reading of the commit it is
+        # keyed on (release-table.md § Release-candidate run, part (b)) — re-verified
+        # here, as the preconditions are, rather than trusted from the recipe.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+        try:
+            import release_gate  # noqa: PLC0415 — the release train's own module
+        except ImportError as exc:
+            # The release gate operates on our own release train and is not part of
+            # every checkout; a checkout without it has no digest set.
+            raise pytest.UsageError(
+                "--digest-set refused: the release gate module is not in this "
+                f"checkout ({exc})") from exc
+
+        why = release_gate.reading_refusal(
+            feature_ledger.workspace_version(), version_commit,
+            release_gate.fc.FEATURES, release_gate.REPO)
+        if why:
+            raise pytest.UsageError(
+                "--digest-set refused: " + why
+                + "\n\nThe digest set starts only on a commit whose candidate reading is "
+                  "green (release-table.md § Release-candidate run, part (b)).")
     version = feature_ledger.workspace_version()
     _feature_run.clear()
     _feature_run.update({
@@ -22244,6 +23359,10 @@ def _apply_feature_axis(config, items) -> None:
         # run, which always names an explicit `--nest docker:<ref>` argument.
         "image": feature_ledger.resolved_image_ref(mode) or getattr(mode, "argument", None),
         "candidate": candidate,
+        # A candidate reading: stamped `<version>+reading.<sha> docker`, no release row.
+        "reading": reading,
+        # The digest set: the release row is marked a digest-set run with its reading.
+        "digest_set": digest_set,
         # A public build's own commit, recorded beside the digest; the row stays
         # keyed on `commit`, the private HEAD its Sync-Point names.
         "public_commit": public_commit,
@@ -22254,7 +23373,8 @@ def _apply_feature_axis(config, items) -> None:
         "dirt": dirt,
         "dirty": dirty,
         "stamp": feature_ledger.stamp(version, commit, str(mode),
-                                      release_candidate=candidate, dirty=dirty),
+                                      release_candidate=candidate, dirty=dirty,
+                                      reading=reading),
     })
 
 
@@ -22278,6 +23398,35 @@ def _parse_tier_opt(tier_opt: str) -> set[str]:
             )
         out.add(name)
     return out
+
+
+#: The markers that put a test in the digest set (release-table.md § Release-candidate
+#: run, part (b)): `release_digest` itself, and every `release_gate` test whatever else it
+#: carries — so a gate test never needs a second mark to be run against the public digest.
+DIGEST_SET_MARKERS = frozenset({"release_digest", "release_gate"})
+
+
+def _select_digest_set(config, items) -> None:
+    """`--digest-set`: keep only the digest set's tests (`DIGEST_SET_MARKERS`). The option
+    is one half of the candidate run and never stands alone: without `--release-candidate`
+    it is refused, since the set's records mean the byte-identical artifact only under the
+    candidate's re-verified preconditions."""
+    try:
+        if not config.getoption("digest_set"):
+            return
+    except (AttributeError, ValueError):
+        return
+    if not config.getoption("release_candidate"):
+        raise pytest.UsageError(
+            "--digest-set is the candidate run's part (b) and needs --release-candidate "
+            "(release-table.md § Release-candidate run)")
+    kept, deselected = [], []
+    for item in items:
+        names = {m.name for m in item.iter_markers()}
+        (kept if names & DIGEST_SET_MARKERS else deselected).append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = kept
 
 
 def pytest_collection_modifyitems(config, items):
@@ -22473,6 +23622,8 @@ def pytest_collection_modifyitems(config, items):
             markers = {m.name for m in item.iter_markers()}
             if "tier_3" in markers and "tier_4" not in markers:
                 item.add_marker(pytest.mark.tier_4)
+
+    _select_digest_set(config, items)
 
     if tier_opt:
         selected_tiers = _parse_tier_opt(tier_opt)

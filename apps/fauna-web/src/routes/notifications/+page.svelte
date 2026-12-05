@@ -13,11 +13,62 @@
   import { relativeTime } from '#lib/value-format';
   import MessageBanner from '#lib/components/MessageBanner.svelte';
   import { IDS } from '#lib/generated/uiIds';
+  import { ensureWasm, notificationsClearAllPossibility, notificationsMarkAllReadPossibility, presentationOf } from '#lib/wasm';
+  import { askPossibility, formGate, formRefusal } from '#lib/form-gate';
+  import { presentPage, type Presented } from '#lib/presentation';
+  import type { Possibility } from '#lib/possibility';
+  import PageOverflow from '#lib/components/PageOverflow.svelte';
+  import { readFailed, type ReadWord } from '#lib/read-gate';
+  import { endsTextSelection } from '#lib/selection-click';
 
   let error = $state('');
   let notifications: UnifiedNotification[] = $state([]);
   let loading = $state(true);
   let unreadCount = $derived(notifications.filter(n => !n.is_read).length);
+
+  // Where the page's list read stands (`notifications.md` § Errors & edge
+  // cases, *The page-wide actions wait on the first read*): *Mark all read*
+  // and *Clear all* are blocked still loading before the first read answers,
+  // with its failure after a failed one; once read, *Clear all* is blocked
+  // while the page shows no row. The answers are shared Rust
+  // (`fauna_client_notifications::{mark_all_read_possibility,
+  // clear_all_possibility}`), painted here and asked again by each handler.
+  let listRead = $state<ReadWord>('pending');
+  let wasmUp = $state(false);
+  function markReadAnswer() {
+    return notificationsMarkAllReadPossibility(listRead, unreadCount);
+  }
+  function clearAnswer() {
+    return notificationsClearAllPossibility(listRead, notifications.length);
+  }
+  const markReadGate = $derived(formGate(wasmUp ? askPossibility(() => markReadAnswer()) : null));
+  const clearGate = $derived(formGate(wasmUp ? askPossibility(() => clearAnswer()) : null));
+
+  // The presentation seam (`ui/README.md` § Offer only what is possible → *The
+  // presentation answer*): the page declares its elements in one list and
+  // names no tier; each element's answer (`presentationOf`, over the
+  // placement table's row) sorts it into the primary area, the overflow or
+  // the Settings entry. Before wasm answers, every element is first-view —
+  // the default for an element with no row, and this page's layout today.
+  const ELEMENTS = [
+    IDS.PAGE_HEADING,
+    IDS.ERROR_MESSAGE,
+    IDS.NOTIFICATION_COUNT_BADGE,
+    IDS.NOTIFICATION_MARK_READ,
+    IDS.NOTIFICATION_CLEAR,
+  ];
+  const POSSIBLE: Possibility = { state: 'possible' };
+  function elementPossibility(id: string): Possibility {
+    if (id === IDS.NOTIFICATION_MARK_READ) return askPossibility(() => markReadAnswer()) ?? POSSIBLE;
+    if (id === IDS.NOTIFICATION_CLEAR) return askPossibility(() => clearAnswer()) ?? POSSIBLE;
+    return POSSIBLE;
+  }
+  const presented: Presented<string> = $derived(
+    wasmUp
+      ? presentPage(ELEMENTS, (id) => presentationOf('notifications', id, elementPossibility(id)))
+      : { primary: [...ELEMENTS], overflow: [], settings_entry: [] },
+  );
+  const firstView = $derived(new Set(presented.primary));
 
   // The muted-word collapse (`notifications.md` § Muted words): the shared
   // decision at render, over the list the conversation collapse reads — loaded
@@ -66,7 +117,10 @@
     try {
       const resp = await getNotifications(id.secretHex);
       notifications = resp.notifications;
+      listRead = 'resolved';
     } catch (e: any) {
+      // A failure after an answered read keeps the rows shown actionable.
+      listRead = readFailed(listRead);
       error = e.message || t.common.load_failed;
     } finally {
       loading = false;
@@ -74,6 +128,10 @@
   }
 
   onMount(async () => {
+    void ensureWasm().then(
+      () => { wasmUp = true; },
+      (e: any) => { error = e?.message ?? String(e); },
+    );
     await Promise.all([loadMutedKeywords(), load()]);
 
     // Live refresh — the web twin of linux's central push dispatch
@@ -128,6 +186,8 @@
   async function markAllRead() {
     const id = $identity;
     if (!id) return;
+    const refusal = formRefusal(askPossibility(() => markReadAnswer()));
+    if (refusal !== null) { error = refusal; return; }
     try {
       await markNotificationsRead(id.secretHex);
       notifications = notifications.map(n => ({ ...n, is_read: true }));
@@ -153,8 +213,11 @@
    *  row that arrived after the user looked survives; then refetch. */
   async function clearAll() {
     const id = $identity;
+    if (!id) return;
+    const refusal = formRefusal(askPossibility(() => clearAnswer()));
+    if (refusal !== null) { error = refusal; return; }
     const upTo = clearUpTo(notifications);
-    if (!id || upTo === null) return;
+    if (upTo === null) return;
     try {
       await clearNotifications(id.secretHex, upTo);
       await load();
@@ -165,20 +228,52 @@
 
 </script>
 
-<h1 data-testid={IDS.PAGE_HEADING}>{t.common.notifications}</h1>
+<!-- One element as the page declares it, in whichever container the seam put
+     it (the primary area below, or the overflow at the end), keeping its id. -->
+{#snippet element(id: string)}
+  {#if id === IDS.PAGE_HEADING}
+    <h1 data-testid={IDS.PAGE_HEADING}>{t.common.notifications}</h1>
+  {:else if id === IDS.ERROR_MESSAGE}
+    <MessageBanner bind:error />
+  {:else if id === IDS.NOTIFICATION_COUNT_BADGE}
+    {#if $identity && !loading}
+      <span data-testid={IDS.NOTIFICATION_COUNT_BADGE} class="badge">{unreadCount} unread</span>
+    {/if}
+  {:else if id === IDS.NOTIFICATION_MARK_READ}
+    {#if $identity}
+      <button
+        data-testid={IDS.NOTIFICATION_MARK_READ} class="btn" onclick={markAllRead}
+        disabled={markReadGate.disabled} title={markReadGate.reason || undefined}
+      >{t.bridges.mark_all_read}</button>
+    {/if}
+  {:else if id === IDS.NOTIFICATION_CLEAR}
+    {#if $identity}
+      <button
+        data-testid={IDS.NOTIFICATION_CLEAR} class="btn" onclick={clearAll}
+        disabled={clearGate.disabled} title={clearGate.reason || undefined}
+      >{t.notifications.clear_all}</button>
+    {/if}
+  {/if}
+{/snippet}
 
-<MessageBanner bind:error />
+{#if firstView.has(IDS.PAGE_HEADING)}{@render element(IDS.PAGE_HEADING)}{/if}
+
+{#if firstView.has(IDS.ERROR_MESSAGE)}{@render element(IDS.ERROR_MESSAGE)}{/if}
 
 {#if !$identity}
   <p class="muted">{t.common.sign_in_required}</p>
-{:else if loading}
-  <p class="muted">{t.common.loading}</p>
 {:else}
+  <!-- The page-wide actions are on screen from the first paint, blocked with
+       their reason (on `title`) until the first list read answers. -->
   <div class="notifications-header">
-    <span data-testid={IDS.NOTIFICATION_COUNT_BADGE} class="badge">{unreadCount} unread</span>
-    <button data-testid={IDS.NOTIFICATION_MARK_READ} class="btn" onclick={markAllRead}>{t.bridges.mark_all_read}</button>
-    <button data-testid={IDS.NOTIFICATION_CLEAR} class="btn" disabled={notifications.length === 0} onclick={clearAll}>{t.notifications.clear_all}</button>
+    {#each [IDS.NOTIFICATION_COUNT_BADGE, IDS.NOTIFICATION_MARK_READ, IDS.NOTIFICATION_CLEAR] as id}
+      {#if firstView.has(id)}{@render element(id)}{/if}
+    {/each}
   </div>
+
+  {#if loading}
+  <p class="muted">{t.common.loading}</p>
+  {:else}
 
   {#if notifications.length === 0}
     <p class="muted">No notifications yet.</p>
@@ -219,7 +314,7 @@
           class:unread={!notif.is_read}
           role="button"
           tabindex="0"
-          onclick={() => openDestination(dest)}
+          onclick={(e) => { if (!endsTextSelection(e.currentTarget)) openDestination(dest); }}
           onkeydown={(e) => { if (e.key === 'Enter') openDestination(dest); }}
         >
           {@render rowBody()}
@@ -234,7 +329,10 @@
       <button data-testid={IDS.NOTIFICATION_DISMISS} class="btn" disabled={notif.retained} onclick={() => dismiss(notif.id)}>{t.notifications.dismiss}</button>
     {/each}
   {/if}
+  {/if}
 {/if}
+
+<PageOverflow overflow={presented.overflow} item={element} />
 
 <style>
   .notifications-header { display: flex; align-items: center; gap: 1rem; margin-bottom: 1rem; }

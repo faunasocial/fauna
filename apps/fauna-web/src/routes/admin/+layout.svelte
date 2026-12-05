@@ -8,6 +8,7 @@
   import { IDS } from '#lib/generated/uiIds';
   import AppShellFrame from '#lib/components/AppShellFrame.svelte';
   import ConnectionStatusIndicator from '#lib/components/ConnectionStatusIndicator.svelte';
+  import { layout } from '#lib/layout.svelte';
 
   // The admin shell is a vertical **sidebar-swap** (admin.md § Navigation
   // model, ratified 2026-06-01, vertical-rail form 2026-06-03): while in the
@@ -76,6 +77,15 @@
     { href: '/app/admin/logs', key: 'admin-logs', label: t.admin.logs_page.title },
   ];
 
+  // compact (§ Navigation model → *Page shape per class*): a push stack. The
+  // admin root is itself a page (the dashboard), so entering admin pushes it;
+  // its `admin-nav-back` opens the rail, the stack's root, whose own
+  // `admin-nav-back` leaves admin as at every other class, and a rail row
+  // pushes its page again.
+  let compact = $derived(layout.cls === 'compact');
+  let railShown = $state(false);
+  let pushed = $derived(!railShown);
+
   function isActive(path: string, href: string): boolean {
     if (href === '/app/admin') return path === '/app/admin' || path === '/app/admin/';
     // `/app/admin/mail` must not light up on `/app/admin/mail-reports`.
@@ -87,10 +97,12 @@
   <div class="loading">{t.common.loading}</div>
 {:else}
   {#snippet sidebarContent()}
+    {#if !(compact && pushed)}
     <a href="/app/conversations" class="nav-back" data-testid={IDS.ADMIN_NAV_BACK}>
       <span class="icon">‹</span>
       <span class="label">{t.admin.exit}</span>
     </a>
+    {/if}
     <div class="admin-title">{t.settings.nest_admin}</div>
     <!-- `connection-status` is a ui.yaml GLOBAL element ("MUST be present on
          every authenticated page in all 7 apps"), and the admin shell is a
@@ -107,14 +119,23 @@
           class="tab"
           class:active={isActive(page.url.pathname, link.href)}
           data-testid={`${IDS.ADMIN_NAV_ROW}[${link.key}]`}
+          onclick={() => (railShown = false)}
         >{link.label}</a>
       {/each}
     </div>
   {/snippet}
   {#snippet mainContent()}
-    {@render children?.()}
+    {#if compact && pushed}
+      <button type="button" class="nav-back pushed-back" data-testid={IDS.ADMIN_NAV_BACK} onclick={() => (railShown = true)}>
+        <span class="icon">‹</span>
+        <span class="label">{t.settings.nest_admin}</span>
+      </button>
+    {/if}
+    {#if !compact || pushed}
+      {@render children?.()}
+    {/if}
   {/snippet}
-  <AppShellFrame sidebar={sidebarContent} main={mainContent} mobileSidebarLayout="scrolling" />
+  <AppShellFrame sidebar={sidebarContent} main={mainContent} compact="push" {pushed} />
 {/if}
 
 <style>
@@ -164,11 +185,10 @@
     background: var(--bg-hover);
   }
 
-  @media (max-width: 768px) {
-    .admin-title { display: none; }
-    .nav-back { padding: 0.5rem 0.75rem; white-space: nowrap; }
-    .nav-back .label { display: none; }
-    .admin-links { flex-direction: row; flex: 1; }
-    .tab { padding: 0.5rem 0.75rem; font-size: 0.8rem; white-space: nowrap; }
+  .pushed-back {
+    padding: 0 0 0.75rem;
+    background: none;
+    border: none;
+    cursor: pointer;
   }
 </style>

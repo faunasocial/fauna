@@ -6,6 +6,7 @@ import shlex
 import shutil
 import signal
 import sqlite3
+import struct
 import subprocess
 import tempfile
 import time
@@ -210,6 +211,16 @@ class IosInProcessDriver(InProcessAgentDriver):
     APP_NAME = "ios"
     FFI_RECIPE = "apple-ffi-test-sim"
 
+    # Text selection (`e2e-conventions.md` § Driver primitives → *Reading
+    # whether text can be selected*; the routes are web's, by name and shape).
+    # The agent's ``/element/select-text`` makes the person's long-press in the
+    # app's own process (`Testing/TextSelectionRead.swift`) and answers what the
+    # platform offered: an in-place selection (``selected``), or the edit menu's
+    # Copy action (``copy_offered``, counted by UIKit's own Copy label), which
+    # it takes down before replying. ``/page/selection`` reads the in-place
+    # selection back, ``""`` where the platform gave the menu.
+    _serves_select_text = True
+
     # Same real POST /element/scroll-into-view as macOS — the route lives in the
     # SHARED FaunaKit automation server, so both apple apps gained it in one
     # change (see `MacosInProcessDriver` for the note). On iOS the walk finds the
@@ -285,6 +296,56 @@ class IosInProcessDriver(InProcessAgentDriver):
 
     def is_mobile(self) -> bool:
         return True
+
+    def layout_class(self) -> str:
+        """The class the app published (`FaunaLayout`, FaunaKit's one
+        observer — an iPhone reads compact, an iPad window medium and wider).
+        A build publishing no class is one whose layout follows the app, and
+        ios's fixed layout is the bottom bar + More hub: compact."""
+        if self.get_state("layout_class") is None:
+            return "compact"
+        return super().layout_class()
+
+    def set_window_size(self, layout_class: str, *, short: bool = False,
+                        timeout: float = 15.0) -> None:
+        """A declared absence: ios walks at its device's class only
+        (`e2e-systematic-ui-walks.md` § Layout classes)."""
+        raise NotImplementedError(
+            f"ios cannot size its window (asked for {layout_class!r}); "
+            "it walks at its device's class only"
+        )
+
+    #: Ceiling for a turn to reach the app's measured size — a broken turn's
+    #: bound, never a subject (convention 14).
+    _ORIENTATION_BUDGET_S = 15.0
+
+    def set_orientation(self, orientation: str) -> tuple[float, float]:
+        """Turn the device to ``"landscape"`` or ``"portrait"`` and wait until
+        the app measures a window of that shape (``layout_size``, FaunaKit's
+        one observer) — how a test reaches a phone's short window
+        (`docs/goal/ui/README.md` § Navigation model → *Floors — width and
+        height*: a phone in landscape is short). A phone's window is turned,
+        never sized (:meth:`set_window_size` stays a declared absence).
+        Returns the measured ``(width, height)`` in points. The agent's
+        ``device_set_orientation`` refuses loudly on a bad payload or a turn
+        the scene declines (convention 11)."""
+        if orientation not in ("landscape", "portrait"):
+            raise ValueError(f"orientation must be landscape or portrait, not {orientation!r}")
+        self.call_command("device_set_orientation", {"orientation": orientation})
+        deadline = time.monotonic() + self._ORIENTATION_BUDGET_S
+        size = None
+        while time.monotonic() < deadline:
+            size = self.get_state("layout_size")
+            if isinstance(size, dict):
+                w, h = float(size["width"]), float(size["height"])
+                if (w > h) == (orientation == "landscape"):
+                    return w, h
+            time.sleep(0.2)
+        raise AssertionError(
+            f"the app never measured a {orientation} window after "
+            f"device_set_orientation (last layout_size {size!r}, "
+            f"error {self.get_state('error')!r})"
+        )
 
     def app_support_dir(self) -> str | None:
         """This launch's ``Library/Application Support`` — where the app's
@@ -783,6 +844,63 @@ class IosInProcessDriver(InProcessAgentDriver):
             capture_output=True, text=True, timeout=_SIMCTL_CONTROL_S, check=False,
         )
         return out.returncode == 0 and out.stdout.strip() in self._BACKUP_EXCLUDE_VALUES
+
+    #: How long `capture_window` waits for two consecutive frames to agree.
+    CAPTURE_SETTLE_S = 20.0
+
+    def capture_window(self, name: str, width_dip: int, height_dip: int) -> dict:
+        """`PlatformDriver.capture_window` on the simulator: the app is the
+        device's whole screen, so the "window" is the device's screen at its
+        own size — `width_dip`/`height_dip` are a desktop window's and are not
+        used; the display class picks the device (`store_listing_ios_app`).
+
+        `simctl io screenshot` reads the simulated display alone, never the
+        host's, so no other window can land in the image. The status bar is
+        overridden first (a fixed time, full battery and bars) so a shot shows
+        nothing of the box's own state. Settled means two consecutive frames
+        were byte-identical within `CAPTURE_SETTLE_S`."""
+        udid = self._udid
+        if not udid:
+            raise RuntimeError("capture_window: the driver has no simulator (launch first)")
+        bar = _run_simctl(
+            ["xcrun", "simctl", "status_bar", udid, "override", "--time", "9:41",
+             "--dataNetwork", "wifi", "--wifiMode", "active", "--wifiBars", "3",
+             "--cellularMode", "active", "--cellularBars", "4",
+             "--batteryState", "charged", "--batteryLevel", "100"],
+            what="status_bar override", timeout=30, best_effort=True,
+        )
+        if bar.returncode != 0:
+            raise RuntimeError(
+                f"simctl status_bar override failed (rc={bar.returncode}): "
+                f"{(bar.stderr or '').strip()} — a shot would show the box's own clock")
+        out_dir = Path(tempfile.mkdtemp(prefix=f"fauna-ios-capture-{name}-"))
+        previous: bytes | None = None
+        settled = False
+        path = out_dir / f"{name}-0.png"
+        deadline = time.monotonic() + self.CAPTURE_SETTLE_S
+        i = 0
+        while True:
+            path = out_dir / f"{name}-{i}.png"
+            shot = _run_simctl(
+                ["xcrun", "simctl", "io", udid, "screenshot", "--type=png", str(path)],
+                what="io screenshot", timeout=60,
+            )
+            if shot.returncode != 0 or not path.exists():
+                raise RuntimeError(
+                    f"simctl io screenshot failed (rc={shot.returncode}): "
+                    f"{(shot.stderr or '').strip()}")
+            data = path.read_bytes()
+            if data == previous:
+                settled = True
+                break
+            previous = data
+            i += 1
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)  # sleep-ok: frame cadence inside a deadline poll
+        width, height = struct.unpack(">II", previous[16:24]) if previous else (0, 0)
+        return {"path": str(path), "width": width, "height": height,
+                "scale": None, "settled": settled}
 
     def app_log_text(self) -> str | None:
         """This launch's on-disk app log — the client's own account of itself,

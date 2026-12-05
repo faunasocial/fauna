@@ -10,8 +10,48 @@ struct SnapshotFileListView: View {
     /// this view no longer runs a read of its own.
     let snapshotId: Int64
     var vm: BackupsMachineVM
+    /// Painted as a pane beside (or pushed over) the snapshot list in a wider
+    /// window rather than pushed onto the iPhone stack (`docs/goal/ui/README.md`
+    /// § Navigation model → *Page shape per class*). Embedded, the pane names
+    /// its snapshot in a header of its own instead of taking the navigation
+    /// title (the page's title stays Backups), and it paints no error banner:
+    /// the page's own bottom banner is on screen beside it, and a second one
+    /// would put two `error-message` ids up at once.
+    var embedded: Bool = false
+    @Environment(FaunaClient.self) private var client: FaunaClient?
 
     var body: some View {
+        if embedded {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(L.backups.snapshot(id: String(snapshotId)))
+                    .font(.headline)
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                Divider()
+                fileList
+            }
+        } else {
+            fileList
+                .navigationTitle(L.backups.snapshot(id: String(snapshotId)))
+                .faunaShortWindowHeader()
+                // This screen is PUSHED over `SnapshotListView`, whose own bottom
+                // banner is off screen while it is up — without this one a
+                // download refusal painted the VM's `errorMessage` where nobody
+                // could see it (convention 11: an automation command is honoured
+                // or fails visibly).
+                .safeAreaInset(edge: .bottom) {
+                    if let error = vm.errorMessage {
+                        ErrorBanner(message: error)
+                            .padding()
+                    }
+                }
+        }
+        // `snapshot-check-button` lives on the Backups landing page
+        // (`SnapshotListView`'s toolbar, matching macOS `BackupSplitView` and
+        // ui.yaml's flat `backups` page element scope) — not here.
+    }
+
+    private var fileList: some View {
         // Eager `ScrollView { VStack }`, NOT a lazy `List` (rule 6 —
         // apple-e2e-automation.md § Registration rules): the indexed
         // `snapshot-file-download-button` per row needs every row to
@@ -54,6 +94,10 @@ struct SnapshotFileListView: View {
                             .automationActivate(Ids.snapshotFileDownloadButton) {
                                 Task { await downloadFile(file) }
                             }
+                            // The carve-out has no wire kind: its offline gate
+                            // is the shared carve-out answer, asked again by
+                            // the press.
+                            .faunaPossible(carveOutAnswer(client))
                         }
                     }
                     .padding(.vertical, 8)
@@ -69,20 +113,6 @@ struct SnapshotFileListView: View {
         // notice line when one stands in for the list. Mirrors macOS
         // MacSnapshotFileListView.
         .automationValue(Ids.snapshotDetailFiles, text: { vm.detailNoticeText ?? "" })
-        .navigationTitle(L.backups.snapshot(id: String(snapshotId)))
-        // This screen is PUSHED over `SnapshotListView`, whose own bottom banner
-        // is off screen while it is up — without this one a download refusal
-        // painted the VM's `errorMessage` where nobody could see it (convention
-        // 11: an automation command is honoured or fails visibly).
-        .safeAreaInset(edge: .bottom) {
-            if let error = vm.errorMessage {
-                ErrorBanner(message: error)
-                    .padding()
-            }
-        }
-        // `snapshot-check-button` lives on the Backups landing page
-        // (`SnapshotListView`'s toolbar, matching macOS `BackupSplitView` and
-        // ui.yaml's flat `backups` page element scope) — not here.
     }
 
     /// Fetch the file's bytes then save them through the shared
@@ -94,7 +124,7 @@ struct SnapshotFileListView: View {
         // targets share one refusal instead of each dropping the command
         // silently — convention 11, see the VM's doc comment.
         guard let data = await vm.downloadSnapshotFile(
-            snapshotId: snapshotId, path: file.path)
+            snapshotId: snapshotId, path: file.path, carveOut: carveOutAnswer(client))
         else { return }
         let name = (file.path as NSString).lastPathComponent
         try? SnapshotFileSaver.save(suggestedFileName: name, data: data)

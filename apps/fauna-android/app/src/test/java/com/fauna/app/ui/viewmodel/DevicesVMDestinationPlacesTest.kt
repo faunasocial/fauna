@@ -150,7 +150,9 @@ class DevicesVMDestinationPlacesTest {
     fun aGoodRowReadLeavesAGesturesErrorStanding() = runTest {
         val reconnect = MutableSharedFlow<Unit>(replay = 0, extraBufferCapacity = 1)
         val (vm, api) = makeVm(reconnect)
-        whenever(api.folderDestinationsList(7L)).thenReturn(emptyList())
+        // The row's read lists dest-1 unattached, so the shared attach answer
+        // lets the gesture through to fail on its own.
+        whenever(api.folderDestinationsList(7L)).thenReturn(listOf(place("dest-1", "Offsite", attached = false)))
         whenever(api.folderDestinationAttach(7L, "dest-1")).thenThrow(RuntimeException("nest unreachable"))
 
         vm.setFolderExpanded("photos", 7L, true)
@@ -186,6 +188,9 @@ class DevicesVMDestinationPlacesTest {
     fun attachRepaintsFromTheMutationsOwnReReadNeverAnOptimisticFlip() = runTest {
         val (vm, api) = makeVm()
         val attached = place("dest-1", "Offsite", attached = true, folderSet = "__folder/aa/7")
+        // The press asks the shared attach answer over the row's read first.
+        whenever(api.folderDestinationsList(7L)).thenReturn(listOf(place("dest-1", "Offsite", attached = false)))
+        vm.loadFolderDestinationPlaces("photos", 7L)
         whenever(api.folderDestinationAttach(7L, "dest-1")).thenReturn(listOf(attached))
 
         vm.attachFolderDestination("photos", 7L, "dest-1")
@@ -197,6 +202,9 @@ class DevicesVMDestinationPlacesTest {
     @Test
     fun attachFailureSetsSharingErrorAndLeavesPlacesUntouched() = runTest {
         val (vm, api) = makeVm()
+        val before = listOf(place("dest-1", "Offsite", attached = false))
+        whenever(api.folderDestinationsList(7L)).thenReturn(before)
+        vm.loadFolderDestinationPlaces("photos", 7L)
         whenever(api.folderDestinationAttach(7L, "dest-1")).thenThrow(RuntimeException("nest unreachable"))
 
         vm.attachFolderDestination("photos", 7L, "dest-1")
@@ -205,7 +213,7 @@ class DevicesVMDestinationPlacesTest {
             "Failed to change the folder's destination places: nest unreachable",
             vm.sharingError.value,
         )
-        assertNull(vm.folderDestinationPlaces.value["photos"])
+        assertEquals(before, vm.folderDestinationPlaces.value["photos"])
     }
 
     @Test

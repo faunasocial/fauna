@@ -91,6 +91,21 @@ def canonical_pages() -> list[str]:
 FOCUS_RING_STEPS = 24
 
 
+def walk_classes(driver) -> list:
+    """The layout classes a driver-level walk runs at: every class when the
+    driver can size its window (``set_window_size``), else ``[None]`` — one
+    pass at the app's fixed class (`e2e-systematic-ui-walks.md` § Layout
+    classes; ios and android walk at their device's class only). Probed with
+    the class the app is already in, so the probe moves nothing."""
+    from drivers.base import LAYOUT_CLASSES
+
+    try:
+        driver.set_window_size(driver.layout_class())
+    except NotImplementedError:
+        return [None]
+    return list(LAYOUT_CLASSES)
+
+
 @dataclass
 class WalkReport:
     """What a sweep observed — the non-vacuity evidence, not just a verdict.

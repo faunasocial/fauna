@@ -36,6 +36,7 @@ struct NewThreadComposeView: View {
         }
         .navigationTitle(L.conversations.list.newConversation)
         .navigationBarTitleDisplayMode(.inline)
+        .faunaShortWindowHeader()
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button(L.common.cancel) { discardDraft() }

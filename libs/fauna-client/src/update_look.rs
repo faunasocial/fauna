@@ -5,12 +5,20 @@
 //! and no more — it answers when the user asks, and once per sign-in it looks
 //! by itself and shows the same notice. Never a timer, never a download, never
 //! a self-replacement. This module is the shared half of both: the HTTP round
-//! trip to the release feed ([`fetch_latest_release`]), the asked check
+//! trip to the release feed ([`fetch_releases`]), the asked check
 //! ([`check_for_newer_release`]) and the sign-in look ([`look_at_sign_in`]),
 //! so no app keeps its own copy of any. Rust apps call them directly; windows
 //! and macOS reach the same functions through `fauna-ffi`'s `version` module.
-//! What the feed looks like and what counts as *newer* stay in
-//! `fauna_core::version`.
+//! What the feed looks like, which files are an app's and what counts as
+//! *newer* stay in `fauna_core::version`.
+//!
+//! **Only a release that holds this app's file is offered** (`installers/README.md`
+//! § Knowing a newer version is out → *Only a release that holds this app's
+//! file*). Every function here takes the calling app's
+//! [`AppFile`](fauna_core::version::AppFile): the asked check reads the release
+//! list and offers the newest release holding that file, and the sign-in look
+//! reads the nest's per-app field — so a patch release of the nest alone is
+//! offered to no app.
 //!
 //! **A failed look is silent.** The asked check reports its own failure where
 //! the user pressed the button; the unasked look has nobody waiting on it, so
@@ -26,25 +34,26 @@
 
 use std::future::Future;
 
+use fauna_core::version::AppFile;
 use fauna_protocol::RpcRequester;
 #[cfg(test)]
 use fauna_protocol::discovery::NestInfoReply;
 
-/// Read the release feed's "newest release" answer off `origin` (production:
-/// `fauna_core::version::GITHUB_API_ORIGIN`; under e2e automation, the
-/// harness's stub feed) and return its body.
+/// Read the release feed's list of published releases off `origin`
+/// (production: `fauna_core::version::GITHUB_API_ORIGIN`; under e2e
+/// automation, the harness's stub feed) and return its body.
 ///
 /// `user_agent` names the calling app (`fauna-tui/0.1.2`) — the feed's host
 /// refuses requests without one. Any HTTP status comes back as a body: a
 /// rate-limit or not-found answer is not the feed's shape, and
-/// `fauna_core::version::newer_release_from_latest_json` folds it to "no
-/// update", so callers never special-case the status.
-pub async fn fetch_latest_release(
+/// `fauna_core::version::newer_release_for_app_from_list_json` folds it to
+/// "no update", so callers never special-case the status.
+pub async fn fetch_releases(
     http: &reqwest::Client,
     origin: &str,
     user_agent: &str,
 ) -> Result<String, reqwest::Error> {
-    http.get(fauna_core::version::latest_release_api_url(origin))
+    http.get(fauna_core::version::releases_api_url(origin))
         .header("User-Agent", user_agent)
         .send()
         .await?
@@ -66,10 +75,15 @@ pub enum NewerReleaseCheck {
 }
 
 /// The asked check: one round trip to the feed, folded into the answer the
-/// door paints. Unlike [`look_at_sign_in`], a failure is reported — the user
-/// is waiting on it. `fetch` produces the feed body — in production
-/// [`fetch_latest_release`] (see [`check_for_newer_release_over_http`]).
-pub async fn check_for_newer_release<F, Fut, E>(current: &str, fetch: F) -> NewerReleaseCheck
+/// door paints — the newest release holding `app`'s file, when it is newer
+/// than `current`. Unlike [`look_at_sign_in`], a failure is reported — the
+/// user is waiting on it. `fetch` produces the feed body — in production
+/// [`fetch_releases`] (see [`check_for_newer_release_over_http`]).
+pub async fn check_for_newer_release<F, Fut, E>(
+    current: &str,
+    app: AppFile,
+    fetch: F,
+) -> NewerReleaseCheck
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<String, E>>,
@@ -82,11 +96,11 @@ where
             return NewerReleaseCheck::Failed;
         }
     };
-    match fauna_core::version::newer_release_from_latest_json(current, &body) {
+    match fauna_core::version::newer_release_for_app_from_list_json(current, app, &body) {
         Some(tag) => NewerReleaseCheck::Newer { tag },
-        // Not newer, or not the feed's shape: the shared parse folds both to
-        // "no update" — but a body that is not even JSON is a failed check,
-        // not an up-to-date one.
+        // Not newer, no release holding this app's file, or not the feed's
+        // shape: the shared parse folds all three to "no update" — but a body
+        // that is not even JSON is a failed check, not an up-to-date one.
         None if serde_json::from_str::<serde_json::Value>(&body).is_ok() => {
             NewerReleaseCheck::UpToDate
         }
@@ -101,12 +115,14 @@ pub async fn check_for_newer_release_over_http(
     origin: &str,
     user_agent: &str,
     current: &str,
+    app: AppFile,
 ) -> NewerReleaseCheck {
-    check_for_newer_release(current, || fetch_latest_release(http, origin, user_agent)).await
+    check_for_newer_release(current, app, || fetch_releases(http, origin, user_agent)).await
 }
 
 /// The once-per-sign-in look: whether the nest the app has just signed in to
-/// knows of a release newer than `current`, as that release's tag (`v0.2.0`,
+/// knows of a release newer than `current` that holds `app`'s file, as that
+/// release's tag (`v0.2.0`,
 /// the spelling the notice and [`fauna_core::version::release_page_url`]
 /// take) — or `None` when it does not, when it says nothing (an older nest,
 /// its update check off), or when the read failed (silent by rule).
@@ -117,9 +133,18 @@ pub async fn check_for_newer_release_over_http(
 /// and that read is the connection's shared one
 /// ([`fauna_protocol::read_nest_info`]), so a settings landing loaded on the
 /// same connection draws no second.
-pub async fn look_at_sign_in<R: RpcRequester>(nest: &R, current: &str) -> Option<String> {
+pub async fn look_at_sign_in<R: RpcRequester>(
+    nest: &R,
+    current: &str,
+    app: AppFile,
+) -> Option<String> {
     match fauna_protocol::read_nest_info(nest).await {
-        Ok(reply) => newer_release_from_nest(current, reply.newest_release.as_deref()),
+        Ok(reply) => newer_release_from_nest(
+            current,
+            app,
+            reply.newest_release.as_deref(),
+            reply.newest_release_for.as_ref(),
+        ),
         Err(e) => {
             tracing::debug!("[update_look] sign-in look failed silently: {e}");
             None
@@ -128,9 +153,24 @@ pub async fn look_at_sign_in<R: RpcRequester>(nest: &R, current: &str) -> Option
 }
 
 /// The pure half of [`look_at_sign_in`]: the tag to paint for the newest
-/// release a nest reported, when it is newer than `current`.
-pub fn newer_release_from_nest(current: &str, newest_release: Option<&str>) -> Option<String> {
-    let newest = newest_release?.trim_start_matches('v');
+/// release holding `app`'s file a nest reported, when it is newer than
+/// `current`.
+///
+/// A nest that reports the per-app field (`newest_release_for`) is read by
+/// it alone: no entry for `app` means no release holds its file, so no
+/// notice, whatever `newest_release` says. A nest that predates the field
+/// sends only `newest_release`, and the app compares that version alone.
+pub fn newer_release_from_nest(
+    current: &str,
+    app: AppFile,
+    newest_release: Option<&str>,
+    newest_release_for: Option<&std::collections::BTreeMap<String, String>>,
+) -> Option<String> {
+    let newest = match newest_release_for {
+        Some(per_app) => per_app.get(app.key())?.as_str(),
+        None => newest_release?,
+    }
+    .trim_start_matches('v');
     fauna_core::version::is_newer(current, newest).then(|| format!("v{newest}"))
 }
 
@@ -174,6 +214,23 @@ mod tests {
                 asked: Default::default(),
             }
         }
+
+        /// A nest that reports the per-app field beside the newest release.
+        fn reporting_per_app(newest_release: &str, per_app: &[(&str, &str)]) -> Self {
+            Self {
+                reply: Ok(NestInfoReply {
+                    newest_release: Some(newest_release.to_owned()),
+                    newest_release_for: Some(
+                        per_app
+                            .iter()
+                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                            .collect(),
+                    ),
+                    ..Default::default()
+                }),
+                asked: Default::default(),
+            }
+        }
     }
 
     impl RpcRequester for Nest {
@@ -198,7 +255,7 @@ mod tests {
     async fn the_sign_in_look_reads_the_nests_newest_release_and_nothing_else() {
         let nest = Nest::reporting(Some("0.2.0"));
         assert_eq!(
-            look_at_sign_in(&nest, "0.1.2").await,
+            look_at_sign_in(&nest, "0.1.2", TUI).await,
             Some("v0.2.0".to_owned())
         );
         assert_eq!(*nest.asked.lock().unwrap(), vec!["fauna.nest.info"]);
@@ -207,19 +264,22 @@ mod tests {
     #[tokio::test]
     async fn a_nest_that_says_nothing_or_nothing_newer_means_no_notice() {
         // An older nest, or one whose update check is off: no field.
-        assert_eq!(look_at_sign_in(&Nest::reporting(None), "0.1.2").await, None);
+        assert_eq!(
+            look_at_sign_in(&Nest::reporting(None), "0.1.2", TUI).await,
+            None
+        );
         // At or behind the running version.
         assert_eq!(
-            look_at_sign_in(&Nest::reporting(Some("0.1.2")), "0.1.2").await,
+            look_at_sign_in(&Nest::reporting(Some("0.1.2")), "0.1.2", TUI).await,
             None
         );
         assert_eq!(
-            look_at_sign_in(&Nest::reporting(Some("0.1.0")), "0.1.2").await,
+            look_at_sign_in(&Nest::reporting(Some("0.1.0")), "0.1.2", TUI).await,
             None
         );
         // Not a version at all: no spurious notice.
         assert_eq!(
-            look_at_sign_in(&Nest::reporting(Some("soon")), "0.1.2").await,
+            look_at_sign_in(&Nest::reporting(Some("soon")), "0.1.2", TUI).await,
             None
         );
         // The read failed: silent.
@@ -227,7 +287,29 @@ mod tests {
             reply: Err("disconnected"),
             asked: Default::default(),
         };
-        assert_eq!(look_at_sign_in(&unreachable, "0.1.2").await, None);
+        assert_eq!(look_at_sign_in(&unreachable, "0.1.2", TUI).await, None);
+    }
+
+    /// A nest whose newest release is a patch release of the nest alone
+    /// reports it, and beside it each app's newest release holding its file:
+    /// the app is offered its own, never the nest-only one.
+    #[tokio::test]
+    async fn the_sign_in_look_offers_only_a_release_holding_this_apps_file() {
+        let nest = Nest::reporting_per_app("0.1.7", &[("tui-linux", "0.1.6")]);
+        assert_eq!(
+            look_at_sign_in(&nest, "0.1.5", TUI).await,
+            Some("v0.1.6".to_owned())
+        );
+        let nest = Nest::reporting_per_app("0.1.7", &[("tui-linux", "0.1.6")]);
+        assert_eq!(look_at_sign_in(&nest, "0.1.6", TUI).await, None);
+        // No release holds this app's file: no notice, whatever is newest.
+        let nest = Nest::reporting_per_app("0.1.7", &[("tui-linux", "0.1.6")]);
+        assert_eq!(
+            look_at_sign_in(&nest, "0.1.0", AppFile::MacosDesktop).await,
+            None
+        );
+        let nest = Nest::reporting_per_app("0.1.7", &[]);
+        assert_eq!(look_at_sign_in(&nest, "0.1.0", TUI).await, None);
     }
 
     #[test]
@@ -241,26 +323,36 @@ mod tests {
         assert_eq!(keep_the_newer(None, None), None);
     }
 
+    const TUI: AppFile = AppFile::TuiLinux;
+
+    /// A release list in which `v0.2.0` holds the linux terminal app's file.
+    const LIST: &str =
+        r#"[{"tag_name":"v0.2.0","assets":[{"name":"fauna-tui-x86_64-linux.tar.gz"}]}]"#;
+
     async fn ask(current: &str, answer: Result<&str, &str>) -> NewerReleaseCheck {
         let answer = answer.map(str::to_owned).map_err(str::to_owned);
-        check_for_newer_release(current, || async move { answer }).await
+        check_for_newer_release(current, TUI, || async move { answer }).await
     }
 
     #[tokio::test]
     async fn the_asked_check_tells_its_three_answers_apart() {
         assert_eq!(
-            ask("0.1.2", Ok(r#"{"tag_name":"v0.2.0"}"#)).await,
+            ask("0.1.2", Ok(LIST)).await,
             NewerReleaseCheck::Newer {
                 tag: "v0.2.0".to_owned()
             }
         );
-        assert_eq!(
-            ask("0.2.0", Ok(r#"{"tag_name":"v0.2.0"}"#)).await,
-            NewerReleaseCheck::UpToDate
-        );
+        assert_eq!(ask("0.2.0", Ok(LIST)).await, NewerReleaseCheck::UpToDate);
         // A feed behind the running build is up to date too.
+        assert_eq!(ask("0.3.0", Ok(LIST)).await, NewerReleaseCheck::UpToDate);
+        // A newer release holding no file for this app (a nest-only patch
+        // release) is no update: up to date.
         assert_eq!(
-            ask("0.3.0", Ok(r#"{"tag_name":"v0.2.0"}"#)).await,
+            ask(
+                "0.1.2",
+                Ok(r#"[{"tag_name":"v0.2.0","assets":[{"name":"fauna-nest-x86_64-linux"}]}]"#)
+            )
+            .await,
             NewerReleaseCheck::UpToDate
         );
         // The feed answered in JSON, just not with a release (a rate limit):
@@ -293,7 +385,7 @@ mod tests {
             let n = sock.read(&mut buf).await.unwrap();
             let request = String::from_utf8_lossy(&buf[..n]);
             assert!(
-                request.starts_with("GET /repos/faunasocial/fauna/releases/latest "),
+                request.starts_with("GET /repos/faunasocial/fauna/releases "),
                 "{request}"
             );
             assert!(
@@ -312,10 +404,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_http_check_reads_the_shared_endpoint_and_fails_out_loud() {
-        let origin = serve_once(r#"{"tag_name":"v9.9.9"}"#).await;
+        let origin = serve_once(
+            r#"[{"tag_name":"v9.9.9","assets":[{"name":"fauna-tui-x86_64-linux.tar.gz"}]}]"#,
+        )
+        .await;
         let http = reqwest::Client::new();
         assert_eq!(
-            check_for_newer_release_over_http(&http, &origin, "fauna-test/0", "0.1.2").await,
+            check_for_newer_release_over_http(&http, &origin, "fauna-test/0", "0.1.2", TUI).await,
             NewerReleaseCheck::Newer {
                 tag: "v9.9.9".to_owned()
             }
@@ -325,7 +420,7 @@ mod tests {
             format!("http://{}", l.local_addr().unwrap())
         };
         assert_eq!(
-            check_for_newer_release_over_http(&http, &closed, "fauna-test/0", "0.1.2").await,
+            check_for_newer_release_over_http(&http, &closed, "fauna-test/0", "0.1.2", TUI).await,
             NewerReleaseCheck::Failed
         );
     }

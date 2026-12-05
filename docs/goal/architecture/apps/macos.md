@@ -53,7 +53,7 @@ The app manages three separate windows rather than a single full-screen view:
 
 | Window | Purpose |
 |--------|---------|
-| Main (`minWidth: 800, minHeight: 500`; `defaultSize` 1100×700) | Primary content: feed, conversations, contacts, calendar |
+| Main (`minWidth: 320, minHeight: 480` — the layout classes' desktop floor, `../../ui/README.md` § Navigation model — with `defaultSize` 1280×800; the navigation follows the class — labelled sidebar in expanded and large, icon rail in medium, bottom bar + More hub in compact, `../../ui/README.md` § Navigation model → *Implementation status today*) | Primary content: feed, conversations, contacts, calendar |
 | Settings | Preferences panel (replaces iOS bottom sheet) |
 | Onboarding | First-run registration and nest connection |
 
@@ -133,7 +133,7 @@ Settings are presented in-window as a **sidebar-swap rail shell** (`SettingsShel
 
 ### Quick Switcher
 
-Cmd+K opens a floating quick switcher overlay (`Commands/QuickSwitcher.swift`) for fast navigation to contacts, conversations, and posts. Not present on iOS.
+Cmd+K opens the quick switcher (`Commands/QuickSwitcher.swift`), a sheet over the main window capped to the window's width (`.faunaSheetWidth`), for fast navigation to conversations (groups included), files and sidebar pages. Escape or a pick dismisses it; a pick navigates to the target. Contacts and posts are not searched. Not present on iOS.
 
 ### Backup UI
 

@@ -560,7 +560,6 @@ def _severance_owed(port: int, reader: dict, room: str) -> bool | None:
 
 
 @pytest.mark.feature("group-conversations")
-@pytest.mark.requires_surface("community-room-rekey-retry")
 def test_a_removal_whose_rekey_fails_says_so_and_the_next_pass_completes_it(
     room_seat_pair, nest_instance
 ):

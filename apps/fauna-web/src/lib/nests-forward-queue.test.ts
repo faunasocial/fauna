@@ -18,10 +18,9 @@ function assertEquals<T>(actual: T, expected: T): void {
   }
 }
 
-Deno.test('an absent or empty queue paints no block', () => {
+Deno.test('an unreported queue paints no block', () => {
   assertEquals(forwardQueueView(null), null);
   assertEquals(forwardQueueView(undefined), null);
-  assertEquals(forwardQueueView({ queued: 0, stuck: 0, last_error: 'stale' }), null);
 });
 
 Deno.test('a waiting queue paints the count, the stuck hint and the reason', () => {

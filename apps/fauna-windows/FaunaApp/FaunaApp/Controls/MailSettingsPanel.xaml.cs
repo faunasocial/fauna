@@ -73,10 +73,29 @@ public sealed partial class MailSettingsPanel : UserControl
     // Guards the programmatic IsOn sets in PaintAccount from re-firing Toggled.
     private bool _suppressAccount;
 
+    // The enable toggle's last-painted answer (MailEnableToggle, FaunaApp.Core): the
+    // toggle's action asks it before it runs, so a press that slips past the disabled
+    // paint refuses with the same reason. A failed machine build is its unbuilt arm.
+    private PossibilityPaint _enableAnswer;
+    private bool _machineBuildFailed;
+
+    // The one store-ready wait this page holds while its first hydrate is unread
+    // (MailStoreReread); cancelled when the page is left.
+    private System.Threading.CancellationTokenSource? _storeReadyWait;
+
     public MailSettingsPanel()
     {
         this.InitializeComponent();
-        Unloaded += (_, _) => AftermathSettled.Settled -= OnAftermathSettled;
+        // Never live before its read: the machine is not built yet.
+        PaintEnableToggle(snapshot: null);
+        Unloaded += (_, _) =>
+        {
+            AftermathSettled.Settled -= OnAftermathSettled;
+            // Dropped at once, so a page loaded again before the cancelled wait
+            // unwinds starts its own (the wait disposes its source itself).
+            _storeReadyWait?.Cancel();
+            _storeReadyWait = null;
+        };
         // Both set_forward_* kinds are OnlineOnly (offline_class.rs); the commit paths
         // are the Enter handlers on these inputs.
         ForwardAllToInput.FaunaGate("fauna.bridges.set_forward_all_to");
@@ -116,25 +135,56 @@ public sealed partial class MailSettingsPanel : UserControl
         // secret (sign submission tokens + key the account plane) + node_url (derive the MUA
         // connection details) the machine needs — see mail_admin.rs
         // build_mail_settings_machine.
-        _machine = await _clients.Rpc.BuildMailSettingsMachineAsync();
+        try
+        {
+            _machine = await _clients.Rpc.BuildMailSettingsMachineAsync();
+            _machineBuildFailed = false;
+        }
+        catch
+        {
+            _machineBuildFailed = true;
+            throw;
+        }
     }
 
     private async Task LoadAsync()
     {
-        if (_clients is null) return;
+        if (_clients?.Rpc is not { } rpc) return;
         LoadingRing.IsActive = true;
         LoadingRing.Visibility = Visibility.Visible;
+        // Until the machine's first read resolves the toggle is blocked, still loading
+        // (mail-settings.md § Errors & edge cases, *Controls wait for their reads*) —
+        // a retried build too, until it fails again.
+        if (_machine is null)
+        {
+            _machineBuildFailed = false;
+            PaintEnableToggle(snapshot: null);
+        }
         try
         {
             await EnsureMachineAsync();
+            var machine = _machine!;
+            // Taken before the read, so a store-ready edge landing while it is
+            // refused is still seen (StoreReadyEdge).
+            var seenReady = rpc.StoreReady.Generation;
             // The transport already tolerates the post-login connect race for a
             // single RPC (transport.md § Request lifecycle step 3) — no app-level
-            // retry needed here.
-            await _machine!.Hydrate();
-            RenderSnapshot(_machine!.Snapshot());
+            // retry needed here. A refusal is captured in the machine's own snapshot
+            // (read stays false), which is painted either way.
+            Exception? refused = null;
+            try { await machine.Hydrate(); }
+            catch (Exception ex) { refused = ex; }
+            var snap = machine.Snapshot();
+            RenderSnapshot(snap);
+            if (refused is not null && string.IsNullOrEmpty(snap.error))
+                ErrorChanged?.Invoke(Strings.Error(refused));
+            // Refused because the account store had not come up yet: read again the
+            // moment it does, so waiting alone makes the toggle live.
+            _ = RereadAtStoreReadyAsync(machine, rpc, seenReady);
         }
         catch (Exception ex)
         {
+            if (_machine is null) PaintEnableToggle(snapshot: null);
             ErrorChanged?.Invoke(Strings.Error(ex));
         }
         finally
@@ -142,6 +192,46 @@ public sealed partial class MailSettingsPanel : UserControl
             LoadingRing.IsActive = false;
             LoadingRing.Visibility = Visibility.Collapsed;
         }
+    }
+
+    /// <summary>The store-ready edge's re-read of this page's healing hydrate
+    /// (<see cref="MailStoreReread"/>): while the machine's live snapshot is unread,
+    /// wait for an edge newer than <paramref name="seenReady"/>, hydrate once and
+    /// repaint. One wait per page; leaving the page cancels it.</summary>
+    private async Task RereadAtStoreReadyAsync(MailSettingsMachine machine, INestRpcClient rpc, long seenReady)
+    {
+        if (_storeReadyWait is not null || machine.Snapshot().read) return;
+        var wait = new System.Threading.CancellationTokenSource();
+        _storeReadyWait = wait;
+        try
+        {
+            var reread = await MailStoreReread.RereadAtStoreReadyAsync(
+                read: () => machine.Snapshot().read,
+                storeReady: () => rpc.StoreReady.WhenAfterAsync(seenReady, wait.Token),
+                hydrate: () => machine.Hydrate());
+            if (reread && ReferenceEquals(machine, _machine)) RenderSnapshot(machine.Snapshot());
+        }
+        catch (OperationCanceledException)
+        {
+            // The page was left: its next visit reads on its own.
+        }
+        finally
+        {
+            if (ReferenceEquals(_storeReadyWait, wait)) _storeReadyWait = null;
+            wait.Dispose();
+        }
+    }
+
+    /// <summary>Paint <c>mail-settings-enabled-toggle</c> from its shared answer
+    /// (<see cref="MailEnableToggle"/>). The unavailable notice already states the
+    /// unavailable reason, so the toggle's own reason line carries only the others
+    /// (still loading, could not be loaded) — never the same sentence twice.</summary>
+    private void PaintEnableToggle(MailSettingsSnapshot? snapshot)
+    {
+        _enableAnswer = MailEnableToggle.Answer(snapshot, _machineBuildFailed);
+        var unavailable = snapshot is { enabled: false, mailUnavailableHere: true };
+        EnabledToggle.ApplyPossibility(_enableAnswer, unavailable ? null : EnabledToggleReason);
+        if (unavailable) EnabledToggleReason.Visibility = Visibility.Collapsed;
     }
 
     /// <summary>Dispatch an action, then render the resulting snapshot. The machine
@@ -184,11 +274,13 @@ public sealed partial class MailSettingsPanel : UserControl
         _suppressToggle = true;
         EnabledToggle.IsOn = snap.enabled;
         _suppressToggle = false;
-        // A box that cannot run mail: the toggle is disabled with state "unavailable"
-        // and the notice says why; where mail is already on the toggle stays live so it
-        // can still be turned off (mirrors apple's MailSettingsView).
+        // The toggle paints from its shared answer (mail-settings.md § Errors & edge
+        // cases, *Controls wait for their reads*): blocked still loading until the first
+        // hydrate resolves; on a box that cannot run mail a turn-on is blocked with state
+        // "unavailable" and the notice says why; where mail is already on the toggle
+        // stays live so it can still be turned off (mirrors apple's MailSettingsView).
+        PaintEnableToggle(snap);
         var mailUnavailable = !snap.enabled && snap.mailUnavailableHere;
-        EnabledToggle.IsEnabled = !mailUnavailable;
         UnavailableNotice.Visibility = mailUnavailable ? Visibility.Visible : Visibility.Collapsed;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(
             EnabledToggle, snap.enabled ? "on" : mailUnavailable ? "unavailable" : "off");
@@ -442,16 +534,22 @@ public sealed partial class MailSettingsPanel : UserControl
 
     private void EnabledToggle_Toggled(object sender, RoutedEventArgs e)
     {
-        // NB: do NOT bail on `_machine is null` here. The WS connect + hydrate runs
-        // async in LoadAsync (up to 8×500ms retry), but the toggle element renders
-        // immediately and the e2e only waits for *it* before clicking — so a click
-        // can land before the machine is ready. Bailing then silently dropped the
-        // open-form (and LoadAsync's later RenderSnapshot flipped the toggle back
-        // off under the suppress guard), so the add-credential form never appeared
-        // — an intermittent enable failure. Open the form regardless; Submit_Click
-        // guards `_machine is null`, and by submit time (wait-for + type) the load
-        // has settled.
         if (_suppressToggle) return;
+        // The toggle waits for its read (mail-settings.md § Errors & edge cases,
+        // *Controls wait for their reads*): until the first hydrate resolves it is
+        // painted blocked, and a press that slips through refuses with the same reason
+        // — the toggle snaps back and nothing opens. This retires the old "open the
+        // form regardless of machine-readiness" workaround: a click that landed before
+        // the read opened the enable form on the never-read "off", which could be an
+        // already-enabled mailbox.
+        if (!_enableAnswer.IsPossible)
+        {
+            _suppressToggle = true;
+            EnabledToggle.IsOn = !EnabledToggle.IsOn;
+            _suppressToggle = false;
+            ErrorChanged?.Invoke(_enableAnswer.Reason);
+            return;
+        }
         if (EnabledToggle.IsOn)
         {
             // ON from disabled → open the add-credential form in Enable mode (the

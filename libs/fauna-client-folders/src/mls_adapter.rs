@@ -57,15 +57,17 @@ impl FolderGroupCrypto for Arc<MlsEngine> {
         // would re-resolve to THIS trait method (infinite recursion). It returns the
         // DERIVED `ChannelId` (= `from_group_id(raw)`); `group_id_bytes` recovers the
         // raw openMLS id the nest re-derives the identical ChannelId from.
-        let (channel_id, welcome) = MlsEngine::create_group(self, &kps)?;
-        // Arm the owner-managed-roster commit policy on the owner's own seat:
-        // the minting actor IS the folder owner (and the nest-side channel
-        // claimant — `share_set_first_binder` binds this same group next), so
-        // the owner's engine refuses any other member's proposal-carrying
-        // commit while merging their legitimate self-`Update` takeovers
-        // (`federation-shared-folders.md` § Cross-nest shared folders + channel append). The
-        // member seats stamp the same marker at `join_folder_welcome`.
-        MlsEngine::mark_folder_channel_owner(self, &channel_id, &self.identity_actor_id());
+        //
+        // `create_folder_group` also arms the owner-managed-roster commit
+        // policy on the owner's own seat: the minting actor IS the folder owner
+        // (and the nest-side channel claimant — `share_set_first_binder` binds
+        // this same group next), so the owner's engine refuses any other
+        // member's proposal-carrying commit while merging their legitimate
+        // self-`Update` takeovers (`federation-shared-folders.md` § Cross-nest
+        // shared folders + channel append). The member seats stamp the same
+        // marker at `join_folder_welcome`. And it holds the channel out of the
+        // folder poll until `mark_group_bound`, both before the group is listed.
+        let (channel_id, welcome) = MlsEngine::create_folder_group(self, &kps)?;
         let raw_group_id = self
             .group_id_bytes(&channel_id)
             .ok_or_else(|| MlsError::ChannelNotFound(hex::encode(channel_id.0)))?;
@@ -77,6 +79,10 @@ impl FolderGroupCrypto for Arc<MlsEngine> {
             raw_group_id,
             welcome,
         })
+    }
+
+    fn mark_group_bound(&self, channel_id: &[u8; 32]) {
+        MlsEngine::mark_folder_group_bound(self, &ChannelId(*channel_id));
     }
 
     fn holds_group(&self, channel_id: &[u8; 32]) -> Result<bool, Self::Error> {

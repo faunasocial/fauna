@@ -79,8 +79,17 @@ class MailListMembersContentTest {
             ),
         )
         assertEquals(2, composeTestRule.onAllNodesWithTag("mail-list-members-list-item").fetchSemanticsNodes().size)
-        assertEquals(1, composeTestRule.onAllNodesWithTag("mail-list-members-list-item-unsubscribe-button").fetchSemanticsNodes().size)
-        assertEquals(1, composeTestRule.onAllNodesWithTag("mail-list-members-list-item-resubscribe-button").fetchSemanticsNodes().size)
+        // Both controls paint on every row, each from its shared answer
+        // (`member_unsubscribe_possibility` / `member_resubscribe_possibility`):
+        // the one the member's status allows is live, the other disabled.
+        val unsub = composeTestRule.onAllNodesWithTag("mail-list-members-list-item-unsubscribe-button")
+        val resub = composeTestRule.onAllNodesWithTag("mail-list-members-list-item-resubscribe-button")
+        assertEquals(2, unsub.fetchSemanticsNodes().size)
+        assertEquals(2, resub.fetchSemanticsNodes().size)
+        unsub[0].assertIsEnabled()
+        resub[0].assertIsNotEnabled()
+        unsub[1].assertIsNotEnabled()
+        resub[1].assertIsEnabled()
     }
 
     @Test

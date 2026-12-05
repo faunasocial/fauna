@@ -35,6 +35,14 @@ required-features = ["tier3-nest"]
 # key material + routing, round-trip bytes both ways, and park fail-closed on
 # demotion. `required-features` keeps its heavy client dev-deps (MLS, the
 # conversations backend) off the default test loop.
+# The bounded stop's orderly half with a MOUNTED account store: the real binary,
+# its first pump pass in flight against a nest (behind an in-test forwarder)
+# that stops answering, SIGTERM, and the exit code 0 inside the stop budget
+# (`apps/sync-agent.md` § Packaging + lifecycle, the bounded-stop paragraph).
+[[test]]
+name = "agent_pump_sigterm_tier3"
+required-features = ["tier3-nest"]
+
 [[test]]
 name = "cross_nest_agent_capstone"
 required-features = ["tier3-nest"]
@@ -396,4 +404,14 @@ windows = { workspace = true, features = [
     "UI_Notifications",
     "Data_Xml_Dom",
     "Win32_System_Registry",
+    # The answer to the system's request to close (close_request.rs;
+    # `installers/windows.md` § Direct download, 2): a hidden top-level window
+    # on a thread of its own, its class registered against this module's
+    # handle (`WNDCLASSW` carries a background brush, hence GDI's types), and
+    # the window types they take. Feature flags on this existing dependency —
+    # no new crate.
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
 ] }

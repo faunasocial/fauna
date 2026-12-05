@@ -339,6 +339,53 @@ impl<R: RpcRequester> TipsClient<R> {
     }
 }
 
+/// `subscription-provider-form-return-url-copy-button`: the return URL is the
+/// creator's public web origin plus the nest's return door, so with no public
+/// web address there is nothing to copy. The person can turn that address on
+/// (Settings, Web), so the copy is blocked with that step as its reason, not
+/// absent (`docs/goal/ui/README.md` § Offer only what is possible, rule 2).
+/// `site_origin` is the same value [`return_url`] is built from; a blank one
+/// counts as none.
+pub fn return_url_copy_possibility(
+    site_origin: Option<&str>,
+) -> fauna_core::possibility::Possibility {
+    use fauna_core::localized::LocalizedText;
+    use fauna_core::possibility::Possibility;
+    match site_origin {
+        Some(origin) if !origin.trim().is_empty() => Possibility::Possible,
+        _ => Possibility::blocked(LocalizedText::key("subscriptions.return_url_unavailable")),
+    }
+}
+
+#[cfg(test)]
+mod return_url_copy_tests {
+    use super::return_url_copy_possibility;
+    use fauna_core::localized::LocalizedText;
+    use fauna_core::possibility::Possibility;
+
+    fn unavailable() -> Possibility {
+        Possibility::blocked(LocalizedText::key("subscriptions.return_url_unavailable"))
+    }
+
+    #[test]
+    fn no_public_web_address_blocks_the_copy_with_the_step_to_take() {
+        assert_eq!(return_url_copy_possibility(None), unavailable());
+    }
+
+    #[test]
+    fn a_blank_origin_is_no_address() {
+        assert_eq!(return_url_copy_possibility(Some("  ")), unavailable());
+    }
+
+    #[test]
+    fn a_public_web_address_makes_the_copy_possible() {
+        assert_eq!(
+            return_url_copy_possibility(Some("https://site.example")),
+            Possibility::Possible
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

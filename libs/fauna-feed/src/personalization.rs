@@ -425,6 +425,23 @@ impl SealedScorers {
                 | SealedScorer::SubscribedWasm(_) => None,
             })
     }
+
+    /// Take every trained `topic:*` model `newer` holds over the one this set
+    /// loaded for the same factor — the reload's install when a train swapped
+    /// a model in after the reload's fetch began. The model this set read may
+    /// predate that train's put; `newer`'s is the one the train put, so
+    /// installing this set's blindly would put the pre-train model back (the
+    /// marker lost, the re-rank undone). Weights and every other entry are this
+    /// set's: the reload decides the composition, the train only the model.
+    pub(crate) fn keep_topics_from(&mut self, newer: &SealedScorers) {
+        for e in &mut self.entries {
+            if matches!(e.scorer, SealedScorer::Topic(_))
+                && let Some(model) = newer.topic(&e.factor)
+            {
+                e.scorer = SealedScorer::Topic(Box::new(model.clone()));
+            }
+        }
+    }
 }
 
 /// The text a sealed scorer reads for a post: its title/summary, its textual

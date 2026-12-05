@@ -37,6 +37,14 @@
                       OffContent="{loc:Localize Key=settings/mail/enable_subtitle}"
                       Toggled="EnabledToggle_Toggled" />
 
+        <!-- The toggle's blocked reason while it waits for its read (still loading, or
+             mail settings could not be loaded on this device): the windows inline-caption
+             idiom (PossibilityPaintExtensions), painted from the shared answer
+             (MailEnableToggle). The unavailable reason is the notice below, never
+             painted here as well. -->
+        <TextBlock x:Name="EnabledToggleReason"
+                   Opacity="0.7" TextWrapping="Wrap" Visibility="Collapsed" />
+
         <!-- A box that cannot run mail (no content scanners): the toggle is disabled
              with state "unavailable" and this notice says why (read from the shared
              snapshot's mail_unavailable_here, never re-derived). -->

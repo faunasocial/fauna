@@ -15,9 +15,9 @@ namespace FaunaApp.Tests;
 /// (<c>installers/README.md</c> § Knowing a newer version is out). The asked check
 /// drives <c>FaunaFfiMethods.CheckForNewerRelease</c> — the native dll loads in the
 /// test host — against a loopback feed serving one answer, the same shape as
-/// <c>libs/fauna-ffi/src/version.rs</c>'s own tests: a newer release paints the notice,
-/// the same or an older one paints none, and a failure reads as failed, never as "up
-/// to date". The sign-in look reads the signed-in nest
+/// <c>libs/fauna-ffi/src/version.rs</c>'s own tests: a newer release holding this app's
+/// file paints the notice, the same or an older one paints none, nor does a newer one
+/// holding no file for this app, and a failure reads as failed, never as "up to date". The sign-in look reads the signed-in nest
 /// (<c>INestRpcClient.LookForNewerReleaseAtSignInAsync</c>, over
 /// <c>FfiNestClient.LookForNewerReleaseAtSignIn</c>), so its tests hand it a
 /// <see cref="MockNestRpcClient"/> and point the feed at a closed origin.
@@ -91,7 +91,23 @@ public class UpdateCheckFfiTests
         return $"http://127.0.0.1:{port}";
     }
 
-    private static string Advertising(string tag) => $"{{\"tag_name\":\"{tag}\"}}";
+    /// <summary>The windows app's release files (<c>fauna_core::version::AppFile::WindowsDesktop</c>):
+    /// the asked check offers only a release holding one of them
+    /// (<c>installers/README.md</c> § Knowing a newer version is out → <i>Only a release that
+    /// holds this app's file</i>).</summary>
+    private static readonly string[] WindowsAppFiles = ["Fauna-Setup-x64.msi", "Fauna-Setup-arm64.msi"];
+
+    /// <summary>The feed's release list holding one release, <paramref name="tag"/>, with
+    /// <paramref name="files"/> as its assets — the shape <c>libs/fauna-ffi/src/version.rs</c>'s
+    /// own tests serve.</summary>
+    private static string Listing(string tag, params string[] files) =>
+        System.Text.Json.JsonSerializer.Serialize(new[]
+        {
+            new { tag_name = tag, assets = files.Select(f => new { name = f }).ToArray() },
+        });
+
+    /// <summary>A release list whose one release, <paramref name="tag"/>, holds this app's file.</summary>
+    private static string Advertising(string tag) => Listing(tag, WindowsAppFiles);
 
     [Fact]
     public async Task AskedCheck_ANewerRelease_PaintsTheNoticeAndTheBareVersionLabel()
@@ -119,6 +135,17 @@ public class UpdateCheckFfiTests
     public async Task AskedCheck_AnOlderRelease_IsUpToDateAndPaintsNoNotice()
     {
         var check = Over(ServeOnce(Advertising("v0.0.1")));
+        await check.CheckAsync();
+
+        Assert.Equal(UpdateCheck.CheckPhase.UpToDate, check.Phase);
+        Assert.Null(check.Notice);
+    }
+
+    [Fact]
+    public async Task AskedCheck_ANewerReleaseHoldingNoWindowsFile_IsUpToDateAndPaintsNoNotice()
+    {
+        // A patch release that ships the nest alone offers this app nothing to install.
+        var check = Over(ServeOnce(Listing("v9.9.9", "fauna-nest-x86_64-linux")));
         await check.CheckAsync();
 
         Assert.Equal(UpdateCheck.CheckPhase.UpToDate, check.Phase);

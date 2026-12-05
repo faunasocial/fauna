@@ -1333,6 +1333,15 @@ mod tests {
             Use::Reader("the GC walk pins the blobs each live record names"),
         ),
         (
+            "backup/gc.rs",
+            "resolve_late_references",
+            Use::Reader(
+                "the GC's late-reference step pins the blobs a post journaled \
+                 mid-sweep names; only their digests join the keep set, and nothing \
+                 of the body leaves the process",
+            ),
+        ),
+        (
             "nest_link/client.rs",
             "handle_fetch",
             Use::Reader(

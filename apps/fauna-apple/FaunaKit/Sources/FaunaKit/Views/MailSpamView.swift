@@ -94,6 +94,7 @@ public struct MailSpamView: View {
                 tapResetModel()
             }
             .accessibilityIdentifier(Ids.mailSpamResetModelButton)
+            .settingsSearchTarget(Ids.mailSpamResetModelButton)
             // `text:` reports the armed/unarmed label (without it `/element/text`
             // falls back to `""` regardless of the rendered title —
             // `AutomationRegistry.paintedTexts()`'s `entry.text?() ?? entry.value?()
@@ -119,19 +120,25 @@ public struct MailSpamView: View {
 
             Toggle(L.mailSpam.contributeBaselineLabel, isOn: Binding(
                 get: { vm.snapshot?.contributeBaseline ?? false },
-                set: { on in Task { await vm.dispatch(.setContributeBaseline(contribute: on)) } }
+                set: { on in Task { await vm.setContributeBaseline(on) } }
             ))
             .accessibilityIdentifier(Ids.mailSpamContributeBaselineToggle)
+            .settingsSearchTarget(Ids.mailSpamContributeBaselineToggle)
             .automationActivate(
                 Ids.mailSpamContributeBaselineToggle,
                 value: { (vm.snapshot?.contributeBaseline ?? false) ? "on" : "off" }
             ) {
                 let next = !(vm.snapshot?.contributeBaseline ?? false)
-                Task { await vm.dispatch(.setContributeBaseline(contribute: next)) }
+                Task { await vm.setContributeBaseline(next) }
             }
             // Dispatch-on-change: the setter IS the commit, so it declares
             // (rule 1's third arm — there is no Save to carry it).
             .faunaGate("fauna.bridges.set_baseline_contribution")
+            // Waits for the classifier read (mail-settings.md § Errors & edge
+            // cases, *Controls wait for their reads*): the pre-read `false` is
+            // never painted as the nest's answer.
+            .faunaPossible(vm.contributeAnswer)
+            FaunaPossibilityReason(vm.contributeAnswer)
             Text(L.mailSpam.contributeBaselineSubtitle)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -148,12 +155,16 @@ public struct MailSpamView: View {
                 set: { on in Task { await vm.setReportShare(on) } }
             ))
             .accessibilityIdentifier(Ids.mailSpamShareReportsToggle)
+            .settingsSearchTarget(Ids.mailSpamShareReportsToggle)
             .automationActivate(
                 Ids.mailSpamShareReportsToggle,
                 value: { vm.reportShare ? "on" : "off" }
             ) {
                 Task { await vm.setReportShare(!vm.reportShare) }
             }
+            // Waits for the report-share read (same ruling as above).
+            .faunaPossible(vm.shareAnswer)
+            FaunaPossibilityReason(vm.shareAnswer)
             // NO gate, deliberately: this is `fauna.moderation.report_share.set`
             // — OfflineSafe by the shared table, unlike the baseline toggle two
             // rows up. The pairing is this page's own live-beside-dead witness.
@@ -181,6 +192,8 @@ public struct MailSpamView: View {
                     .onSubmit {
                         Task { await vm.commitThresholdOverride(text: thresholdOverrideDraft) }
                     }
+                    // On the field itself, so the owed focus puts the caret in it.
+                    .settingsSearchTarget(Ids.mailSpamThresholdOverrideInput, textField: true)
             }
             .accessibilityIdentifier(Ids.mailSpamThresholdOverrideInput)
             .automationField(Ids.mailSpamThresholdOverrideInput, text: Binding(
@@ -197,9 +210,14 @@ public struct MailSpamView: View {
                 // key door: refusing it would 409 a call every other app accepts.
                 key == "Enter" ? nil : "\(Ids.mailSpamThresholdOverrideInput) takes no other named key"
             })
+            // Waits for the override's read: an empty pre-read draft is never
+            // committed as "clear the override". The input keeps its prompt as
+            // its label, so the reason paints as a line of its own.
+            .faunaPossible(vm.thresholdAnswer)
             .task(id: vm.thresholdOverrideText) {
                 thresholdOverrideDraft = vm.thresholdOverrideText
             }
+            FaunaPossibilityReason(vm.thresholdAnswer)
             Text(L.mailSpam.thresholdOverrideSubtitle)
                 .font(.caption)
                 .foregroundStyle(.secondary)

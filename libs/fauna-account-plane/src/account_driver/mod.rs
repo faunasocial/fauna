@@ -1842,6 +1842,9 @@ impl AccountDriver {
                 // Every handle dropped: a teardown, so the record clears.
                 Wake::Closed => {
                     clear_membership_record!();
+                    // The legs come down while `role` still holds the lock,
+                    // in the yield's order (the `Cmd::Shutdown` arm owns why).
+                    legs.stand_down().await;
                     return ServeEnd::Closed;
                 }
                 // Between passes a local command is served exactly as it is
@@ -2002,18 +2005,18 @@ impl AccountDriver {
                             )
                             .await;
                             let Ok(report) = outcome else {
-                                let _ = reply.send(Err(
+                                let _ = reply.send(Err(handle::OwnRowsOwed::plain(
                                     "the account runtime reassembled during the publish".into(),
-                                ));
+                                )));
                                 return ServeEnd::Reassemble;
                             };
                             log_pump("publish-own", &report);
                             if report.stale_writer {
-                                let _ = reply.send(Err(
+                                let _ = reply.send(Err(handle::OwnRowsOwed::plain(
                                     "the writer was rotated under this process; the publish \
                                      retries after reassembly"
                                         .into(),
-                                ));
+                                )));
                                 tracing::info!(
                                     "account runtime: reassembling — the writer was rotated \
                                      under this process (publish-own)"
@@ -2027,13 +2030,22 @@ impl AccountDriver {
                             let _ = reply.send(match owed {
                                 Ok(false) => Ok(()),
                                 Ok(true) if report.errors.is_empty() => {
-                                    Err(format!("the bound nest has not acknowledged {what} yet"))
+                                    Err(handle::OwnRowsOwed::plain(format!(
+                                        "the bound nest has not acknowledged {what} yet"
+                                    )))
                                 }
-                                Ok(true) => Err(format!(
-                                    "the bound nest did not acknowledge {what}: {}",
-                                    report.errors.join("; ")
-                                )),
-                                Err(e) => Err(format!("reading the unpublished rows: {e:#}")),
+                                // A refused coordinate is read by the walk,
+                                // which the handle takes before it answers.
+                                Ok(true) => Err(handle::OwnRowsOwed {
+                                    text: format!(
+                                        "the bound nest did not acknowledge {what}: {}",
+                                        report.errors.join("; ")
+                                    ),
+                                    coordinate_refused: report.fleet_coordinate_refused,
+                                }),
+                                Err(e) => Err(handle::OwnRowsOwed::plain(format!(
+                                    "reading the unpublished rows: {e:#}"
+                                ))),
                             });
                         }
                         // The explicit pass barrier: answered here, between
@@ -2248,6 +2260,17 @@ impl AccountDriver {
                             // (`ServeEnd::Shutdown` owns why the ordering is
                             // the contract rather than a detail).
                             clear_membership_record!();
+                            // The legs come down HERE, while `role` still
+                            // holds the engine lock — the yield's order, for
+                            // the yield's reason: the next holder (the agent
+                            // taking over, a re-mount) binds the machine's one
+                            // NodeId only once it holds that lock, so the
+                            // listener must be gone, and its transport closed,
+                            // before the lock drops with this serve's locals.
+                            // Stood down after the return instead, a taker
+                            // could bind the same NodeId while this endpoint
+                            // still stood.
+                            legs.stand_down().await;
                             return ServeEnd::Shutdown(reply);
                         }
                         // Every local variant was taken by the guard arm above.

@@ -50,8 +50,8 @@ pub(crate) fn search_roots() -> Vec<gtk::Widget> {
                 roots.push(win.upcast());
             }
             // Dialogs still on `adw::MessageDialog` (rename / add-participant,
-            // the feed train-target sheet, the folder share dialog) are
-            // separate toplevels that set `transient_for` + modal but are NOT
+            // the feed train-target sheet) and the folder share dialog's modal
+            // `adw::Window` are separate toplevels that set `transient_for` + modal but are NOT
             // registered in `app.windows()`, so scan the global toplevel list
             // for them. `AlertDialog` confirms need none of this — they embed
             // directly in `app.active_window()`'s own tree. The visible +
@@ -462,6 +462,27 @@ fn collect_label_text(widget: &gtk::Widget) -> Vec<String> {
 /// Whether a widget is interactive — the `/element/enabled` contract.
 pub fn is_enabled(widget: &gtk::Widget) -> bool {
     widget.is_sensitive()
+}
+
+/// The test id of the widget holding the keyboard focus in the active window —
+/// the `focused_element` state field (the tui twin, `automation.rs`): the focus
+/// widget itself, or its nearest named ancestor (a `gtk::Entry`'s focus sits on
+/// its inner `gtk::Text`). `None` when nothing named holds it or the focus
+/// widget is not on screen. Plain widget reads, no I/O (convention 11).
+pub fn focused_element() -> Option<String> {
+    let win = active_window()?;
+    let mut w = gtk::prelude::RootExt::focus(&win);
+    if !w.as_ref().is_some_and(|f| f.is_mapped()) {
+        return None;
+    }
+    while let Some(cur) = w {
+        let name = cur.widget_name();
+        if !name.is_empty() && name.as_str() != cur.type_().name() {
+            return Some(name.to_string());
+        }
+        w = cur.parent();
+    }
+    None
 }
 
 #[cfg(test)]

@@ -532,6 +532,114 @@ def _check_painted_text_has_area(state):
     return ""
 
 
+# Past this many layout units beyond its room an element runs out of it —
+# `fauna_e2e_contract::LAYOUT_REACH_TOLERANCE`, the builder's own threshold.
+_LAYOUT_REACH_TOLERANCE = 1.0
+
+
+def _layout_reach_entries(state, key, list_key, low, high):
+    """Validate one layout-reach record; return its entries or a shape error.
+
+    ``None`` for an app that publishes no ``key`` mapping (`n/a`), a string for
+    a malformed record (a broken probe is a violation, never "clean"), else the
+    list of ``(id, low, high, room)`` tuples.
+    """
+    record = state.get(key, _ABSENT)
+    if record is _ABSENT:
+        return None
+    if not isinstance(record, dict):
+        return f"{key} is {type(record).__name__}, not a mapping"
+    entries = record.get(list_key, _ABSENT)
+    if not isinstance(entries, list):
+        shown = "absent" if entries is _ABSENT else type(entries).__name__
+        return f"{key}.{list_key} is {shown}, not a list"
+    out = []
+    for i, entry in enumerate(entries):
+        where = f"{key}.{list_key}[{i}]"
+        if not isinstance(entry, dict):
+            return f"{where} is {type(entry).__name__}, not a mapping"
+        element_id = entry.get("id")
+        if not isinstance(element_id, str) or not element_id:
+            return f"{where} names no element (id={element_id!r})"
+        values = [entry.get(low), entry.get(high), entry.get("room")]
+        if not all(_is_size(v) for v in values):
+            return f"{where} has no frame ({low}={values[0]!r}, {high}={values[1]!r}, room={values[2]!r})"
+        out.append((element_id, *values))
+    return out
+
+
+def _check_no_sideways_overflow(state):
+    """Nothing scrolls sideways except inside a container built to.
+
+    Bug class: **a page or sheet wider than its window.** The layout classes'
+    invariant (1) (`e2e-systematic-ui-walks.md` § Layout classes): at every
+    class, content that asks for more width than the window gets clipped at
+    its right edge, so a control or a line of text is cut off with no way to
+    scroll to it — and a sheet that asks for more than the window it was
+    raised over overhangs it (`docs/goal/ui/README.md` § Navigation model:
+    "a dialog or sheet never asks for more than the window").
+
+    The app publishes ``sideways_overflow`` from its own layout, read once per
+    layout pass: ``{"overflowing": [entry, …]}``, every id-bearing element
+    that starts inside its room's width and ends past it with no ancestor that
+    scrolls sideways — at most 16, built by the shared
+    ``fauna_e2e_contract::LayoutReach``. Each entry is ``{"id", "left",
+    "right", "room"}``: the element's horizontal extent and the width it must
+    fit (the window's content, or for a sheet's element the window it was
+    raised over). An element that starts outside the room is transition debris
+    and is never published; a table's own sideways scroller is a container
+    built to scroll, so nothing in it is published either.
+
+    The verdict re-checks each entry against the tolerance, so a record that
+    lists a sub-unit residue is not a violation. `n/a` for an app that
+    publishes no ``sideways_overflow`` mapping.
+    """
+    entries = _layout_reach_entries(state, "sideways_overflow", "overflowing", "left", "right")
+    if entries is None or isinstance(entries, str):
+        return entries
+    found = [
+        f"{element_id} spans {left:g}–{right:g} in a {room:g}-wide room"
+        for element_id, left, right, room in entries
+        if right > room + _LAYOUT_REACH_TOLERANCE
+    ]
+    if found:
+        return "content runs past its window with nothing to scroll it sideways — " + "; ".join(found)
+    return ""
+
+
+def _check_first_view_reachable(state):
+    """Every element outside a scroll view is reachable without a scroll.
+
+    Bug class: **content laid out past the window's bottom where nothing
+    scrolls.** The layout classes' invariant (3) (`e2e-systematic-ui-walks.md`
+    § Layout classes): a page whose fixed (unscrolled) part asks for more
+    height than the window pushes its last controls below the window's edge,
+    and no scroll can bring them back — macos's Backups page squeezed its own
+    status rows this way at the compact class.
+
+    The app publishes ``first_view_reach`` from its own layout:
+    ``{"unreachable": [entry, …]}``, every id-bearing element under NO scroll
+    view whose frame runs past its room's bottom, its top not above the room
+    (a toolbar item sits above the content and is reachable) — at most 16,
+    built by the shared ``fauna_e2e_contract::LayoutReach``. Each entry is
+    ``{"id", "top", "bottom", "room"}``. Content inside a scroll view is never
+    published: which of it is first-view is the page's placement, so the
+    reading can miss an unreachable element but never invent one. `n/a` for an
+    app that publishes no ``first_view_reach`` mapping.
+    """
+    entries = _layout_reach_entries(state, "first_view_reach", "unreachable", "top", "bottom")
+    if entries is None or isinstance(entries, str):
+        return entries
+    found = [
+        f"{element_id} spans {top:g}–{bottom:g} in a {room:g}-tall room"
+        for element_id, top, bottom, room in entries
+        if bottom > room + _LAYOUT_REACH_TOLERANCE
+    ]
+    if found:
+        return "content past the window's bottom with no scroll to reach it — " + "; ".join(found)
+    return ""
+
+
 # The catalogue. Few on purpose: each entry is a global property of ANY frame,
 # each names the bug class it catches, and none fires on a legitimate state.
 # Adding one is an adoption event, not an edit — it owes a red-verification.
@@ -543,6 +651,8 @@ INVARIANTS = (
     ("region-block-never-silent", _check_region_block_never_silent),
     ("nest-block-never-silent", _check_nest_block_never_silent),
     ("painted-text-has-area", _check_painted_text_has_area),
+    ("no-sideways-scroll", _check_no_sideways_overflow),
+    ("first-view-reachable", _check_first_view_reachable),
 )
 
 

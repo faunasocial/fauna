@@ -179,7 +179,11 @@ pub type ScopeStep = (String, usize);
 ///   a glib *timeout* source and timeouts outrank idles — acking from the drain
 ///   alone would jump ahead of idle work queued first.
 /// - **web** yields a double macrotask turn, because awaiting a promise orders
-///   only against microtasks.
+///   only against microtasks — after first waiting, turn by turn and bounded,
+///   for no SvelteKit navigation and no WS-RPC call to be in flight: a nav
+///   tab's lazily loaded route and an awaited RPC both outlive any fixed
+///   number of turns, so each is ordered by its own completion observable
+///   (`apps/fauna-web/src/lib/barrier-e2e.ts`).
 /// - **apple** (macOS + iOS, one shared FaunaKit handler) round-trips
 ///   `DispatchQueue.main` — the serial queue its probe batch and its own command
 ///   dispatch both ride, so a block enqueued by the barrier runs strictly after
@@ -503,6 +507,39 @@ pub fn switch_pane_target(payload: &Value) -> Result<Pane, String> {
             describe(payload.get("pane"))
         )),
     }
+}
+
+/// Size the app's window into a layout class — the command behind the e2e
+/// driver's `set_window_size(<class>)` (`e2e-systematic-ui-walks.md` § Layout
+/// classes: "a driver-level walk uses `driver.set_window_size(<class>)`").
+/// Payload `{"layout_class": "compact"|"medium"|"expanded"|"large"}`: the app
+/// sizes its window to the narrowest width of that class at its own text scale
+/// (its height left alone), and the driver waits on the [`LAYOUT_CLASS_KEY`] it
+/// then publishes. An app that cannot size its window has no arm, and its
+/// refusal is convention 11's.
+pub const SET_WINDOW_SIZE: &str = "set_window_size";
+
+/// Parse a [`SET_WINDOW_SIZE`] payload, or say exactly what was wrong with it.
+pub fn set_window_size_class(
+    payload: &Value,
+) -> Result<fauna_core::presentation::LayoutClass, String> {
+    use fauna_core::presentation::LayoutClass;
+    let named = payload.get("layout_class");
+    [
+        LayoutClass::Compact,
+        LayoutClass::Medium,
+        LayoutClass::Expanded,
+        LayoutClass::Large,
+    ]
+    .into_iter()
+    .find(|class| named.and_then(|v| v.as_str()) == Some(class.as_str()))
+    .ok_or_else(|| {
+        format!(
+            "{SET_WINDOW_SIZE}: `layout_class` must be \"compact\", \"medium\", \"expanded\" \
+             or \"large\", got {}",
+            describe(named)
+        )
+    })
 }
 
 /// Render a payload field for a refusal message — `absent` rather than `null`
@@ -1026,6 +1063,13 @@ pub use fauna_e2e_contract::custody_ceremony_ingest_json;
 /// wait for `passes_completed` to pass the baseline. `pending` is the in-flight
 /// countdown behind `photo-backup-sync-progress`; it is 0 whenever no pass is in
 /// flight, so it is a progress readout and never a pass barrier.
+///
+/// `requests_coalesced` counts every request the single-flight gate refused
+/// because a pass was already in flight (each folded into one trailing pass) —
+/// monotonic, so a coalescing witness reads it rising with `passes_started`
+/// unchanged as the positive statement "the second request reached the gate
+/// mid-pass" before it releases the parked pass. android and apple (iOS and
+/// macOS) both publish it.
 pub const PHOTO_BACKUP_KEY: &str = "photo_backup";
 
 /// Photo backup's **scheduled-pass poke** — convention 14's `run_now` for the one
@@ -1184,7 +1228,8 @@ pub const DEVICES_REFRESHES_KEY: &str = "devices_refreshes";
 
 /// State key: the post-claim **serving-enablement** step's runs —
 /// `{"started": N, "completed": M, "runs": [{"actor_id", "decided": {"email",
-/// "caldav", "carddav", "webdav"}, "completed"}]}`
+/// "caldav", "carddav", "webdav"}, "completed", "outcome", "refused": [{"step",
+/// "message"}]}]}`
 /// (`fauna_client_mail_settings::serving_enablement::serving_enablement_json`,
 /// the one shared derivation; the recording is `apply_serving_enablement`, the
 /// one shared firing of `onboarding.md` § 3b's four machine-derived intents).
@@ -1198,9 +1243,13 @@ pub const DEVICES_REFRESHES_KEY: &str = "devices_refreshes";
 ///
 /// **Contract.** One record per `LoggedIn` handoff this process ran, appended
 /// at the step's first statement with the handoff's actor and the intents it
-/// decided; `completed` flips once every step its plan holds has been answered
-/// — **the decide-nothing run included** — and by a drop guard, so every
-/// started run lands. **Find YOUR run by the actor you onboarded and wait for
+/// decided; `completed` flips once every step its plan holds has succeeded or
+/// been refused for good — **the decide-nothing run included**; a step refused
+/// for a passing reason is tried again and never counts (`onboarding.md` § 3b
+/// *The step completes; it is not fired once*). `outcome` says which:
+/// `running` (a step still being tried), `succeeded`, `refused` (`refused`
+/// lists the steps and the nest's sentences) or `abandoned` (the session ended
+/// first — never `completed`). **Find YOUR run by the actor you onboarded and wait for
 /// its `completed`, then read the toggles once**: nothing this glue does for
 /// that actor can land after that. Keyed on the actor rather than a count
 /// against a baseline because the onboarding flows relaunch the app before the
@@ -1376,6 +1425,25 @@ pub const KNOCK_NOTICES_KEY: &str = "knock_notices";
 /// reading a silent `false` and spending its whole budget.
 pub const CONNECTION_KEY: &str = "connection";
 
+/// The state key carrying the app's current **layout class** — `"compact"`,
+/// `"medium"`, `"expanded"` or `"large"`, `LayoutClass::as_str`'s spelling
+/// (`docs/goal/ui/README.md` § Navigation model: "every app publishes the
+/// current class in its state protocol as `layout_class`"). TOP-level, one
+/// depth on every app, like [`CONNECTION_KEY`]; the e2e driver's
+/// `layout_class()` reads it. An app that does not decide a class yet
+/// publishes nothing, which the driver reports as such rather than guessing.
+pub const LAYOUT_CLASS_KEY: &str = "layout_class";
+
+/// The state key carrying the size the app decided its [`LAYOUT_CLASS_KEY`]
+/// from — `{"width": <f64>, "height": <f64>}` in the app's scaled units,
+/// measured off the window's content. TOP-level, beside the class. A class
+/// alone cannot tell a window at the 320-unit floor from one a column
+/// minimum holds wider (every width under the medium line reads `compact`),
+/// so the floor test reads this (`docs/goal/ui/README.md` § Navigation model
+/// → *Floors — width and height*). Optional: an app that does not measure
+/// publishes nothing, and a test needing it says so.
+pub const LAYOUT_SIZE_KEY: &str = "layout_size";
+
 /// The state key carrying the app-held session bearer's **schedule on the
 /// app's own clock** — `{"expires_in_secs": <i64>|null, "own_session_ids": [..]}`,
 /// built by [`launch_token_json`]. `expires_in_secs` is the held bearer's
@@ -1408,6 +1476,29 @@ pub const CONNECTION_KEY: &str = "connection";
 /// [`launch_token_json`] (wasm-safe, in `fauna-e2e-contract`, so web and the
 /// FFI build the same shape) over its held bearer.
 pub const LAUNCH_TOKEN_KEY: &str = "launch_token";
+
+/// The state key carrying the **journal of the app's visible top-level
+/// windows** — `{"journal": [{"seq": N, "visible": [{"id": K, "name": "…"}]}],
+/// "now": [{"id": K, "name": "…"}]}`, one entry appended each time the set of
+/// visible windows (or a visible window's widget name) changes, `id` a
+/// process-local serial that names one window object for its whole life.
+///
+/// **What it is for.** `onboarding.md` § Wizard exit handling → *The wizard
+/// becomes the app in place*: at `LoggedIn` the surface on screen stays and
+/// its content changes, and an append-mode switch never leaves the person with
+/// no window. Neither is visible in any element tree — a close and a reopen
+/// lands the same widgets in a new window — so the witness reads this journal
+/// across the exit: the visible set never empties after its first entry, and
+/// the window that showed the wizard is the one that shows the app. Recorded
+/// from the windows' own `visible`/`name` notifications, never sampled, so a
+/// sub-frame gap is an entry too (convention 14). Published by the apps whose
+/// shell has more than one top-level window (linux, macOS); an app that does not
+/// publish it is refused by the consumer (convention 11). The journal itself
+/// is the shared [`ToplevelWindowJournal`]; macOS and linux, whose shells own
+/// their windows, publish it beside [`ROOT_SURFACE_KEY`].
+pub const TOPLEVEL_WINDOWS_KEY: &str = "toplevel_windows";
+
+pub use fauna_e2e_contract::ToplevelWindowJournal;
 
 /// The agent command forcing the held session bearer's refresh NOW, through
 /// the production refresh path, awaited so the ack lands after the outcome —
@@ -1553,6 +1644,48 @@ pub const PAINTED_TEXT_AREA_KEY: &str = "painted_text_area";
 
 pub use fauna_e2e_contract::{LaidOutText, MIN_READABLE_LAYOUT_UNIT, PaintedTextArea};
 
+/// State key: the id-bearing elements the newest laid-out frame ran past their
+/// room's width with nothing to scroll them sideways — `{"overflowing": [{"id",
+/// "left", "right", "room"}, …]}`, built by [`LayoutReach::overflow_json`]
+/// (`fauna-e2e-contract`). Convention 17's `no-sideways-scroll` invariant — the
+/// layout classes' invariant (1) — reads it on every frame; its contract and
+/// verdict are owned by `tests/e2e-unified/helpers/frame_invariants.py::
+/// _check_no_sideways_overflow`. An app with no leg publishes no key (`n/a`).
+pub const SIDEWAYS_OVERFLOW_KEY: &str = "sideways_overflow";
+
+/// State key: the id-bearing elements under no scroll view that the newest
+/// laid-out frame placed past their room's bottom — `{"unreachable": [{"id",
+/// "top", "bottom", "room"}, …]}`, built by [`LayoutReach::reach_json`].
+/// Convention 17's `first-view-reachable` invariant — the layout classes'
+/// invariant (3) — reads it (`frame_invariants.py::_check_first_view_reachable`).
+/// An app with no leg publishes no key (`n/a`).
+pub const FIRST_VIEW_REACH_KEY: &str = "first_view_reach";
+
+pub use fauna_e2e_contract::{LAYOUT_REACH_MAX, LaidOutBox, LayoutReach};
+
+/// State key: the **journal of what the app's root surface showed**, one entry
+/// per change across its painted frames — `{"journal": [{"seq": N, "showing":
+/// "wizard"|"launch_progress"|"app"|<another launch surface's ui.yaml
+/// page>|null}], "now": …}`, built by [`RootSurfaceJournal::json`]
+/// (`fauna-e2e-contract`); `null` is a frame that painted nothing.
+///
+/// **What it is for.** `onboarding.md` § Wizard exit handling → *The wizard
+/// becomes the app in place*: from the wizard's `LoggedIn` exit to the
+/// signed-in page the one surface (a terminal, a tab, an activity, a window)
+/// shows the launch progress view or the app, never nothing — the same for an
+/// append-mode switch. A read of the element tree samples; a blank frame
+/// shorter than a poll would pass. This journal is fed by the app's paint path
+/// itself, once per painted frame (convention 14), so such a frame is an entry.
+/// Every app but windows publishes this. linux, whose shell has several windows, reads it
+/// off the newest visible window that names its root, and publishes
+/// [`TOPLEVEL_WINDOWS_KEY`] beside it. An app that publishes neither is refused
+/// by the consumer (convention 11).
+pub const ROOT_SURFACE_KEY: &str = "root_surface";
+
+pub use fauna_e2e_contract::{
+    ROOT_SURFACE_APP, ROOT_SURFACE_LAUNCH_PROGRESS, ROOT_SURFACE_WIZARD, RootSurfaceJournal,
+};
+
 /// A request forwarded to the client's UI thread, with the one-shot reply
 /// channel the (blocking) server thread waits on.
 pub struct ElementOp {
@@ -1640,6 +1773,22 @@ pub enum ElementKind {
     /// `id`/`index`/`scope`/`arg`. A client whose clipboard is not the host's
     /// to read replies `{error: …}`, never an empty clipboard.
     ClipboardText,
+    /// Make the selection a person makes in the (indexed, scoped) element's
+    /// text with the platform's own selection gesture, and reply what it then
+    /// holds — `POST /element/select-text`, replying `{"selected": …}` (`""`
+    /// when the element's text cannot be selected), the route and reply shape
+    /// the web and macos bridges serve for `PlatformDriver.is_text_selectable`
+    /// (`e2e-conventions.md` § Driver primitives → *Reading whether text can
+    /// be selected*). The selection is left standing for [`Self::Selection`].
+    /// Never writes a selection range or sets a flag for the test. A client
+    /// with no such gesture replies `{error: …}`.
+    SelectText,
+    /// What the current selection holds — `POST /page/selection`, replying
+    /// `{"selected": …}` (`""` when nothing is selected), the route the web
+    /// and macos bridges serve for `PlatformDriver.selected_text`. Ignores
+    /// `id`/`index`/`scope`/`arg`. A client that cannot read a selection
+    /// replies `{error: …}`, never an empty selection.
+    Selection,
 }
 
 /// A liveness stamp the host's UI thread touches on its own cadence, so an
@@ -2129,6 +2278,10 @@ fn handle(request: &mut tiny_http::Request, hooks: &AgentHooks) -> (u16, Value) 
         ("GET", "/clipboard/text") => {
             element(hooks, req(ElementKind::ClipboardText, String::new()))
         }
+        ("POST", "/element/select-text") => {
+            element(hooks, req(ElementKind::SelectText, String::new()))
+        }
+        ("POST", "/page/selection") => element(hooks, req(ElementKind::Selection, String::new())),
         // State protocol — the driver POSTs a command then polls /app/state.
         ("GET", "/app/state") => (200, (hooks.app_state)()),
         ("POST", "/app/commands") => {
@@ -2636,6 +2789,32 @@ mod tests {
     fn the_walk_command_names_are_the_wire_strings() {
         assert_eq!(FOCUS_MOVE, "focus_move");
         assert_eq!(SWITCH_PANE, "switch_pane");
+        assert_eq!(SET_WINDOW_SIZE, "set_window_size");
+    }
+
+    /// The four class names, and the refusal of anything else.
+    #[test]
+    fn set_window_size_parses_the_four_classes_and_refuses_anything_else() {
+        use fauna_core::presentation::LayoutClass;
+        assert_eq!(
+            set_window_size_class(&json!({ "layout_class": "compact" })),
+            Ok(LayoutClass::Compact)
+        );
+        assert_eq!(
+            set_window_size_class(&json!({ "layout_class": "large" })),
+            Ok(LayoutClass::Large)
+        );
+        for bad in [
+            json!({}),
+            json!({ "layout_class": "tiny" }),
+            json!({ "layout_class": 3 }),
+        ] {
+            let err = set_window_size_class(&bad).expect_err(&format!("{bad} must be refused"));
+            assert!(
+                err.contains(SET_WINDOW_SIZE) && err.contains("layout_class"),
+                "the refusal must name the command and the field; got {err:?}"
+            );
+        }
     }
 
     /// The gate both Rust apps hang their barrier seam on. A bare `barrier`

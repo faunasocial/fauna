@@ -59,7 +59,10 @@
 //! Every leg is best-effort and none is fatal, like the post-auth pass's: a
 //! door refusal is the transient no-tip refusal (offline, no escrow target
 //! yet, no trusted holder reachable), never a retry loop — the next
-//! store-ready re-runs it.
+//! store-ready re-runs it. The one exception is leg 6, the mail burn: an
+//! unfinished burn leaves the predecessor-era MSEK the key the nest seals to,
+//! so it is retried within the pass on a bounded ladder before it waits for a
+//! later store-ready (`burn_mail`).
 
 use fauna_client_accounts::AccountRegistry;
 use fauna_client_capabilities::{GrantRemintProgress, remint_capability_grants};
@@ -266,25 +269,37 @@ where
 /// record that makes it idempotent are the mail custody's rows in this store.
 /// It burns for every ATTESTED predecessor (the registry's, never a chain a
 /// row asserts), re-runs at every store-ready, and costs one custody read once
-/// the burn is recorded. A failure leaves the exposure open until a later
-/// store-ready succeeds, which is why the rendered line says so; the burn
-/// record is written before any nest call, so a failure part-way never re-arms
-/// the leg against the successor's own later credentials.
+/// the burn is finished. A failure is retried within this pass on a bounded
+/// ladder (`MAIL_BURN_RETRY_LADDER`, about 21 s at worst — the security leg
+/// does not wait for a later sign-in over a transient refusal); one that
+/// outlasts it leaves the exposure open until a later store-ready finishes it,
+/// which is why the rendered line says so. The burn record is written before
+/// any nest call, so a failure part-way never re-arms the leg against the
+/// successor's own later credentials, and the next attempt finishes what the
+/// stopped one left (the leg's stopped-burn finish).
 async fn burn_mail<S: AftermathSink>(
     machine: &MailSettingsMachine,
     attested: &[ActorId],
     sink: &mut S,
 ) {
     sink.mail_burn(MailBurnProgress::Running);
-    let progress = match fauna_client_mail_settings::burn_mail_after_succession(machine, attested)
-        .await
+    let progress = match fauna_client_mail_settings::burn_mail_after_succession_retrying(
+        machine,
+        attested,
+        &fauna_client_mail_settings::MAIL_BURN_RETRY_LADDER,
+    )
+    .await
     {
         Ok(outcome) => {
             tracing::info!(?outcome, "the mail burn leg settled");
             MailBurnProgress::Settled(outcome)
         }
         Err(e) => {
-            tracing::warn!(error = %e, "the mail burn failed; it retries at the next store-ready");
+            tracing::warn!(
+                error = %e,
+                "the mail burn failed after its in-session retries; the next store-ready \
+                 finishes it"
+            );
             MailBurnProgress::Failed(format!("{e}"))
         }
     };

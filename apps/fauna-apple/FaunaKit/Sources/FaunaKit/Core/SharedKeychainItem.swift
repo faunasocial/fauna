@@ -23,10 +23,13 @@ import Security
 /// on a process-static map instead, the way `KeychainStore`'s in-memory e2e
 /// store does. The gate sits at this one primitive, not at each caller
 /// (`PushManager`'s keys, `FileProviderCredentialStore`'s app-dead capability).
-/// No e2e launch needs the cross-process rendezvous these items exist for: the
-/// File Provider witnesses drive the extension through `FileProviderTestCLI`,
-/// a launch with no `FaunaE2E` environment, and the bare binary has no
-/// notification host. iOS keeps the real keychain, because a simulator's
+/// One e2e launch needs the cross-process rendezvous these items exist for —
+/// the seat launched from the appex-embedding bundle with the File Provider
+/// reconcile lifted (`FaunaE2E.fileProviderReconcile`), which goes to the
+/// system keychain like a production launch. Every other one does not: the
+/// headless File Provider checks drive the extension through
+/// `FileProviderTestCLI`, a launch with no `FaunaE2E` environment, and the
+/// bare binary has no notification host. iOS keeps the real keychain, because a simulator's
 /// keychain belongs to the seat, never the box, and raises no dialog.
 /// `#if DEBUG` for the payload's severity, as `KeychainStore.e2eFileURL`: this
 /// decides where key material is written.
@@ -35,7 +38,12 @@ enum SharedKeychainItem {
     /// True when this process's operations run on the e2e map, never `SecItem*`.
     static var e2eHeldInMemory: Bool {
         #if os(macOS)
-        return FaunaE2E.isActive
+        // The one e2e launch that needs the rendezvous: a seat launched from
+        // the appex-embedding bundle with the File Provider reconcile lifted,
+        // whose extension reads the capability in another process. The flag
+        // reads false in the bare binary, so the dialog above stays out of
+        // reach of every other launch.
+        return FaunaE2E.isActive && !FaunaE2E.fileProviderReconcile
         #else
         return false
         #endif

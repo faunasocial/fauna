@@ -136,10 +136,6 @@ def running_sync_agent_paths():
     kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
     kernel32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
     kernel32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-    kernel32.OpenProcess.restype = wt.HANDLE
-    kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
-    kernel32.QueryFullProcessImageNameW.argtypes = [
-        wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
     kernel32.CloseHandle.argtypes = [wt.HANDLE]
 
     wanted = {name.lower() for name in _AGENT_IMAGE_NAMES}
@@ -158,19 +154,50 @@ def running_sync_agent_paths():
     finally:
         kernel32.CloseHandle(snap)
 
-    paths = []
-    for pid in pids:
-        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            continue
-        try:
-            buf = ctypes.create_unicode_buffer(32768)
-            size = wt.DWORD(len(buf))
-            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-                paths.append(buf.value)
-        finally:
-            kernel32.CloseHandle(handle)
-    return paths
+    return [path for path in map(process_image_path, pids) if path]
+
+
+def process_image_path(pid) -> str | None:
+    """The full Win32 path of process ``pid``'s image, or ``None`` when it cannot be
+    read (gone, or another user's). OBSERVE ONLY.
+
+    ``QueryFullProcessImageNameW`` in-process, for :func:`running_sync_agent_paths`'
+    reason. Compare it through :func:`same_file`: an agent started as
+    ``<exe-dir>\\..\\fauna-sync-agent.exe`` must equal the plain spelling."""
+    import ctypes
+    import ctypes.wintypes as wt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wt.HANDLE
+    kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wt.DWORD(len(buf))
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return buf.value
+        return None
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def stop_process_under(pid, root) -> None:
+    """Stop process ``pid`` only if its image lives under ``root`` — a process a test
+    started from its own scratch; a reused pid belongs to someone else and is left
+    alone. By pid, never by image name (a sibling's agent shares the name)."""
+    subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command",
+         f"$p = Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue; "
+         f"if ($p -and $p.Path -and $p.Path.StartsWith('{root}', "
+         "[StringComparison]::OrdinalIgnoreCase)) { Stop-Process -Id $p.Id -Force }"],
+        capture_output=True, text=True, timeout=60,
+    )
 
 
 def describe_blocker(paths, install_dir):
@@ -269,6 +296,11 @@ def same_dir(a, b) -> bool:
     return a is not None and b is not None and _norm(str(a)) == _norm(str(b))
 
 
+#: The same comparison for a file: ``_norm``'s ``abspath`` folds ``..``, and
+#: ``normcase`` the case and the separator spelling.
+same_file = same_dir
+
+
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _PROCESS_COMMAND_LINE_INFORMATION = 60  # PROCESSINFOCLASS, Windows 8.1+
 _STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
@@ -281,6 +313,10 @@ def process_command_line(pid) -> str:
     PowerShell/WMI round trip: on a saturated box ``Get-CimInstance`` took over
     30 s to answer (measured 2026-09-26), turning a legible refusal into a
     ``TimeoutExpired`` from inside the diagnosis.
+
+    The same read as the core-fence script's ``command_line``, kept as a copy on
+    purpose: this helper ships in the public tree and that script does not, so
+    loading it from here would fail there.
     """
     import ctypes
     import ctypes.wintypes as wt
@@ -557,6 +593,57 @@ def process_has_exited(pid: int) -> bool:
         return code.value != _STILL_ACTIVE
     finally:
         k32.CloseHandle(handle)
+
+
+class ExitWatch:
+    """A handle held on a running process from before it is asked to close, so the
+    way it ended stays readable after it is gone: ``GetExitCodeProcess`` on a handle
+    this object holds, which also keeps the pid from being reused under it. The read
+    a test makes of a process it did not start (one started in a package's context,
+    or one the packaged app spawned) and that something else closes — a deployment,
+    the OS. ``close`` it (or use it as a context manager)."""
+
+    def __init__(self, pid: int):
+        import ctypes
+        import ctypes.wintypes
+
+        self.pid = int(pid)
+        self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._k32.OpenProcess.restype = ctypes.wintypes.HANDLE
+        self._k32.OpenProcess.argtypes = [
+            ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD,
+        ]
+        self._k32.GetExitCodeProcess.argtypes = [
+            ctypes.wintypes.HANDLE, ctypes.POINTER(ctypes.wintypes.DWORD),
+        ]
+        self._k32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+        self._handle = self._k32.OpenProcess(
+            _SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, self.pid)
+        if not self._handle:
+            raise OSError(f"OpenProcess({self.pid}) failed: Win32 error "
+                          f"{ctypes.get_last_error()} — the process is gone or not this user's")
+
+    def exit_code(self) -> int | None:
+        """The process's exit code once it has exited, ``None`` while it runs."""
+        import ctypes
+        import ctypes.wintypes
+
+        code = ctypes.wintypes.DWORD()
+        if not self._k32.GetExitCodeProcess(self._handle, ctypes.byref(code)):
+            raise OSError(f"GetExitCodeProcess({self.pid}) failed: Win32 error "
+                          f"{ctypes.get_last_error()}")
+        return None if code.value == _STILL_ACTIVE else code.value
+
+    def close(self) -> None:
+        if self._handle:
+            self._k32.CloseHandle(self._handle)
+            self._handle = None
+
+    def __enter__(self) -> "ExitWatch":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
 
 def request(pipe_path: str, req: dict, *, timeout: float = 20.0) -> object:

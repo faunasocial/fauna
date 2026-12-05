@@ -35,7 +35,7 @@ address; the bytes-to-art half is pinned headlessly
 (``a_bridged_proxied_image_paints_in_post_image_through_the_nest``).
 
 **Two more journeys, tui first** (the lead app; the custom feed is on linux,
-web, the apple apps and windows too, android follows in its own queue; the
+web, the apple apps, windows and android too; the
 six-app lift of the label is its own row):
 
 * a post served only by a **custom feed generator** the user subscribed to in
@@ -59,6 +59,7 @@ import pytest
 import requests
 
 from clients.ws_rpc_admin_client import WsRpcAdminClient
+from helpers.use_case_walk import assert_use_case_walked
 from helpers.waiting import wait_until
 
 pytestmark = [pytest.mark.tier_3]
@@ -207,6 +208,7 @@ def _card_author(app, post_id: str) -> str:
 @pytest.mark.web
 @pytest.mark.windows
 @pytest.mark.android
+@pytest.mark.use_case("read-the-bluesky-feed")
 @pytest.mark.feature("atproto")
 def test_a_followed_bluesky_post_arrives_in_the_feed_and_a_reply_threads_under_it(
     request, app, bluesky_feed_nest, atproto_far_end,
@@ -322,6 +324,7 @@ def test_a_followed_bluesky_post_arrives_in_the_feed_and_a_reply_threads_under_i
         "a reply to a thread-starting post names it as the root too: "
         f"{record['reply']!r}"
     )
+    assert_use_case_walked(app.driver, "read-the-bluesky-feed")
 
 
 @pytest.mark.tui
@@ -329,6 +332,7 @@ def test_a_followed_bluesky_post_arrives_in_the_feed_and_a_reply_threads_under_i
 @pytest.mark.web
 @pytest.mark.macos
 @pytest.mark.ios
+@pytest.mark.android
 @pytest.mark.windows
 @pytest.mark.feature("atproto")
 def test_posts_from_a_subscribed_bluesky_custom_feed_arrive_in_the_feed(

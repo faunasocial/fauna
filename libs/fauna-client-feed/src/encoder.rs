@@ -19,6 +19,7 @@
 //! ride a **0–10** scale (`× 100` → the per-mille `u16` the dag-cbor wire carries).
 
 use fauna_core::localized::LocalizedText;
+use fauna_core::possibility::Possibility;
 use fauna_core::scoring::FilterRule;
 use serde::Serialize;
 
@@ -195,6 +196,27 @@ pub fn can_add_rule(input_kind: RuleInputKind, value: &str, threshold: &str) -> 
         }
     }
 }
+
+/// `feed-add-rule-button`'s answer (`docs/goal/ui/README.md` § Offer only what
+/// is possible, rule 6): [`can_add_rule`] with the reason the person can act
+/// on — blocked naming the rule's value until the staged inputs are complete.
+/// Every painter paints from this answer and the Add action asks it again, so
+/// an incomplete rule is refused, never silently papered over by
+/// [`build_filter_rule`]'s defaults.
+pub fn add_rule_possibility(
+    input_kind: RuleInputKind,
+    value: &str,
+    threshold: &str,
+) -> Possibility {
+    if can_add_rule(input_kind, value, threshold) {
+        Possibility::Possible
+    } else {
+        Possibility::blocked(LocalizedText::key(RULE_INCOMPLETE_KEY))
+    }
+}
+
+/// The i18n key of [`add_rule_possibility`]'s blocked reason.
+pub const RULE_INCOMPLETE_KEY: &str = "feed.create.rule_incomplete";
 
 /// One `feed-rule-type-select` option: the canonical wire value, its localized
 /// picker label, and the input widget the form shows for it. The
@@ -909,6 +931,20 @@ mod tests {
             rule_summary_label("LabelAbove", "spam:5", false).key,
             "feed.rule_chip.label_above"
         );
+    }
+
+    #[test]
+    fn add_rule_possibility_follows_can_add_rule_and_names_its_reason() {
+        assert_eq!(
+            add_rule_possibility(RuleInputKind::Text, "rust", ""),
+            Possibility::Possible
+        );
+        let blocked = add_rule_possibility(RuleInputKind::Number, "many", "");
+        assert_eq!(
+            blocked.reason().map(|r| r.key.as_str()),
+            Some(RULE_INCOMPLETE_KEY)
+        );
+        assert!(fauna_i18n::strings::lookup(RULE_INCOMPLETE_KEY).is_some());
     }
 
     // ── can_add_rule (the lifted `FeedCreateForm.canAddRule` gate) ──────────

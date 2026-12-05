@@ -65,6 +65,8 @@ payments = [
     "dep:fauna-client-payments",
     "fauna-protocol/payments",
     "fauna-feed/payments",
+    "fauna-ui-ids/payments",
+    "fauna-client-settings-search/payments",
 ]
 # The `zaps` registry feature's web half: the `nostrZapSignersList/Add/Remove`
 # + `nostrZapTotal` exports. A SUBSET MEMBER — it requires `payments`, so a
@@ -73,7 +75,7 @@ payments = [
 # The relation is declared once in fauna-protocol's manifest, not per crate.
 # Both halves forwarded from this crate's OWN feature (rule (b)) so
 # `--no-default-features` drops the JS exports AND the kind strings.
-zaps = ["payments", "fauna-protocol/zaps", "fauna-client-nostr/zaps"]
+zaps = ["payments", "fauna-protocol/zaps", "fauna-client-nostr/zaps", "fauna-ui-ids/zaps"]
 test-helpers = [
   # The archive-import run's one-shot pause/hold anchors (`archive_import.rs`).
   "fauna-archive-import-machine/test-helpers",
@@ -88,6 +90,9 @@ test-helpers = [
   # The author drain's hold (`subscriptionsHoldAuthorDrainForTest`, the
   # `subscriptions_hold_author_drain` command's mechanism) — forwarded, rule (b).
   "fauna-client-subscriptions/test-helpers",
+  # The Folders page's mail-custody read hold (`foldersHoldCustodyReadsForTest`,
+  # the `folders_hold_custody_reads` command's mechanism) — forwarded, rule (b).
+  "fauna-client-folders/test-helpers",
   # The submission-token refresh's clock (`mailTokenRefreshSetClockOffsetForTest`,
   # the `mail_token_refresh_advance_clock` command's mechanism) — forwarded,
   # rule (b).
@@ -128,7 +133,16 @@ test-helpers = [
 # plain [dependencies] table.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 fauna-core = { path = "../fauna-core", default-features = false, features = ["js", "qr_render", "blob-fetch-wasm"] }
+# The placement table the presentation faces read (`placement`,
+# `presentationOf` in src/lib.rs — `ui/README.md` § Offer only what is possible
+# → *The presentation answer*). Wasm-clean: its only dep is fauna-core.
+# No p2p-share plane on web: that member's rows stay on (nothing to excise here).
+fauna-ui-ids = { path = "../fauna-ui-ids", default-features = false, features = ["p2p-share"] }
 fauna-client-core = { path = "../fauna-client-core", features = ["js"] }
+# The collective's browser probe (`src/collective_measure.rs`;
+# `collective.md` § The measurer and the report, the `web` row). Its wasm32
+# `getrandom` 0.2 backend is this crate's own `getrandom_02` line below.
+fauna-collective = { path = "../fauna-collective" }
 # `find_user_across_nests`' peer URL: the pure domain→base-URL derivation
 # (`probe::peer_nest_url`) that decides where a foreign Find User hop dials.
 # default-features = false keeps reqwest's native TLS/tokio out of wasm, the form
@@ -325,6 +339,8 @@ fauna-client-conversations = { path = "../fauna-client-conversations" }
 # of fauna-ffi's `folders-author` feature (priority #2; folders.md § Sharing).
 #
 fauna-client-folders = { path = "../fauna-client-folders", features = ["mls", "mail-settings"] }
+# Settings search's index + match (`src/settings_search.rs`).
+fauna-client-settings-search = { path = "../fauna-client-settings-search", default-features = false, features = ["p2p-share"] }
 # Draft-persistence v2 (`DraftsSync<R>` over `DraftsClient<R>` — seal under the
 # owner's `BackupKey` + `fauna.drafts.{get,put}`): the web leg's
 # `WasmConversationsManager.restoreDrafts` / `saveDrafts` round-trip the
@@ -351,7 +367,7 @@ fauna-client-mls-sync = { path = "../fauna-client-mls-sync" }
 # wasm.
 fauna-client-caldav = { path = "../fauna-client-caldav" }
 # The read/consumption CardDAV crate — the web Address Book segment's
-# `carddav_list_addressbooks` / `carddav_query_cards_decoded` exports unseal + parse
+# `carddav_read_addressbooks` / `carddav_query_cards_decoded` exports unseal + parse
 # vCards over the same `bridge_carddav_*` store the MDA serves. Fully WASM-safe (the
 # vCard reader is hand-rolled RFC 6350 — no native-only slice, unlike caldav's iCal).
 fauna-client-carddav = { path = "../fauna-client-carddav" }

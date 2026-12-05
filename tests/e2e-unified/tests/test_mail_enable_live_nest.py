@@ -83,7 +83,7 @@ import pytest
 from helpers import live_box_door
 from helpers.live_admin import (
     approve_pending_bridges,
-    enable_mail,
+    enable_mail_login,
     wait_logged_in,
     wait_port_open,
 )
@@ -278,8 +278,10 @@ def test_believable_live_mail_roundtrip(app):
     app.admin.factory_reset_via_ui()
     _reclaim_after_ui_reset(app)
 
-    # 2) Enable mail (PLAIN password) via the UI.
-    enable_mail(app, PASSWORD)
+    # 2) Enable mail (PLAIN password) via the UI. The re-claim restored the
+    #    mailbox the first claim auto-minted (generated password), so the
+    #    login PASSWORD answers to may be a sub-addressed E2E credential.
+    login = enable_mail_login(app, ADDRESS, PASSWORD)
 
     # 3) Approve the co-located bridge + wait for IMAPS to serve.
     approve_pending_bridges(app)
@@ -303,7 +305,7 @@ def test_believable_live_mail_roundtrip(app):
     ctx = ssl.create_default_context()  # full verification — real ACME cert
     imap = imaplib.IMAP4_SSL(MAIL_HOST, IMAP_PORT, ssl_context=ctx)
     try:
-        imap.login(ADDRESS, PASSWORD)  # exercises the IMAP LOGIN command (T2)
+        imap.login(login, PASSWORD)  # exercises the IMAP LOGIN command (T2)
         typ, data = imap.append(
             "INBOX", "", imaplib.Time2Internaldate(time.time()), raw
         )

@@ -699,6 +699,27 @@ pub enum RequestMethod {
         /// How many distinct bodies to forge.
         bodies: u32,
     },
+
+    /// **Test-only.** Make this agent's engines read the regular file at
+    /// `path` as **dataless** — a file another provider evicted, its bytes not
+    /// on this disk — or lift that (`dataless: false`). Replies
+    /// [`ResponsePayload::Empty`]; refused on a host with no such seam.
+    ///
+    /// The witness of *"a file another cloud service keeps online-only is not
+    /// uploaded, not served and not deleted from the set"*
+    /// (`on-demand-files-apple.md` § Apple File Provider binding) needs a
+    /// dataless file, and userland cannot set `SF_DATALESS`. The mark answers
+    /// above the flag read (`fauna_sync_engine::placeholder::dataless_witness`),
+    /// so every guard the engine has is what the test exercises. Apple only:
+    /// windows sets the real `FILE_ATTRIBUTE_OFFLINE`. Compiled out of release
+    /// artifacts as [`Self::GetPushArmTally`] is (convention 15).
+    #[cfg(any(test, debug_assertions, feature = "test-helpers"))]
+    SetDatalessForTest {
+        /// The file, as an absolute path on this host.
+        path: String,
+        /// `true` marks it dataless, `false` lifts the mark.
+        dataless: bool,
+    },
 }
 
 impl RequestMethod {
@@ -768,6 +789,8 @@ impl RequestMethod {
             Self::ProbePeerLeg(_) => "ProbePeerLeg",
             #[cfg(any(test, debug_assertions, feature = "test-helpers"))]
             Self::ArmPeerServeFault { .. } => "ArmPeerServeFault",
+            #[cfg(any(test, debug_assertions, feature = "test-helpers"))]
+            Self::SetDatalessForTest { .. } => "SetDatalessForTest",
         }
     }
 }
@@ -1681,6 +1704,16 @@ pub enum CustodianReseedSetOutcome {
         code: String,
         detail: String,
     },
+    /// A lived-in segment set the driver handed to the recovery leg, which
+    /// copied in `records` beside what the target held (`SetOutcome::Recovered`;
+    /// `backup-destinations.md` § Third destination kind → *A lived-in segment
+    /// set is completed by record in the same gesture*, rule (1)). An older app
+    /// reads it as [`Self::Unknown`].
+    Recovered {
+        records: u64,
+        unplaceable: u64,
+        duties_unfinished: Option<String>,
+    },
     /// An outcome a newer agent names that this build does not, carried whole
     /// (`transport.md` § Rule 3 in full). It reads as [`Self::Refused`] —
     /// nothing is claimed for the set. Never written by this build.
@@ -1830,11 +1863,20 @@ pub struct HeldDeletesAppliedInfo {
 }
 
 /// How long the agent waits on a [`RequestMethod::WalkFleetNow`] walk before
-/// answering `walked: false` — a fleet walk is a nest round trip per linked
-/// nest, so it is bounded well past the participation nudge's 10 s. The app's
-/// request waits [`WALK_FLEET_NOW_REQUEST_TIMEOUT`], a margin past it, so the
-/// agent's own answer — never the pipe's timeout — is what the app reads.
-pub const WALK_FLEET_NOW_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+/// answering `walked: false`. The walk is a pass of the agent's runtime, and a
+/// pass-bound command waits for the pass in flight and for every pass parked
+/// before it (`account-client-lifecycle.md` § The client-side lifecycle →
+/// *Commands and passes*), each of which may spend the peer leg's 10 s connect
+/// budget on a sibling that does not answer. The walk is asked for at the
+/// moment the bound must cover that cost: a sibling reconnecting after another
+/// device closed, while the agent takes the engine role. So the bound covers a
+/// pass in flight, one parked pass and the walk's own pass, each at that cost,
+/// with room for the walk's nest round trips: measured 2026-11-26 at about
+/// 31.5 s on the tier_3 stale-sibling journey, where 30 s refused it every
+/// run. The app's request waits [`WALK_FLEET_NOW_REQUEST_TIMEOUT`], a margin
+/// past it, so the agent's own answer — never the pipe's timeout — is what
+/// the app reads.
+pub const WALK_FLEET_NOW_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The app's wait on a [`RequestMethod::WalkFleetNow`] reply:
 /// [`WALK_FLEET_NOW_BOUND`] plus a margin for the reply's own trip.
@@ -1867,8 +1909,24 @@ pub struct Event {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EventKind {
     SyncProgress(SyncProgressInfo),
-    FileStatusChanged { path: String, status: FileStatus },
+    /// A file's presence state moved — the overlay/badge feed. Pushed for
+    /// every settle, whichever way the bytes went: an upload, a download, an
+    /// on-demand hydration, a dehydration. Never a notification trigger on
+    /// its own (see [`Self::UploadComplete`]).
+    FileStatusChanged {
+        path: String,
+        status: FileStatus,
+    },
     ConnectionStateChanged(ConnectionState),
+    /// A file finished UPLOADING from this device — the one event the desktop
+    /// apps' "{filename} uploaded" notice keys on (`file-sync.md` § Files
+    /// Appear Automatically; `fauna_ipc::events::uploaded_filename`). Pushed
+    /// beside the upload's `FileStatusChanged{Synced}`, never for a download
+    /// or hydration. Added additively: an older app skips a kind it does not
+    /// name (`sync_pipe_client`'s reader, `transport.md` § Rule 3).
+    UploadComplete {
+        path: String,
+    },
 }
 
 // ── Data types ──

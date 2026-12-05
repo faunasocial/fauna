@@ -28,6 +28,8 @@ from pathlib import Path
 
 from actions.onboarding import OnboardingActions
 from drivers import create_driver
+from helpers.waiting import wait_until
+from i18n.strings import S
 
 # Element IDs (tests/e2e-unified/ui.yaml § unlock + onboarding).
 PASSPHRASE_INPUT = "unlock-passphrase-input"
@@ -67,13 +69,47 @@ def headless_launch(app_path: str, nest: dict, xdg_base, request, extra_env: dic
             driver.teardown()
 
 
-def submit_passphrase(driver, passphrase: str, confirm: str | None = None):
-    """Fill the unlock surface — CREATE mode when ``confirm`` is given — and
-    submit it."""
+def fill_passphrase(driver, passphrase: str, confirm: str | None = None):
+    """Type into the unlock surface — CREATE mode when ``confirm`` is given."""
     driver.clear_and_type(PASSPHRASE_INPUT, passphrase)
     if confirm is not None:
         driver.clear_and_type(CONFIRM_INPUT, confirm)
+
+
+def submit_passphrase(driver, passphrase: str, confirm: str | None = None):
+    """Fill the unlock surface — CREATE mode when ``confirm`` is given — and
+    submit it the way a person does: press the submit once it is offered.
+
+    The submit is painted from the shared draft predicate
+    (``fauna_client_accounts::passphrase_possibility``; ``docs/goal/ui/README.md``
+    § Offer only what is possible, rule 4's form case), so a draft it blocks
+    — an empty passphrase, a create-mode mismatch — leaves it disabled and a
+    click is refused (convention 11). Such a draft is driven through
+    :func:`mismatch_refused`, never this helper."""
+    fill_passphrase(driver, passphrase, confirm)
+    wait_until(lambda: driver.is_enabled(SUBMIT), 15,
+               diagnose=lambda: f"a possible draft must offer the submit: {driver.diagnose(SUBMIT)}")
     driver.click(SUBMIT)
+
+
+def mismatch_refused(driver, passphrase: str, confirm: str, context: str) -> str:
+    """CREATE mode with two entries that differ: the submit is not offered —
+    disabled, with the mismatch painted as its reason within eyeshot
+    (``docs/goal/ui/README.md`` § Offer only what is possible, rules 2 and 4)
+    — and the surface stays in create mode. Returns the painted reason.
+
+    (The tui's Enter-submits on these fields is a keymap arm, not an
+    actuation route the bridge serves, so the submit's re-ask of the
+    predicate is held by the unlock module's own Rust tests, not here.)"""
+    fill_passphrase(driver, passphrase, confirm)
+    wait_until(lambda: not driver.is_enabled(SUBMIT), 15,
+               diagnose=lambda: f"{context}: a mismatch must disable the submit: {driver.diagnose(SUBMIT)}")
+    reason = driver.blocked_reason(SUBMIT)
+    assert reason == S.unlock.error_mismatch, (
+        f"{context}: the disabled submit names its reason, got {reason!r}"
+    )
+    assert driver.is_visible(CONFIRM_INPUT), f"{context}: a mismatch must stay on the create surface"
+    return reason
 
 
 def claim_admin_through_wizard(driver, nest: dict, admin_secret_hex: str):

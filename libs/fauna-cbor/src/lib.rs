@@ -12,6 +12,7 @@ pub mod envelope;
 pub mod error;
 mod path_track;
 
+pub use canonical::map_value_span;
 pub use carried::CarriedValue;
 pub use cid::Cid;
 pub use codec::{decode_strict, encode_canonical, encode_with_cid};

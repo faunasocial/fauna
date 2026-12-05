@@ -1,0 +1,20 @@
+Version: any
+
+Fauna brings your social feed, your messages and email, your contacts and calendar, and your files together in an app for all your devices.
+
+What you can do:
+• Have your own email, contacts and calendar server.
+• Bring Bluesky (AT Protocol), the Fediverse (ActivityPub) and Nostr into one feed, built from rules you can see and change.
+• Send end-to-end encrypted messages and chat in groups.
+• Sync folders between your devices. On your phone they appear in the Files app, and a file downloads when you open it.
+• Keep versioned backups that you can browse file by file.
+
+For features like email you need companion software called a "nest", running on an always-on server. The app guides you through renting one from a hosting provider of your choice, or you can join a nest that someone you trust already runs. Fauna Social runs no servers for users. The nest is configured and managed through the apps alone. Your content is stored encrypted on it, apart from your profile and what you publish to everyone, and end-to-end encrypted by default, to the degree that each protocol allows; a group may instead choose to be a community room, which its home nest can read. A nest on a computer at home works too, set up by hand for now, but for email, public posts, the AT Protocol and ActivityPub connections and reaching people on other nests you need a nest on the internet.
+
+Your identity is a key on your devices, not an account with anyone. Your handle looks like an email address, you@example.com. If you ever change nests, your key goes with you, and a backup on one of your devices brings back your mail, calendar, contacts and posts, and any folder you attached to it.
+
+This edition has no payments: no tips or zaps, no paid posts and no paid subscriptions.
+
+Fauna is in closed alpha. Not every feature has reached every app yet; fauna.social/features lists what works where, from the tests that actually ran.
+
+Fauna is free software, made by Fauna Social, a Norwegian non-profit association. Our bylaws forbid charging users, selling advertising or user data, and paying members; the code is open source, and contributors keep their copyright.

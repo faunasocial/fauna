@@ -9,10 +9,18 @@ struct FeedSplitView: View {
     // `conversationsVM`). Was a view-local `@State` — which the handler couldn't
     // reach, so injected posts never reached the rendered cards.
     @Environment(FeedVM.self) private var vm
+    /// Compact only: the feed list pushed back to as the root. The feed always
+    /// has a selection (Local when nothing else is picked), so a compact window
+    /// opens on that feed's posts with back to the list, as narrowing a window
+    /// with a selection does (`docs/goal/ui/README.md` § Navigation model →
+    /// *The selection survives a class change*); picking a feed pushes its
+    /// posts again. Wider classes paint list + posts and ignore it.
+    @State private var compactListShown = false
 
     var body: some View {
-        NavigationSplitView {
-            MacFeedListView(vm: vm)
+        ByClassSplit(showsDetail: !compactListShown,
+                     onBack: { compactListShown = true }) {
+            MacFeedListView(vm: vm, onPick: { compactListShown = false })
         } detail: {
             // Always mount the detail pane — `MacFeedDetailView` already handles
             // every state internally (an unconditional composer, then

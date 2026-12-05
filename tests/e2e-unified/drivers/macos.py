@@ -601,6 +601,45 @@ class MacosInProcessDriver(InProcessAgentDriver):
     def is_mobile(self) -> bool:
         return False
 
+    #: The main window's content width (points) set for each class — one width
+    #: inside each class's band (`docs/goal/ui/README.md` § Navigation model),
+    #: the app's own observer deciding the class it lands in. compact is the
+    #: 320-point desktop floor itself, so every compact run also exercises the
+    #: floor; the app's measured ``layout_size`` says whether it was reached.
+    _CLASS_WIDTHS = {"compact": 320, "medium": 720, "expanded": 1000, "large": 1300}
+    _WINDOW_HEIGHT = 800
+
+    def set_window_size(self, layout_class: str, *, short: bool = False,
+                        timeout: float = 15.0) -> None:
+        """Size the main window into ``layout_class`` through the in-process
+        agent's ``window_set_size`` and wait until the app reports that class.
+
+        ``short`` is a declared absence: the desktop floor is 480 points tall,
+        the short line itself, so a macOS window is never short."""
+        from helpers.waiting import wait_until
+
+        from .base import LAYOUT_CLASSES
+
+        if layout_class not in LAYOUT_CLASSES:
+            raise ValueError(f"{layout_class!r} is not one of {LAYOUT_CLASSES}")
+        if short:
+            raise NotImplementedError(
+                "a macOS window is never short: its floor is 480 points tall"
+            )
+        width = self._CLASS_WIDTHS[layout_class]
+        self.call_command(
+            "window_set_size", {"width": width, "height": self._WINDOW_HEIGHT}
+        )
+        wait_until(
+            lambda: self.get_state("layout_class") == layout_class or None,
+            timeout,
+            diagnose=lambda: (
+                f"macos never reported layout_class {layout_class!r} after a "
+                f"{width}x{self._WINDOW_HEIGHT} resize; it reports "
+                f"{self.get_state('layout_class')!r} (error: {self.error_text()!r})"
+            ),
+        )
+
     def reset(self, timeout: float = RESET_TIMEOUT_S) -> None:
         """Between-tests reset. Also DROPS any credential-dir pin.
 
@@ -700,6 +739,20 @@ class MacosInProcessDriver(InProcessAgentDriver):
 
     def is_macos(self) -> bool:
         return True
+
+    # ------------------------------------------------------------------
+    # Text selection (`e2e-conventions.md` § Driver primitives → *Reading
+    # whether text can be selected*; the routes are web's, by name and shape)
+    # ------------------------------------------------------------------
+    # The agent's ``/element/select-text`` makes the selection with Select All
+    # on the element's own SwiftUI text view — the selection a person makes
+    # with a click and Edit ▸ Select All, so text with selection off and an
+    # element published ``selectable=false`` read False; a pointer drag selects
+    # nothing while the app is not the active app, which an e2e app cannot
+    # count on being (`Testing/TextSelectionRead.swift`). ``/page/selection``
+    # reads it back through the first responder's own Services write, and the
+    # agent names the step that answered no selection (`HttpBridgeDriver`).
+    _serves_select_text = True
 
     # ------------------------------------------------------------------
     # Window-level ops (mirrors linux/windows drivers' window_close/

@@ -206,6 +206,28 @@ pub fn bridge_link_block(
     )
 }
 
+/// A bridge card's Link control: the shared
+/// [`fauna_client_bridges::bridge_link_possibility`]'s rule over the same
+/// three fields [`bridge_link_block`] takes — possible where no block applies,
+/// else blocked by the block's reason (the nest's own explanation verbatim, or
+/// the generic no-method sentence; `bridges.md` § Errors & edge cases, rule 4,
+/// *One answer for the button*). The Link action asks it again and refuses with
+/// the same reason. Gated `value-format` for the bare-`fauna_core`-type reason
+/// [`crate::offline::offline_possibility`] gives.
+#[cfg(feature = "value-format")]
+#[uniffi::export]
+pub fn bridge_link_possibility(
+    linked: bool,
+    error: Option<String>,
+    applicable_modes: u32,
+) -> fauna_core::possibility::Possibility {
+    fauna_client_bridges::bridge_link_possibility_of(
+        linked,
+        error.as_deref(),
+        applicable_modes as usize,
+    )
+}
+
 /// UniFFI face of [`fauna_client_bridges::bridge_card_title`] — a Bridges page
 /// network row's title: `"<emoji> <name>"` when the row declares a glyph (a
 /// consented bridge app's), the bare name otherwise (`bridges.md` § Coverage
@@ -427,6 +449,21 @@ impl From<LinkReply> for FfiLinkReply {
             redirect_url: r.redirect_url,
         }
     }
+}
+
+/// UniFFI face of [`LinkReply::safe_redirect_url`]: the OAuth page a link reply
+/// asks the app to open, only when it is `https://` (the nest's URL is
+/// untrusted). The one check, shared by every app that opens it.
+#[uniffi::export]
+pub fn link_reply_safe_redirect_url(reply: FfiLinkReply) -> Option<String> {
+    LinkReply {
+        linked: reply.linked,
+        identity: None,
+        redirect_url: reply.redirect_url,
+        extra: Default::default(),
+    }
+    .safe_redirect_url()
+    .map(str::to_string)
 }
 
 /// FFI mirror of [`fauna_protocol::bridges_ui::BridgeFollow`].
@@ -1028,6 +1065,25 @@ mod tests {
     }
 
     #[test]
+    fn safe_redirect_only_https() {
+        let r = |u: Option<&str>| FfiLinkReply {
+            linked: false,
+            identity: None,
+            redirect_url: u.map(Into::into),
+        };
+        assert_eq!(
+            link_reply_safe_redirect_url(r(Some("https://a.example/x"))).as_deref(),
+            Some("https://a.example/x")
+        );
+        assert_eq!(
+            link_reply_safe_redirect_url(r(Some("http://a.example"))),
+            None
+        );
+        assert_eq!(link_reply_safe_redirect_url(r(Some("javascript:1"))), None);
+        assert_eq!(link_reply_safe_redirect_url(r(None)), None);
+    }
+
+    #[test]
     fn link_params_compose_outbound() {
         // The shape the Kotlin/Swift dialog builds for `link`.
         let params = FfiCborValue::Map {
@@ -1106,5 +1162,33 @@ mod offline_composer_tests {
         assert!(added.is_err(), "the follow was sent");
         assert!(removed.is_err(), "the unfollow was sent");
         assert!(queue.queued().is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "value-format"))]
+mod link_possibility_face_tests {
+    use super::*;
+    use fauna_core::possibility::Possibility;
+
+    #[test]
+    fn link_is_blocked_by_the_same_reason_the_block_names() {
+        assert_eq!(
+            bridge_link_possibility(true, None, 0),
+            Possibility::Possible
+        );
+        assert_eq!(
+            bridge_link_possibility(false, None, 1),
+            Possibility::Possible
+        );
+        let no_mode = bridge_link_possibility(false, None, 0);
+        assert_eq!(
+            no_mode.reason().map(|r| r.key.as_str()),
+            Some("bridges.no_link_method")
+        );
+        let provider = bridge_link_possibility(false, Some("quota spent".into()), 0);
+        assert_eq!(
+            provider.reason().map(|r| r.key.as_str()),
+            Some("bridges.link_blocked_by_provider")
+        );
     }
 }

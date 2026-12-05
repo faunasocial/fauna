@@ -17,6 +17,13 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavController
 import com.fauna.app.R
 import com.fauna.app.ui.components.DisabledControlReasonText
+import com.fauna.app.ui.util.askForm
+import com.fauna.app.ui.util.blockedReason
+import com.fauna.app.ui.util.isPossible
+import com.fauna.app.ui.util.isShown
+import com.fauna.app.ui.util.localized
+import com.fauna.app.ui.util.pressAsked
+import com.fauna.app.ui.util.faunaFormGate
 import com.fauna.app.ui.util.faunaGate
 import com.fauna.app.ui.navigation.LocalAppMessages
 import com.fauna.app.ui.util.resolveLocalized
@@ -42,14 +49,52 @@ import uniffi.fauna_client_pair.TrustLens
 import uniffi.fauna_client_pair.TrustMintOption
 import uniffi.fauna_client_pair.TrustRestoreOutcome
 import uniffi.fauna_client_pair.TrustScope
+import uniffi.fauna_client_capabilities.CustodyHolderRowView
+import uniffi.fauna_core.Possibility
 import uniffi.fauna_client_pair.backupStatusLabel
 import uniffi.fauna_client_pair.grantScopeLabels
 import uniffi.fauna_client_pair.grantBoundNote
 import uniffi.fauna_client_pair.mintOptionDefaultDuration
 import uniffi.fauna_client_pair.mintOptionLabel
 import uniffi.fauna_client_pair.mintOptionNote
+import uniffi.fauna_client_pair.mintDraftPossibility
+import uniffi.fauna_client_pair.mintHolder
+import uniffi.fauna_client_pair.linkInputPossibility
 import uniffi.fauna_client_pair.statusLabel
 import social.fauna.generated.Ids
+import com.fauna.app.ui.controls.Button
+import com.fauna.app.ui.controls.DropdownMenuItem
+import com.fauna.app.ui.controls.OutlinedButton
+import com.fauna.app.ui.controls.OutlinedTextField
+import com.fauna.app.ui.controls.ExposedDropdownMenuBox
+
+/**
+ * The nests page's shared possibility answers (`docs/goal/ui/README.md` §
+ * Offer only what is possible, rule 6; `fauna_client_pair` +
+ * `fauna_client_capabilities`). Every element below is painted from one of
+ * these and its action asks the same answer first; the page re-derives none
+ * (no `isHome`, `pending`, `queued > 0` or `Unreachable` beside a paint).
+ * The defaults call the UniFFI free faces, failing open off the native path
+ * ([askForm]); a Robolectric test seeds plain answers.
+ */
+class NestsAnswers(
+    val forwardActions: (ForwardQueueStatus?) -> Possibility =
+        { askForm { uniffi.fauna_client_pair.forwardQueueActionsPossibility(it) } },
+    val restoreSubmit: (String) -> Possibility =
+        { askForm { uniffi.fauna_client_pair.custodyRestoreSubmitPossibility(it) } },
+    val unlink: (LinkedNestRow) -> Possibility =
+        { askForm { uniffi.fauna_client_pair.linkedNestUnlinkPossibility(it) } },
+    val blessed: (LinkedNestRow) -> Possibility =
+        { askForm { uniffi.fauna_client_pair.linkedNestBlessedPossibility(it) } },
+    val mint: (LinkedNestRow) -> Possibility =
+        { askForm { uniffi.fauna_client_pair.linkedNestMintPossibility(it) } },
+    val generationRestore: (TrustGenerationRow) -> Possibility =
+        { askForm { uniffi.fauna_client_pair.trustGenerationRestorePossibility(it) } },
+    val custodyRevoke: (CustodyHolderRowView) -> Possibility =
+        { askForm { uniffi.fauna_client_capabilities.custodyHolderRevokePossibility(it) } },
+)
+
+private val LocalNestsAnswers = staticCompositionLocalOf { NestsAnswers() }
 
 /**
  * The user-facing "Nests" page — per-user nest pairing (multi-homing) + the v1
@@ -152,7 +197,7 @@ fun LinkedNestsScreen(
 fun LinkedNestsContent(
     snapshot: LinkedNestsSnapshot,
     onBack: () -> Unit,
-    onLink: (String) -> Unit,
+    onLink: (String, (Boolean) -> Unit) -> Unit,
     onUnlink: (String) -> Unit,
     onSetLens: (String, TrustLens) -> Unit,
     onRenew: (ByteArray) -> Unit,
@@ -160,7 +205,7 @@ fun LinkedNestsContent(
     // Mint a scope-first trust grant to one of the nest's content-processor
     // holders: (nestId, holderBridgeId, scope). The holder is derived shell-side
     // from the scope choice (nests.md § Mint).
-    onMint: (String, String, List<TrustScope>, TrustGrantDuration) -> Unit,
+    onMint: (String, String, List<TrustScope>, TrustGrantDuration, (Boolean) -> Unit) -> Unit,
     // The two backup-trust revokes (`nest-trust-backup-revoke`). Kept as separate
     // callbacks — one per shared `LinkedNestsAction` variant — because they land
     // on DIFFERENT nests: the seal press freezes the home nest's ability to seal
@@ -214,7 +259,9 @@ fun LinkedNestsContent(
     restoreNotice: LinkedNestsVM.RestoreNotice? = null,
     onRestoreFromCustodian: (String) -> Unit = {},
     restoreNoticeText: (com.fauna.ffi.FfiCustodianRestoreOutcome) -> String = { "" },
+    answers: NestsAnswers = NestsAnswers(),
 ) {
+  CompositionLocalProvider(LocalNestsAnswers provides answers) {
     var showForm by remember { mutableStateOf(false) }
     var showRestoreForm by remember { mutableStateOf(false) }
     var restoreInput by remember { mutableStateOf("") }
@@ -296,18 +343,19 @@ fun LinkedNestsContent(
                                 modifier = Modifier.fillMaxWidth().testTag(Ids.NESTS_ADD_INPUT),
                             )
                             // The commit gates, not the buffer: the input above and
-                            // the cancel beside it stay live with no nest, and the
-                            // form's own non-empty predicate is handed over rather
-                            // than re-tested next to the verdict.
-                            val addGate = faunaGate(
-                                "fauna.pair.add",
-                                enabled = addInput.isNotBlank(),
+                            // the cancel beside it stay live with no nest. The draft
+                            // answer is the shared `link_input_possibility`
+                            // (`ui/nests.md` § Errors & edge cases); the VM asks it
+                            // again on press, and the form closes only once the link
+                            // went through.
+                            val addGate = faunaFormGate(
+                                askForm { linkInputPossibility(addInput) },
+                                faunaGate("fauna.pair.add"),
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
                                     onClick = {
-                                        onLink(addInput)
-                                        showForm = false
+                                        onLink(addInput) { linked -> if (linked) showForm = false }
                                     },
                                     enabled = addGate.enabled,
                                     modifier = Modifier.testTag(Ids.NESTS_ADD_SUBMIT_BUTTON),
@@ -326,11 +374,15 @@ fun LinkedNestsContent(
             // Forward queue (page-level, conditional — nests.md § Forward queue):
             // after the add form, before the nest rows, only while the connected
             // nest reports posts of the user's still waiting to reach its relay.
-            val queue = snapshot.forwardQueue?.takeIf { it.queued > 0uL }
-            if (queue != null) {
+            // The block's presence and its two actions are the shared
+            // `forward_queue_actions_possibility` (absent with nothing queued).
+            val queue = snapshot.forwardQueue
+            val forwardAnswer = answers.forwardActions(queue)
+            if (queue != null && forwardAnswer.isShown) {
                 item {
                     ForwardQueueBlock(
                         queue = queue,
+                        answer = forwardAnswer,
                         onRetry = onRetryForwards,
                         onDiscard = onDiscardForwards,
                     )
@@ -349,6 +401,7 @@ fun LinkedNestsContent(
                     onReveal = { showRestoreForm = true },
                     onInput = { restoreInput = it },
                     onSubmit = { onRestoreFromCustodian(restoreInput) },
+                    submitAnswer = answers.restoreSubmit(restoreInput),
                     onCancel = {
                         showRestoreForm = false
                         restoreInput = ""
@@ -381,7 +434,7 @@ fun LinkedNestsContent(
                         onSetLens = { lens -> onSetLens(row.nestId, lens) },
                         onRenew = onRenew,
                         onRevoke = onRevoke,
-                        onMint = { holder, scope, duration -> onMint(row.nestId, holder, scope, duration) },
+                        onMint = { holder, scope, duration, done -> onMint(row.nestId, holder, scope, duration, done) },
                         onSetBlessed = { blessed -> onSetBlessed(row.nestId, blessed) },
                         durationOptions = durationOptions,
                         durationLabel = durationLabel,
@@ -403,6 +456,7 @@ fun LinkedNestsContent(
             }
         }
     }
+  }
 }
 
 /**
@@ -421,6 +475,7 @@ private fun CustodyRestoreBlock(
     onReveal: () -> Unit,
     onInput: (String) -> Unit,
     onSubmit: () -> Unit,
+    submitAnswer: Possibility,
     onCancel: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -441,17 +496,22 @@ private fun CustodyRestoreBlock(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag(Ids.NESTS_CUSTODY_RESTORE_INPUT),
                     )
+                    // Painted from `custody_restore_submit_possibility` (blocked
+                    // on a blank address); the running restore also holds it.
+                    val restoreRunning = notice == LinkedNestsVM.RestoreNotice.Running
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = onSubmit,
-                            enabled = input.isNotBlank() &&
-                                notice != LinkedNestsVM.RestoreNotice.Running,
+                        if (submitAnswer.isShown) Button(
+                            onClick = { if (submitAnswer.isPossible) onSubmit() },
+                            enabled = submitAnswer.isPossible && !restoreRunning,
                             modifier = Modifier.testTag(Ids.NESTS_CUSTODY_RESTORE_SUBMIT_BUTTON),
                         ) { Text(stringResource(R.string.nests_custody_restore_submit)) }
                         OutlinedButton(
                             onClick = onCancel,
                             modifier = Modifier.testTag(Ids.NESTS_CUSTODY_RESTORE_CANCEL_BUTTON),
                         ) { Text(stringResource(R.string.nests_custody_restore_cancel)) }
+                    }
+                    if (submitAnswer.isShown && !submitAnswer.isPossible) {
+                        DisabledControlReasonText(localized(submitAnswer.blockedReason))
                     }
                 }
             }
@@ -529,10 +589,15 @@ private fun CustodyNestItemRow(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                val revokeGate = faunaGate("fauna.capabilities.revoke", enabled = !row.pending)
-                OutlinedButton(
-                    onClick = { onRevokeCustody(row.grantId, row.custodianKey) },
-                    // A pending ceremony has minted nothing to revoke yet.
+                // Painted from `custody_holder_revoke_possibility` (blocked while
+                // the ceremony is pending, absent never offered).
+                val revokeAnswer = LocalNestsAnswers.current.custodyRevoke(row)
+                val revokeGate = faunaFormGate(
+                    revokeAnswer,
+                    faunaGate("fauna.capabilities.revoke", enabled = revokeAnswer.isPossible),
+                )
+                if (revokeAnswer.isShown) OutlinedButton(
+                    onClick = { if (revokeAnswer.isPossible) onRevokeCustody(row.grantId, row.custodianKey) },
                     enabled = revokeGate.enabled,
                     colors = ButtonDefaults.outlinedButtonColors(
                         contentColor = MaterialTheme.colorScheme.error,
@@ -570,6 +635,7 @@ private fun CustodyNestItemRow(
 @Composable
 private fun ForwardQueueBlock(
     queue: ForwardQueueStatus,
+    answer: Possibility,
     onRetry: () -> Unit,
     onDiscard: () -> Unit,
 ) {
@@ -596,16 +662,18 @@ private fun ForwardQueueBlock(
                     modifier = Modifier.testTag(Ids.NESTS_FORWARD_QUEUE_REASON),
                 )
             }
-            val retryGate = faunaGate("fauna.pair.forward_retry")
-            val discardGate = faunaGate("fauna.pair.forward_discard")
+            // Both actions paint from the shared answer (blocked → disabled
+            // with its reason); the offline gate of each wire kind folds in.
+            val retryGate = faunaFormGate(answer, faunaGate("fauna.pair.forward_retry", enabled = answer.isPossible))
+            val discardGate = faunaFormGate(answer, faunaGate("fauna.pair.forward_discard", enabled = answer.isPossible))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
-                    onClick = onRetry,
+                    onClick = { if (answer.isPossible) onRetry() },
                     enabled = retryGate.enabled,
                     modifier = Modifier.testTag(Ids.NESTS_FORWARD_RETRY_BUTTON),
                 ) { Text(stringResource(R.string.nests_forward_retry)) }
                 OutlinedButton(
-                    onClick = onDiscard,
+                    onClick = { if (answer.isPossible) onDiscard() },
                     enabled = discardGate.enabled,
                     modifier = Modifier.testTag(Ids.NESTS_FORWARD_DISCARD_BUTTON),
                 ) { Text(stringResource(R.string.nests_forward_discard)) }
@@ -631,7 +699,7 @@ private fun NestItemRow(
     onSetLens: (TrustLens) -> Unit,
     onRenew: (ByteArray) -> Unit,
     onRevoke: (ByteArray) -> Unit,
-    onMint: (String, List<TrustScope>, TrustGrantDuration) -> Unit,
+    onMint: (String, List<TrustScope>, TrustGrantDuration, (Boolean) -> Unit) -> Unit,
     onRevokeBackupSeal: () -> Unit,
     onRevokeBackupWriter: (String) -> Unit,
     onRestoreGeneration: (String, String, String, String) -> Unit,
@@ -690,9 +758,17 @@ private fun NestItemRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.testTag(Ids.NESTS_ITEM_EXPIRY),
                 )
-                val unlinkGate = faunaGate("fauna.pair.revoke")
+            }
+            // Painted from `linked_nest_unlink_possibility` (absent on the
+            // home row — it is the connected nest, not a pairing).
+            val unlinkAnswer = LocalNestsAnswers.current.unlink(row)
+            if (unlinkAnswer.isShown) {
+                val unlinkGate = faunaFormGate(
+                    unlinkAnswer,
+                    faunaGate("fauna.pair.revoke", enabled = unlinkAnswer.isPossible),
+                )
                 OutlinedButton(
-                    onClick = onUnlink,
+                    onClick = { if (unlinkAnswer.isPossible) onUnlink() },
                     enabled = unlinkGate.enabled,
                     colors = ButtonDefaults.outlinedButtonColors(
                         contentColor = MaterialTheme.colorScheme.error,
@@ -736,7 +812,7 @@ private fun TrustFacet(
     onSetLens: (TrustLens) -> Unit,
     onRenew: (ByteArray) -> Unit,
     onRevoke: (ByteArray) -> Unit,
-    onMint: (String, List<TrustScope>, TrustGrantDuration) -> Unit,
+    onMint: (String, List<TrustScope>, TrustGrantDuration, (Boolean) -> Unit) -> Unit,
     onRevokeBackupSeal: () -> Unit,
     onRevokeBackupWriter: (String) -> Unit,
     onRestoreGeneration: (String, String, String, String) -> Unit,
@@ -857,10 +933,19 @@ private fun TrustFacet(
                 // The per-nest blessing (`nest-trust-blessed-toggle`, nests.md
                 // § Expiry / renewal → Duration and blessing) — home row only,
                 // like the rest of the facet.
-                if (row.isHome) {
-                    BlessedToggle(blessed = row.blessed, onSetBlessed = onSetBlessed)
+                // Painted from `linked_nest_blessed_possibility` / `_mint_possibility`
+                // (absent on a pairing row / with an empty mint catalog).
+                val answers = LocalNestsAnswers.current
+                val blessedAnswer = answers.blessed(row)
+                if (blessedAnswer.isShown) {
+                    BlessedToggle(
+                        blessed = row.blessed,
+                        enabled = blessedAnswer.isPossible,
+                        reason = localized(blessedAnswer.blockedReason),
+                        onSetBlessed = { if (blessedAnswer.isPossible) onSetBlessed(it) },
+                    )
                 }
-                if (row.mintOptions.isNotEmpty()) {
+                if (answers.mint(row).isShown) {
                     MintFlow(
                         options = row.mintOptions,
                         defaultDuration = row.mintDefaultDuration,
@@ -1070,10 +1155,16 @@ private fun GenerationItem(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.testTag(Ids.NEST_TRUST_GENERATION_STATUS),
             )
-            if (generationShowsRestore(generation)) {
-                val restoreGate = faunaGate("fauna.backup.generation.restore")
+            // Painted from `trust_generation_restore_possibility` (absent on an
+            // unreachable row: no address to restore).
+            val restoreAnswer = LocalNestsAnswers.current.generationRestore(generation)
+            if (restoreAnswer.isShown) {
+                val restoreGate = faunaFormGate(
+                    restoreAnswer,
+                    faunaGate("fauna.backup.generation.restore", enabled = restoreAnswer.isPossible),
+                )
                 Button(
-                    onClick = { onRestore(generation) },
+                    onClick = { if (restoreAnswer.isPossible) onRestore(generation) },
                     enabled = restoreGate.enabled,
                     modifier = Modifier.testTag(Ids.NEST_TRUST_GENERATION_RESTORE),
                 ) { Text(stringResource(R.string.nests_generation_restore)) }
@@ -1099,18 +1190,6 @@ private fun generationPathText(generation: TrustGenerationRow): String {
     return generation.path?.let { stringResourceFmt(R.string.nests_generation_path, it) }
         ?: stringResourceFmt(R.string.nests_generation_path_unknown, generation.pathHash)
 }
-
-/**
- * Whether `nest-trust-generation-restore` renders for this row (`nests.md:143`).
- *
- * **Ratified invariant, mirrored from linux's `generation_shows_restore`.** An
- * `Unreachable` row carries no restore address — offering the affordance
- * would imply we knew something we do not, and it is also why the row exists
- * at all: a destination we could not ask must never render as "nothing to
- * recover", the false reassurance a hostile source buys.
- */
-private fun generationShowsRestore(generation: TrustGenerationRow): Boolean =
-    generation.status != TrustGenerationStatus.UNREACHABLE
 
 /**
  * The `nest-trust-generation-notice` string resource for the page's last
@@ -1214,7 +1293,7 @@ private fun MintFlow(
     defaultDuration: TrustGrantDuration,
     durationOptions: () -> List<TrustGrantDuration>,
     durationLabel: (TrustGrantDuration) -> uniffi.fauna_core.LocalizedText,
-    onMint: (String, List<TrustScope>, TrustGrantDuration) -> Unit,
+    onMint: (String, List<TrustScope>, TrustGrantDuration, (Boolean) -> Unit) -> Unit,
 ) {
     var showForm by remember { mutableStateOf(false) }
     // How long the new trust lasts — the row's default until the owner picks.
@@ -1230,7 +1309,13 @@ private fun MintFlow(
 
     // ARMING IS LOCAL: the mint button below only opens the form, so it stays
     // live with no nest — only the confirm commits (`fauna.capabilities.mint`).
-    val mintGate = faunaGate("fauna.capabilities.mint", enabled = selected != null)
+    // The confirm's draft answer is the shared `mint_draft_possibility`: blocked
+    // until a use — and, for a use several services can hold, its holder — is
+    // picked (`ui/nests.md` § Errors & edge cases).
+    val mintGate = faunaFormGate(
+        askForm { mintDraftPossibility(selected, holderPick) },
+        faunaGate("fauna.capabilities.mint"),
+    )
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Button(
@@ -1361,15 +1446,18 @@ private fun MintFlow(
             Button(
                 onClick = {
                     val option = selected ?: return@Button
-                    // Derived holder: the single candidate; ambiguity → the
-                    // holder select's pick (visible iff >1 candidate).
-                    val holder =
-                        if (option.holderCandidates.size > 1) holderPick ?: return@Button
-                        else option.holderCandidates.first()
-                    showForm = false
-                    selected = null
-                    holderPick = null
-                    onMint(holder, option.scope, duration)
+                    // The shared `mint_holder`: the single candidate, else the
+                    // holder select's pick — the one the confirm was painted from.
+                    val holder = mintHolder(option, holderPick) ?: return@Button
+                    // The form closes only once the mint went through; a refused
+                    // or failed mint keeps it open with what was picked.
+                    onMint(holder, option.scope, duration) { minted ->
+                        if (minted) {
+                            showForm = false
+                            selected = null
+                            holderPick = null
+                        }
+                    }
                 },
                 enabled = mintGate.enabled,
                 modifier = Modifier.testTag(Ids.NEST_TRUST_MINT_CONFIRM_BUTTON),
@@ -1386,15 +1474,22 @@ private fun MintFlow(
  * `fauna.state.blessed-nests` write (`fauna.account.state.put`) — offline-safe, so ungated.
  */
 @Composable
-private fun BlessedToggle(blessed: Boolean, onSetBlessed: (Boolean) -> Unit) {
+private fun BlessedToggle(
+    blessed: Boolean,
+    enabled: Boolean,
+    reason: String?,
+    onSetBlessed: (Boolean) -> Unit,
+) {
     Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
         androidx.compose.material3.Checkbox(
             checked = blessed,
             onCheckedChange = { onSetBlessed(it) },
+            enabled = enabled,
             modifier = Modifier.testTag(Ids.NEST_TRUST_BLESSED_TOGGLE),
         )
         Text(stringResource(R.string.nests_blessed_toggle))
     }
+    DisabledControlReasonText(reason)
 }
 
 /**

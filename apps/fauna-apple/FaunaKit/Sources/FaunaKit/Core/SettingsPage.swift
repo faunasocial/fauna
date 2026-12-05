@@ -148,6 +148,20 @@ public enum SettingsPage: String, CaseIterable, Identifiable {
         }
     }
 
+    /// The ui.yaml page key the placement table is read under for this
+    /// sub-page, and the surface its Settings-entry container
+    /// (``FaunaSettingsEntry``) is aimed at: the `settings` page itself for
+    /// Status (the folded-in root), `nil` for the sub-pages realized from the
+    /// `settings` page with no key of their own (Account, Privacy, General,
+    /// Encryption), else the rail key. tui's `SubPage::ui_page_key`.
+    public var placementPageKey: String? {
+        switch self {
+        case .status: "settings"
+        case .account, .privacy, .general, .encryption: nil
+        default: pageKey
+        }
+    }
+
     /// The rail row's element id, `settings-nav-row[<key>]` — except Account, whose
     /// row keeps its older `account-settings-link` id (ui.yaml
     /// `navigation.sub_page_nav_rows.settings.keeps_older_id`), on every app.
@@ -368,8 +382,15 @@ public extension View {
     /// in-process driver, which fires `select` — the same selection the tap
     /// makes. A SwiftUI element carries one identifier, so this replaces the row's
     /// older `*-settings-link` id (Account's row keeps `account-settings-link`).
-    func settingsNavRow(_ page: SettingsPage, select: @escaping () -> Void) -> some View {
+    func settingsNavRow(
+        _ page: SettingsPage,
+        isSelected: @escaping () -> Bool,
+        select: @escaping () -> Void
+    ) -> some View {
         accessibilityIdentifier(page.navRowId)
-            .automationActivate(page.navRowId, perform: select)
+            .automationActivate(
+                page.navRowId,
+                attributes: { ["state": isSelected() ? "on" : "off"] },
+                perform: select)
     }
 }

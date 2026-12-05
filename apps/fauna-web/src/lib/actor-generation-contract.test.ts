@@ -70,9 +70,12 @@ for (const [name, url] of Object.entries(RAILS)) {
     // the switch had already bumped, and compare it to itself forever after.
     // The build is the `async (stillWanted) => { … }` handed to
     // `guardSingletonBuild` (it was an async IIFE until the guard started
-    // passing it a predicate); either spelling opens with `async (`.
+    // passing it a predicate); the build is bound by assignment, either
+    // `const build = async (` or `x = (async (` — an `async (` handed to a
+    // `.then(` elsewhere in the module (conversations.ts's restore tail) is
+    // not the build.
     const capture = src.indexOf("sameActorSince()");
-    const builder = src.search(/\basync\s*\(/);
+    const builder = src.search(/\bconst\s+build\s*=\s*async\s*\(|=\s*\(\s*async\s*\(/);
     if (capture < 0 || builder < 0 || capture > builder) {
       throw new Error(
         `${name} captures the actor generation inside (or after) its async ` +

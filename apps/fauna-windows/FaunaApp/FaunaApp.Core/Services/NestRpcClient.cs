@@ -300,15 +300,33 @@ internal sealed class NestRpcClient : INestRpcClient, IAsyncDisposable
 
     private FfiStoreChangeListener? _storeChangeListener;
 
-    /// <summary>Register the shared store-change watch's listener with the Rust
-    /// slot (idempotent — registering the same relay again replaces itself). Runs
-    /// just before the account runtime starts, so the first notice a runtime
-    /// raises already has somewhere to go; a notice with no listener is dropped,
-    /// and the next visit's own load reads fresh state anyway.</summary>
-    internal void RegisterStoreChangeListener()
+    // ── store-ready edge ────────────────────────────────────────────────
+    /// <inheritdoc />
+    public StoreReadyEdge StoreReady { get; } = new();
+
+    /// <summary>The process's one store-ready listener (<c>store_change.rs</c>
+    /// <c>set_store_ready_listener</c>, fired once per installed store), held like
+    /// <see cref="StoreChangeRelay"/>. Called on a Rust runtime thread; the edge is
+    /// thread-safe and its waiters resume on their own context.</summary>
+    internal sealed class StoreReadyRelay(NestRpcClient owner) : FfiStoreReadyListener
+    {
+        public void StoreReady() => owner.StoreReady.Raise();
+    }
+
+    private FfiStoreReadyListener? _storeReadyListener;
+
+    /// <summary>Register the shared store-change watch's listener and the
+    /// store-ready listener with their Rust slots (idempotent — registering the same
+    /// relay again replaces itself). Runs just before the account runtime starts,
+    /// so the first notice and the store's own ready edge already have somewhere
+    /// to go; a notice with no listener is dropped, and the next visit's own load
+    /// reads fresh state anyway.</summary>
+    internal void RegisterStoreListeners()
     {
         _storeChangeListener ??= new StoreChangeRelay(this);
         FaunaFfiMethods.SetStoreChangeListener(_storeChangeListener);
+        _storeReadyListener ??= new StoreReadyRelay(this);
+        FaunaFfiMethods.SetStoreReadyListener(_storeReadyListener);
     }
 
     /// <summary>Raise <see cref="StoreChanged"/> on the UI thread — the surface
@@ -1074,16 +1092,17 @@ internal sealed class NestRpcClient : INestRpcClient, IAsyncDisposable
             // rows are carried under. Null (unit tests) attests nothing.
             var accounts = ResolveAccountRegistry();
             var nest = await ConnectedAsync().ConfigureAwait(false);
-            // Before the runtime starts, so its first notice has a listener.
-            // A registration fault costs the live re-read only — never the runtime.
+            // Before the runtime starts, so its first notice and its ready edge
+            // have a listener. A registration fault costs the live re-read only —
+            // never the runtime.
             try
             {
-                RegisterStoreChangeListener();
+                RegisterStoreListeners();
             }
             catch (Exception ex)
             {
                 ShellLog.Warn("NestRpcClient",
-                    $"[account-runtime] store-change listener not registered; open "
+                    $"[account-runtime] store listeners not registered; open "
                     + $"store-backed pages repaint on the next visit: {ex.Message}");
             }
             // SyncAgentSession.DeviceLabel: the app default the engine host
@@ -2613,11 +2632,11 @@ internal sealed class NestRpcClient : INestRpcClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
-    public async Task ApplyPostClaimServingEnablementAsync(
+    public async Task<string?> ApplyPostClaimServingEnablementAsync(
         string nodeUrl, bool email, bool caldav, bool carddav, bool webdav)
     {
         var nest = await ConnectedAsync().ConfigureAwait(false);
-        await FaunaFfiMethods.ApplyPostClaimServingEnablement(
+        return await FaunaFfiMethods.ApplyPostClaimServingEnablement(
             nest, _crypto.SecretBytes, nodeUrl, email, caldav, carddav, webdav).ConfigureAwait(false);
     }
 
@@ -3586,6 +3605,13 @@ internal sealed class NestRpcClient : INestRpcClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
+    public async Task<FfiSalePriceSave> SubscriptionSalePriceSaveAsync(FfiTierItem tier, string priceHint, string askingPrice)
+    {
+        var nest = await ConnectedAsync().ConfigureAwait(false);
+        return await nest.Subscriptions().SalePriceSave(tier, priceHint, askingPrice).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
     public async Task<bool> SubscriptionTierCreateAsync(
         string name, uint rank, string? description, string? priceHint, string? paymentUrl, bool autoApprove,
         ulong? askingPriceSats)
@@ -4467,10 +4493,10 @@ internal sealed class NestRpcClient : INestRpcClient, IAsyncDisposable
     // ── CardDAV Address Book (contacts.md § Address Book segment; slice 4b) ──
 
     /// <inheritdoc />
-    public async Task<FfiAddressbookRow[]> CarddavListAddressbooksAsync()
+    public async Task<FfiAddressbooksRead> CarddavReadAddressbooksAsync()
     {
         var nest = await ConnectedAsync().ConfigureAwait(false);
-        return await nest.Carddav().ListAddressbooks().ConfigureAwait(false);
+        return await nest.Carddav().ReadAddressbooks().ConfigureAwait(false);
     }
 
     /// <inheritdoc />

@@ -517,7 +517,8 @@ def test_the_ceremony_tells_you_what_it_swept_and_whom_it_cannot_vouch_for(
 def test_the_confirm_gate_refuses_rather_than_dropping_the_command(
     ungranted_app, nest_instance
 ):
-    """An armed-but-phrase-less succession refuses **on error-message**.
+    """An armed succession with a kit that is not one refuses **on
+    error-message**.
 
     Two properties in one run. The obvious one is testing.md point 11: a
     command an agent can drive must be honoured or refused out loud, never
@@ -525,6 +526,17 @@ def test_the_confirm_gate_refuses_rather_than_dropping_the_command(
     succession is attempted, so the account is untouched afterwards. A ceremony
     that round-tripped first and failed at the nest would look identical on
     screen while having told a server that this account is being re-pointed.
+
+    The draft is a malformed kit plus the confirm word, not the confirm word
+    alone: the button's possibility is the shared
+    ``ceremony::stolen_entry_possibility``, which blocks on a blank kit before
+    it reads the word (``docs/goal/ui/README.md`` § Offer only what is
+    possible, rule 4), so a phrase-less draft holds the button disabled and
+    the click this test needs is not offered there. A non-empty kit that is
+    not one passes that check on every app, and the shared ceremony refuses
+    it at ``parse_kit``, before any successor is minted or statement signed
+    (``succession.rs::succeed_with_held_kit``) — the same local refusal this
+    test has always pinned.
     """
     app = ungranted_app
     app.settings.navigate()
@@ -543,9 +555,11 @@ def test_the_confirm_gate_refuses_rather_than_dropping_the_command(
     app.settings.open_recovery_kit()
     require_stolen_gate(app)
 
-    # Arm the gate but leave the phrase empty: the button goes live on the
-    # confirm word alone, so this is a state a real user can reach by typing
-    # SUCCEED before pasting.
+    # Arm the gate over a kit that is not one: a state a real user reaches by
+    # pasting the wrong thing (a truncated phrase, some other text) and typing
+    # SUCCEED. The draft check passes — it asks only that a kit is pasted — so
+    # the button is live and the refusal is the ceremony's own.
+    app.settings.enter_recovery_phrase("not-a-recovery-kit")
     app.driver.fill("identity-stolen-confirm-field", "SUCCEED")
     app.driver.click("identity-stolen-button")
 
@@ -669,8 +683,12 @@ def test_a_real_member_re_points_the_succeeded_participant_on_their_own_client(
     """
     from tests.test_fauna_mls_cross_device_sync import _wait_thread_snippet
 
-    alice, alice_user = succeedable_app
+    # alice is the member fixture's `owner_app`, not `succeedable_app`'s app:
+    # on android the phone plays bob (the member, this test's subject) and
+    # alice signs in on a tui seat of her own identity.
+    _, alice_user = succeedable_app
     bob, bob_actor = succession_member_app
+    alice = succession_member_app.owner_app
     old_actor = alice_user["actor_id_hex"]
 
     # Skip-gate FIRST (before any nest-side setup): an app without the

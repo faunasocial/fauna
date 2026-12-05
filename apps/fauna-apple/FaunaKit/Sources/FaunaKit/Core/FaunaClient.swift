@@ -51,9 +51,16 @@ public class FaunaClient {
     /// roster rather than blanking live marks (a page repaint must not
     /// un-flag a real review — same best-effort contract as `publishSubscriberEncapsKey`).
     public func reloadMemberReviewRoster() async {
-        if let fresh = try? await api.memberReviewList(), fresh != memberReviewRoster {
-            memberReviewRoster = fresh
-        }
+        try? await refreshMemberReviewRoster()
+    }
+
+    /// Re-read the roster, saying a failed read: the PREVIOUS roster stays
+    /// (a mark still genuinely open is never blanked) and the error goes to a
+    /// caller that owes the person a sentence — a *Keep* whose re-read fails
+    /// says so (`conversations.md` § Errors & edge cases).
+    public func refreshMemberReviewRoster() async throws {
+        let fresh = try await api.memberReviewList()
+        if fresh != memberReviewRoster { memberReviewRoster = fresh }
     }
 
     /// The store-change notice's re-read of the app-wide store-backed render
@@ -167,6 +174,12 @@ public class FaunaClient {
     #if !FAUNA_KIDS
     /// The shared mail refresh is spawned once per client.
     private var mailEpochRefreshStarted = false
+
+    /// The session's mail-usable answer, painted on the six mail sub-pages and
+    /// their Settings rail rows on both apple apps (`mail-settings.md`
+    /// § Errors & edge cases, the mail-usable gate). One per client, so a new
+    /// session starts unread.
+    public let mailUsable = MailUsableGate()
     #endif
 
     /// Long-lived loop that dispatches every inbound push (`fauna.notification`,
@@ -1123,8 +1136,12 @@ public class FaunaClient {
             while !Task.isCancelled {
                 if await sub.next() == nil { break }  // nil ⇒ client torn down
                 NotificationCenter.default.post(name: .faunaReconnected, object: nil)
-                if staleSurfacesOnReconnect().devices {
+                let onReconnectStale = staleSurfacesOnReconnect()
+                if onReconnectStale.devices {
                     NotificationCenter.default.post(name: .faunaDevicesStale, object: nil)
+                }
+                if onReconnectStale.bridges {
+                    NotificationCenter.default.post(name: .faunaBridgesStale, object: nil)
                 }
                 // Re-publish the encaps key on each reconnect (best-effort,
                 // log-only); the mail epoch refresh rides the shared trigger.
@@ -1338,6 +1355,15 @@ public class FaunaClient {
                     // `startReconnectObserver`.
                     NotificationCenter.default.post(name: .faunaDevicesStale, object: nil)
                 }
+                if stale.bridges {
+                    // `fauna.bridges.push.link_changed` (a link an OAuth callback
+                    // stored, or an unlink) or a `ResyncRequired` gap: the bridge
+                    // list is stale, so a Bluesky sign-in finished in the browser
+                    // shows linked with no navigation (`bridges.md` § Linking a
+                    // Bluesky account (OAuth); `transport.md` § Which surfaces a
+                    // push invalidates, the `bridges` paragraph).
+                    NotificationCenter.default.post(name: .faunaBridgesStale, object: nil)
+                }
                 if stale.nestInfo {
                     // The nest's self-description changed (`fauna.nest.info_changed`):
                     // `NestRulesStore` re-reads it, folds the signed rules and
@@ -1492,6 +1518,15 @@ public class FaunaClient {
         storeChangeWatch = StoreChangeNotice.shared.watch { [weak self] in
             await self?.resyncStoreSources()
         }
+        // The landing's mail read made before the account store came up, or
+        // before the sync agent's first listing landed, was refused not-ready;
+        // the store-ready edge and each store-change notice read it again while
+        // it is unresolved, so the mail sub-page rows go live by waiting
+        // (`mail-settings.md` § Errors & edge cases, *Controls wait for their
+        // reads*).
+        #if !FAUNA_KIDS
+        mailUsable.watchStore()
+        #endif
         knockObserverTask?.cancel()
         let api = self.api
         let notificationManager = self.notificationManager
@@ -1674,6 +1709,9 @@ public class FaunaClient {
         knockObserverTask = nil
         storeChangeWatch?.cancel()
         storeChangeWatch = nil
+        #if !FAUNA_KIDS
+        mailUsable.unwatchStore()
+        #endif
         nestsAutoRenewTask?.cancel()
         nestsAutoRenewTask = nil
         archiveLinks.stop()
@@ -1826,6 +1864,9 @@ public extension Notification.Name {
     /// folder row's rosters are stale (`transport.md` § Which surfaces a push
     /// invalidates).
     static let faunaDevicesStale = Notification.Name("faunaDevicesStale")
+    /// `FfiStaleSurfaces.bridges`: the bridge list (`fauna.bridges.list`) is
+    /// stale after a `link_changed` push, a reconnect or `ResyncRequired`.
+    static let faunaBridgesStale = Notification.Name("faunaBridgesStale")
     /// The WS-RPC supervisor stopped on a session-ending verdict (posted once by
     /// `FaunaClient`'s connection-state observer, `object` the client, the
     /// verdict under ``FaunaSessionEnding/verdictKey``). The app root observes it

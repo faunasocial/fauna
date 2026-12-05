@@ -127,14 +127,17 @@ public enum SnapshotRowText {
 /// names a `keep_*` bound: retention is edited in the folder wizard/config.
 public struct PrunePreviewView: View {
     private let preview: PrunePreview
-    private let busy: Bool
+    /// `snapshot-prune-execute-button`'s shared answer
+    /// (`BackupsMachineVM.pruneExecutePossibility`): absent unless the applied
+    /// policy names a candidate, held by the single-flight gate over one.
+    private let executePossibility: Possibility
     private let onExecute: () -> Void
     private let onCancel: () -> Void
 
-    public init(preview: PrunePreview, busy: Bool,
+    public init(preview: PrunePreview, executePossibility: Possibility,
                 onExecute: @escaping () -> Void, onCancel: @escaping () -> Void) {
         self.preview = preview
-        self.busy = busy
+        self.executePossibility = executePossibility
         self.onExecute = onExecute
         self.onCancel = onCancel
     }
@@ -207,16 +210,16 @@ public struct PrunePreviewView: View {
                 Button(L.backups.pruneCancelButton, action: onCancel)
                     .accessibilityIdentifier(Ids.snapshotPruneCancelButton)
                     .automationActivate(Ids.snapshotPruneCancelButton, perform: onCancel)
-                if preview.policyState == .applied && preview.wouldPrune > 0 {
-                    Button(L.backups.pruneExecuteButton, action: onExecute)
-                        .tint(.red)
-                        .disabled(busy)
-                        .accessibilityIdentifier(Ids.snapshotPruneExecuteButton)
-                        .automationActivate(Ids.snapshotPruneExecuteButton,
-                                            isEnabled: { !busy }, perform: onExecute)
-                }
+                // Presence IS the state: the shared answer is absent unless the
+                // applied policy names a candidate.
+                Button(L.backups.pruneExecuteButton, action: onExecute)
+                    .tint(.red)
+                    .accessibilityIdentifier(Ids.snapshotPruneExecuteButton)
+                    .automationActivate(Ids.snapshotPruneExecuteButton, perform: onExecute)
+                    .faunaPossible(executePossibility)
                 Spacer()
             }
+            FaunaPossibilityReason(executePossibility)
             .padding(.top, 2)
         }
         .padding(.horizontal)

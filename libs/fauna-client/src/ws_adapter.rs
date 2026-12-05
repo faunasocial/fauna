@@ -27,13 +27,28 @@ pub use fauna_ws_substrate::{AdapterError, ReconnectSignal};
 pub(crate) async fn connect_with_subprotocol_bearer(
     auth: &AuthClient,
 ) -> Result<TungsteniteAdapter, NestClientError> {
-    let token = auth.ensure_auth().await.map_err(map_bearer_err)?;
+    // A bearer the source refuses to produce fails here, before the dial
+    // budget is spent: a dead credential dials nothing and costs no place in
+    // the line.
+    auth.ensure_auth().await.map_err(map_bearer_err)?;
     let actor_id = auth.actor_id_hex();
     // `nest_url()` reads the current (SRV-reconnect-swappable) value; bind it
     // once so the WS URL build + the cross-binding authority below see the same
     // snapshot even if a recovery swaps the cell mid-connect.
     let nest_url = auth.nest_url();
     let url = fauna_ws_substrate::actor_ws_url(&nest_url, &actor_id);
+
+    let mut request: Request = url
+        .into_client_request()
+        .map_err(|e| NestClientError::WebSocket(format!("invalid ws url: {e}")))?;
+    // The dial budget's turn first, the bearer after it: the wait can last
+    // minutes once the burst is spent, and the bearer the dial presents must be
+    // the source's current one, never the one it held when the dial queued — a
+    // nest restart forgets every bearer, and a queued dial carrying the old one
+    // spends its place on a certain `401` (`fauna_anon_client::tls_dial::DialTurn`).
+    // A cached bearer answers without a round trip.
+    let turn = fauna_anon_client::tls_dial::take_dial_turn(request.uri()).await;
+    let token = auth.ensure_auth().await.map_err(map_bearer_err)?;
 
     // WHICH IDENTITY this connection speaks as — the one fact no log carried,
     // and the reason a whole class of wrong-actor bug reads as a feature bug.
@@ -46,9 +61,6 @@ pub(crate) async fn connect_with_subprotocol_bearer(
     // public identifier, never secret material (§ Persistence & privacy).
     tracing::info!(actor = %actor_id, "authenticated WS connect");
 
-    let mut request: Request = url
-        .into_client_request()
-        .map_err(|e| NestClientError::WebSocket(format!("invalid ws url: {e}")))?;
     request.headers_mut().insert(
         "Sec-WebSocket-Protocol",
         fauna_ws_substrate::bearer_subprotocol_header(&token)
@@ -65,9 +77,11 @@ pub(crate) async fn connect_with_subprotocol_bearer(
     // for a process that holds a bearer but no identity key (the apple File
     // Provider extension, a background agent).
     let (ws_stream, _resp) =
-        fauna_anon_client::tls_dial::dial_ws_trusted_with_graduate_retry(request, ws_config)
-            .await
-            .map_err(map_ws_connect_err)?;
+        fauna_anon_client::tls_dial::dial_ws_trusted_with_graduate_retry_in_turn(
+            turn, request, ws_config,
+        )
+        .await
+        .map_err(map_ws_connect_err)?;
 
     Ok(TungsteniteAdapter::new(
         ws_stream,
@@ -271,5 +285,69 @@ mod tests {
         assert_eq!(host, "nest.example:8443");
         assert_eq!(pinned_hex, "aa".repeat(32));
         assert_eq!(seen_hex, Some("bb".repeat(32)));
+    }
+
+    /// A bearer source whose token the test swaps while a dial waits.
+    struct SwappableBearer(std::sync::Mutex<String>);
+
+    #[async_trait::async_trait]
+    impl fauna_nest_http::BearerSource for SwappableBearer {
+        async fn bearer(&self) -> Result<String, fauna_nest_http::ApiError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+
+    /// A dial the process-wide dial budget paces presents the bearer that is
+    /// current when it goes out, never the one it read before its turn came.
+    ///
+    /// The 0.1.7 reading this pins (`p2p.md` § Same-account nest-down folder
+    /// transfer): a sync agent whose budget was spent queued its reconnects
+    /// during a nest restart, each holding the bearer it read on queueing. The
+    /// restarted nest had forgotten that bearer, so every paced dial — one per
+    /// refill, for minutes — was refused `401` while the slot already held the
+    /// bearer the app pushed after the restart, and the agent's own re-mint
+    /// queued behind them all.
+    #[tokio::test]
+    async fn a_paced_dial_presents_the_bearer_current_at_its_turn() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let nest_url = format!("http://{addr}");
+        // The nest's line is held, as a spent budget or a `Retry-After` holds it.
+        let key =
+            fauna_ws_substrate::dial_budget::nest_key(&format!("ws://{addr}/").parse().unwrap());
+        fauna_ws_substrate::dial_budget::hold(&key, std::time::Duration::from_millis(600));
+
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+
+        let source = std::sync::Arc::new(SwappableBearer(std::sync::Mutex::new(
+            "before-restart".to_owned(),
+        )));
+        let auth = AuthClient::bearer_only(
+            nest_url,
+            [7u8; 32],
+            source.clone() as std::sync::Arc<dyn fauna_nest_http::BearerSource>,
+            reqwest::Client::new(),
+        );
+        let dial = tokio::spawn(async move { connect_with_subprotocol_bearer(&auth).await });
+        // While the dial waits its turn, the slot moves on (the app's push).
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        *source.0.lock().unwrap() = "after-restart".to_owned();
+
+        let request = server.await.unwrap();
+        let _ = dial.await.unwrap();
+        assert!(
+            request.contains("bearer.after-restart"),
+            "the paced dial must carry the bearer current at its turn; the nest saw:\n{request}"
+        );
     }
 }

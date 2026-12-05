@@ -40,6 +40,7 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use fauna_client_mail_settings::local_domains::{LocalDomainAction, LocalDomainMachine};
+use fauna_core::possibility::Possibility;
 use fauna_onboarding_machine::FieldTypePlain;
 use fauna_onboarding_machine::retire::{
     HeldDnsCredential, ManagedServerRow, NestRetireMachine, RememberedDnsSlots, RetireInputs,
@@ -470,16 +471,25 @@ impl Page {
         });
 
         // running
+        // Each asks the shared answer it was painted from first (rule 6).
         self.on_click(&self.running.retry, |page| {
-            page.run_async(|m| async move { m.retry().await })
+            if page.machine.retry_possibility().is_possible() {
+                page.run_async(|m| async move { m.retry().await })
+            }
         });
         self.on_click(&self.running.force, |page| {
-            page.run_async(|m| async move { m.force_server().await })
+            if page.machine.force_server_possibility().is_possible() {
+                page.run_async(|m| async move { m.force_server().await })
+            }
         });
         // Leaving a run stopped on a failure disarms it (`cancel`), so nothing
         // re-targets the run. Never offered while a step is in flight —
         // `repaint` only shows it after a failure.
-        self.on_click(&self.running.back, |page| page.close(CloseKind::Leave));
+        self.on_click(&self.running.back, |page| {
+            if page.machine.back_possibility().is_possible() {
+                page.close(CloseKind::Leave)
+            }
+        });
 
         // done
         self.on_click(&self.done.copy, |page| {
@@ -559,9 +569,7 @@ impl Page {
         }
 
         match snap.phase {
-            RetirePhase::Credentials | RetirePhase::Listing => {
-                self.creds.repaint(&self.machine, &snap)
-            }
+            RetirePhase::Credentials | RetirePhase::Listing => self.creds.repaint(&self.machine),
             RetirePhase::List => self.list.repaint(self, &snap),
             RetirePhase::Confirm => self.confirm.repaint(&self.machine, &snap),
             RetirePhase::Running => self.running.repaint(&self.machine, &snap),
@@ -705,7 +713,7 @@ impl Credentials {
         }
     }
 
-    fn repaint(&self, m: &Arc<NestRetireMachine>, snap: &RetireSnapshot) {
+    fn repaint(&self, m: &Arc<NestRetireMachine>) {
         let selected = m.selected_provider();
         for (id, btn) in &self.provider_buttons {
             let on = selected.as_deref() == Some(id.as_str());
@@ -722,11 +730,10 @@ impl Credentials {
         }
         for (field_id, button) in self.hosted.borrow().iter() {
             button.set_label(&m.hosted_auth_button_text(field_id.clone()));
-            button.set_sensitive(m.hosted_auth_can_begin(field_id.clone()));
+            crate::possible::paint(button, None, m.hosted_auth_possibility(field_id.clone()));
         }
-        self.verify.set_visible(selected.is_some());
-        self.verify
-            .set_sensitive(m.can_verify() && snap.phase == RetirePhase::Credentials);
+        // The machine's answer alone decides, its phase check included.
+        crate::possible::paint(&self.verify, None, m.verify_possibility());
     }
 
     fn rebuild_section(&self, m: &Arc<NestRetireMachine>, selected: Option<&str>) {
@@ -1142,7 +1149,7 @@ struct StepRows {
 }
 
 struct StepRow {
-    glyph: Label,
+    glyph: super::nest_provisioning::StepCheckbox,
     label: Label,
     substep: Label,
     error: Label,
@@ -1159,9 +1166,8 @@ impl StepRows {
                 .accessible_role(gtk::AccessibleRole::Group)
                 .build();
             set_test_id(&row, ids::PROVISIONING_STEP_ROW);
-            let glyph = Label::new(None);
-            set_test_id(&glyph, ids::PROVISIONING_STEP_CHECKBOX);
-            row.append(&glyph);
+            let glyph = super::nest_provisioning::StepCheckbox::new();
+            row.append(glyph.widget());
             let label = Label::new(None);
             label.set_halign(gtk::Align::Start);
             set_test_id(&label, ids::PROVISIONING_STEP_LABEL);
@@ -1190,10 +1196,7 @@ impl StepRows {
 
     fn repaint(&self, m: &NestRetireMachine, snap: &RetireSnapshot) {
         for (row, step) in self.rows.iter().zip(snap.steps.iter()) {
-            row.glyph
-                .set_text(&fauna_provisioning::progress::status_glyph(
-                    step.state.progress_status(),
-                ));
+            row.glyph.paint(step.state.progress_status());
             row.label.set_text(&localized(&m.step_label(step.step)));
             match m.step_note(step.state.clone()) {
                 Some(note) => {
@@ -1261,16 +1264,24 @@ impl RunningView {
 
     fn repaint(&self, m: &NestRetireMachine, snap: &RetireSnapshot) {
         self.steps.repaint(m, snap);
-        let failed = snap
-            .steps
-            .iter()
-            .any(|s| matches!(s.state, StepState::Failed { .. }));
-        self.retry.set_visible(failed);
-        self.force_warning.set_visible(snap.force_server_offered);
-        self.force.set_visible(snap.force_server_offered);
-        // Leaving is offered only once the run has stopped on a failure — never
-        // while a step is still in flight.
-        self.back.set_visible(failed);
+        // Retry, the force-delete choice and Back paint from the machine's
+        // own answers (`retry_possibility`, `force_server_possibility`,
+        // `back_possibility`): retry only once the run stopped on a failed
+        // step, the force choice only while it stands, Back never while a step
+        // is in flight.
+        self.paint(
+            m.retry_possibility(),
+            m.force_server_possibility(),
+            m.back_possibility(),
+        );
+    }
+
+    /// Paint the three controls from their answers.
+    fn paint(&self, retry: Possibility, force: Possibility, back: Possibility) {
+        self.force_warning.set_visible(force.is_shown());
+        crate::possible::paint(&self.retry, None, retry);
+        crate::possible::paint(&self.force, None, force);
+        crate::possible::paint(&self.back, None, back);
     }
 }
 
@@ -1337,5 +1348,39 @@ impl DoneView {
         if self.leftover.text() != text {
             self.leftover.set_text(&text);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The running page's retry, force-delete and Back paint from their
+    /// answers: absent while a step is in flight (none shown), possible once the
+    /// run stopped on a failure with the force choice standing.
+    #[test]
+    fn the_running_controls_paint_from_the_machine_answers() {
+        crate::testid::run_on_gtk_thread(|| {
+            let _ = adw::init();
+            crate::offline_gate::reset_for_test("connected");
+            let view = RunningView::build();
+            view.paint(
+                Possibility::Absent,
+                Possibility::Absent,
+                Possibility::Absent,
+            );
+            assert!(!view.retry.is_visible() && !view.force.is_visible());
+            assert!(!view.back.is_visible() && !view.force_warning.is_visible());
+
+            view.paint(
+                Possibility::Possible,
+                Possibility::Possible,
+                Possibility::Possible,
+            );
+            assert!(view.retry.is_visible() && view.retry.is_sensitive());
+            assert!(view.force.is_visible() && view.force_warning.is_visible());
+            assert!(view.back.is_visible() && view.back.is_sensitive());
+            crate::offline_gate::reset_for_test("disconnected");
+        });
     }
 }

@@ -48,7 +48,7 @@ import pytest
 
 from helpers.app_surface import declared_absence
 from helpers.release_feed_stub import (
-    LATEST_PATH,
+    RELEASES_PATH,
     NEWER_TAG,
     RELEASE_REPO,
     running_tag,
@@ -107,7 +107,7 @@ def _sign_in_with_the_nest_reporting(request, stub, newest: str | None):
     nest_url = request.getfixturevalue("nest_instance")["url"]
     _seed_the_nests_newest_release(nest_url, newest)
     with stub.advertising(running_tag()):
-        before = stub.requests.count(LATEST_PATH)
+        before = stub.requests.count(RELEASES_PATH)
         app, _user = request.getfixturevalue("dedicated_actor_app")
         yield app, nest_url, before
 
@@ -181,7 +181,7 @@ def test_asking_for_a_newer_version_says_so_and_where_to_get_it(
     )
     # A nest that says nothing means no notice and no fall-back: the unasked
     # look never contacts the release host.
-    assert release_feed_stub.requests.count(LATEST_PATH) == before, (
+    assert release_feed_stub.requests.count(RELEASES_PATH) == before, (
         "the sign-in contacted the release host although only the asked check "
         f"may; the stub saw {release_feed_stub.requests}"
     )
@@ -190,8 +190,8 @@ def test_asking_for_a_newer_version_says_so_and_where_to_get_it(
         app.settings.check_for_updates()
         _assert_names_the_newer_release(app.settings.update_notice())
     # The app asked the PRODUCTION endpoint — only the origin was stubbed.
-    assert LATEST_PATH in release_feed_stub.requests, (
-        f"the app never requested {LATEST_PATH}; the stub saw {release_feed_stub.requests}"
+    assert RELEASES_PATH in release_feed_stub.requests, (
+        f"the app never requested {RELEASES_PATH}; the stub saw {release_feed_stub.requests}"
     )
 
 
@@ -209,7 +209,7 @@ def test_signing_in_looks_once_and_only_tells_you(
     # the running version.
     _assert_names_the_newer_release(app.settings.update_notice(timeout=30))
     _await_the_sign_in_look(app, nest_url)
-    looks = release_feed_stub.requests.count(LATEST_PATH) - before
+    looks = release_feed_stub.requests.count(RELEASES_PATH) - before
     assert looks == 0, (
         f"one sign-in made {looks} release-host requests — the unasked look reads "
         "the nest the app signed in to and contacts no third party"
@@ -291,7 +291,7 @@ def test_a_newer_version_is_only_announced_never_fetched_or_installed(
         _assert_names_the_newer_release(app.settings.update_notice())
         driver.barrier()
 
-    stray = [p for p in release_feed_stub.requests if p != LATEST_PATH]
+    stray = [p for p in release_feed_stub.requests if p != RELEASES_PATH]
     assert not stray, (
         f"the app fetched {stray} from the release host — it may read the release "
         "record and nothing else (no asset, no installer)"

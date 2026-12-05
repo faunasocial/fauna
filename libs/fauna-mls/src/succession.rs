@@ -22,10 +22,17 @@
 //! in the **urgent** phase. It is pinned by
 //! `tests/succession_ceremony.rs`.
 //!
-//! ## Authorship is not transport
+//! ## Authorship is not transport — and neither half is merged here
 //!
 //! Neither half is *published* here — this module produces bytes, and the caller
-//! sends them. That split is what makes the ceremony runnable at all: after the
+//! sends them. Both halves are **staged, never merged**: the caller gate-sends
+//! each one under the channel's commit precondition like every other commit
+//! (`docs/goal/behavior/devices.md` § Cross-device MLS group-state sync — commits
+//! are serialized by `expect_no_commit_since`), then merges it on accept or clears
+//! it on a stale refusal and re-authors at the group's tip
+//! (`fauna_client_recovery::group_sweep`). A merged-before-publish half is how a
+//! commit another seat landed first forks the ceremony: the successor joins an
+//! epoch no member is on. That split is what makes the ceremony runnable at all: after the
 //! statement lands, the old identity is refused at every authenticated surface
 //! (`fauna.auth.handshake` / `verify` / `device_handshake` and inbound content),
 //! so it cannot upload its own commit. The **successor's** session uploads both
@@ -79,7 +86,12 @@ fn key_package_actor(key_package: &KeyPackage) -> Result<ActorId> {
     })
 }
 
-/// Commit **add-successor**, authored by the old (succeeded) leaf.
+/// Stage **add-successor**, authored by the old (succeeded) leaf.
+///
+/// The commit is staged, not merged: merge it with
+/// [`MlsEngine::merge_pending_commit`] once the nest accepted it, or clear it with
+/// [`MlsEngine::clear_pending_commit`] on a stale refusal (module doc). The
+/// Welcome is valid only once the commit is accepted.
 ///
 /// Fails when the caller is not a member of the group — a succeeded identity
 /// whose leaf is already gone has nothing to author with, and that is the honest
@@ -114,11 +126,12 @@ pub fn commit_add_successor(
         )));
     }
 
-    let (commit_bytes, welcome) = old_engine.add_member(channel_id, successor_key_package)?;
+    let (commit_bytes, welcome) =
+        old_engine.add_member_staged(channel_id, successor_key_package)?;
     tracing::info!(
         channel = %channel_id,
         successor = %hex_id(&successor),
-        "committed add-successor"
+        "staged add-successor"
     );
     Ok(AddSuccessorCommit {
         commit_bytes,
@@ -127,7 +140,9 @@ pub fn commit_add_successor(
     })
 }
 
-/// Commit **remove-old**, authored by the successor's leaf.
+/// Stage **remove-old**, authored by the successor's leaf.
+///
+/// Staged, not merged — the same discipline as [`commit_add_successor`].
 ///
 /// Every member who processes the returned commit moves to an epoch whose
 /// secrets the removed leaves never held.
@@ -178,12 +193,12 @@ pub fn commit_remove_old(
         )));
     }
 
-    let commit = successor_engine.remove_members(channel_id, &leaves)?;
+    let commit = successor_engine.remove_members_staged(channel_id, &leaves)?;
     tracing::info!(
         channel = %channel_id,
         removed = %hex_id(old_actor_id),
         leaves = leaves.len(),
-        "committed remove-old"
+        "staged remove-old"
     );
     Ok(commit)
 }

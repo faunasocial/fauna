@@ -236,7 +236,29 @@ impl<B: BearerSource> ReqwestNestContentApi<B> {
     /// the *first* response — never an infinite retry. The common path (no
     /// 401 — the TTL loop / cache keeps the bearer fresh) pays only one
     /// `try_clone`, cheap for the buffered bodies the content API uses.
+    ///
+    /// A `429` from the nest's request-rate governor is paced and sent again
+    /// under [`crate::throttle`]'s rule, up to its bounded attempts; a
+    /// non-cloneable body surfaces the first `429` as it is.
     async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, ApiError> {
+        let mut req = req;
+        let mut attempt = 1;
+        loop {
+            let again = req.try_clone();
+            let resp = self.send_once(req).await?;
+            let (Some(pause), Some(again)) =
+                (crate::throttle::pause_after_response(&resp, attempt), again)
+            else {
+                return Ok(resp);
+            };
+            tokio::time::sleep(pause).await;
+            req = again;
+            attempt += 1;
+        }
+    }
+
+    /// One send of [`Self::send`]: the bearer attach and the 401 retry.
+    async fn send_once(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, ApiError> {
         let Some(bearer) = &self.bearer else {
             return req
                 .send()

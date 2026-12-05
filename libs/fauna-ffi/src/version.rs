@@ -109,6 +109,19 @@ impl From<fauna_client::update_look::NewerReleaseCheck> for NewerReleaseCheck {
     }
 }
 
+/// The desktop app this library is linked into, named by the file a release
+/// carries for it — the one the update notice may offer
+/// (`installers/README.md` § Knowing a newer version is out → *Only a release
+/// that holds this app's file*). Only the windows and macOS desktop apps call
+/// the update functions through this library; the phone apps have no notice,
+/// and a build for any other target (the host's own unit tests) answers as
+/// the macOS app.
+pub(crate) const THIS_APP: fauna_core::version::AppFile = if cfg!(target_os = "windows") {
+    fauna_core::version::AppFile::WindowsDesktop
+} else {
+    fauna_core::version::AppFile::MacosDesktop
+};
+
 /// The asked check — the "Check for Updates" door's one round trip — over
 /// [`fauna_client::update_look::check_for_newer_release_over_http`], against
 /// this build's own version. `feed_origin` is [`release_feed_origin`] in
@@ -123,6 +136,7 @@ pub async fn check_for_newer_release(feed_origin: String, user_agent: String) ->
         &feed_origin,
         &user_agent,
         env!("CARGO_PKG_VERSION"),
+        THIS_APP,
     )
     .await
     .into()
@@ -156,7 +170,7 @@ mod tests {
     }
 
     /// Serve one HTTP answer from a loopback listener; return its origin.
-    async fn serve_once(body: &'static str) -> String {
+    async fn serve_once(body: String) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -179,23 +193,39 @@ mod tests {
         format!("http://{}", l.local_addr().unwrap())
     }
 
+    /// A release list of one release, `version`, holding `files`.
+    fn list(version: &str, files: &[String]) -> String {
+        let assets: Vec<_> = files
+            .iter()
+            .map(|f| serde_json::json!({ "name": f }))
+            .collect();
+        serde_json::json!([{ "tag_name": format!("v{version}"), "assets": assets }]).to_string()
+    }
+
+    /// This app's file in the release `version`.
+    fn this_apps_file(version: &str) -> String {
+        super::THIS_APP.file_names()[0].replace("{version}", version)
+    }
+
     #[tokio::test]
     async fn the_asked_check_tells_newer_up_to_date_and_failed_apart() {
-        let newer = serve_once(r#"{"tag_name":"v9.9.9"}"#).await;
+        let newer = serve_once(list("9.9.9", &[this_apps_file("9.9.9")])).await;
         assert_eq!(
             check_for_newer_release(newer, "fauna-test/0".into()).await,
             NewerReleaseCheck::Newer {
                 release: NewerRelease::from_tag("v9.9.9".into())
             }
         );
-        let same = serve_once(concat!(
-            r#"{"tag_name":"v"#,
-            env!("CARGO_PKG_VERSION"),
-            r#""}"#
-        ))
-        .await;
+        let running = env!("CARGO_PKG_VERSION");
+        let same = serve_once(list(running, &[this_apps_file(running)])).await;
         assert_eq!(
             check_for_newer_release(same, "fauna-test/0".into()).await,
+            NewerReleaseCheck::UpToDate
+        );
+        // A newer release holding no file for this app is no update.
+        let nest_only = serve_once(list("9.9.9", &["fauna-nest-x86_64-linux".into()])).await;
+        assert_eq!(
+            check_for_newer_release(nest_only, "fauna-test/0".into()).await,
             NewerReleaseCheck::UpToDate
         );
         assert_eq!(

@@ -72,13 +72,13 @@ Stamped 2026-09-19 at 8ac16765e4.
 |---|---|---|
 | web | ✅ full | 0.1.5 docker |
 | linux | ✅ full | 0.1.2-dev+c4a95c20 standalone |
-| windows | ⚠ partial | 0.1.6 docker |
+| windows | ⚠ partial | 0.1.7 docker |
 | macos | ✅ full | 0.1.5-dev+3f9f2b95 standalone |
-| ios | ✅ full | 0.1.6 docker |
+| ios | ✅ full | 0.1.7 docker |
 | android |  no run recorded | |
 | tui | ✅ full | 0.1.5-dev+859d84e8 standalone |
 | android-kids |  no run recorded | |
-| ios-kids | ⚠ partial | 0.1.6 docker |
+| ios-kids | ⚠ partial | 0.1.7 docker |
 
 | Outcome | Surface | Witness | Newest outcome |
 |---|---|---|---|
@@ -101,8 +101,8 @@ Stamped 2026-09-19 at 8ac16765e4.
 | 9 | app | `tests/e2e-unified/tests/test_feed_draft_audience_restore.py::test_a_post_drafts_tier_and_teaser_survive_a_restart` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed |
 | 9 | app | `tests/e2e-unified/tests/test_feed_draft_audience_restore.py::test_a_post_drafts_room_and_teaser_survive_a_restart` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed |
 | 10 | app | `tests/e2e-unified/tests/test_conversations_new_thread_draft_kept.py::test_a_half_written_new_message_is_kept_across_stepping_out_and_switching` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed |
-| 11 | app | `tests/e2e-unified/tests/test_event_draft_openers.py::test_a_half_written_event_is_still_in_the_form_each_time_it_is_opened_again` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed |
-| 12 | app | `tests/e2e-unified/tests/test_event_draft_openers.py::test_a_day_cell_start_a_created_and_a_discarded_event_leave_the_next_form_blank` | web (linux): passed, linux (linux): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed |
+| 11 | app | `tests/e2e-unified/tests/test_event_draft_openers.py::test_a_half_written_event_is_still_in_the_form_each_time_it_is_opened_again` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed |
+| 12 | app | `tests/e2e-unified/tests/test_event_draft_openers.py::test_a_day_cell_start_a_created_and_a_discarded_event_leave_the_next_form_blank` | web (linux): passed, linux (linux): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed |
 | 13 | app | `tests/e2e-unified/tests/test_drafts_sign_out_flush.py::test_signing_out_saves_the_draft_inside_its_autosave_window` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed |
 | 14 | app | `tests/e2e-unified/tests/test_conversations_across_own_devices.py::test_a_draft_from_another_device_never_overwrites_what_you_are_typing` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed |
 | 15 | app | `tests/e2e-unified/tests/test_conversations_draft_persistence.py::test_a_restored_drafts_recipient_is_checked_again_without_retyping` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed |

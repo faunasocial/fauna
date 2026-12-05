@@ -39,12 +39,12 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
     content.set_margin_top(32);
     content.set_margin_bottom(32);
-    content.set_margin_start(48);
-    content.set_margin_end(48);
-    content.set_width_request(400);
+    content.set_margin_start(super::widgets::PAGE_SIDE_MARGIN);
+    content.set_margin_end(super::widgets::PAGE_SIDE_MARGIN);
 
     let title = gtk::Label::new(Some(strings::TITLE));
     title.add_css_class("title-2");
+    super::widgets::wrap_label(&title);
     title.set_halign(gtk::Align::Start);
     content.append(&title);
 
@@ -65,6 +65,7 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     content.append(&secret_label);
 
     let copy_btn = gtk::Button::with_label(common::COPY);
+    super::widgets::wrap_button_label(&copy_btn);
     copy_btn.add_css_class("flat");
     copy_btn.set_halign(gtk::Align::Start);
     copy_btn.set_sensitive(false);
@@ -114,6 +115,7 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     // so nothing registers at handoff, and Settings' never-created warning
     // tells the truth.
     let skip_btn = gtk::Button::with_label(strings::SKIP);
+    super::widgets::wrap_button_label(&skip_btn);
     crate::testid::set_test_id(&skip_btn, ids::RECOVERY_KIT_SKIP_BUTTON);
     {
         let m = m.clone();
@@ -122,6 +124,7 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     action_row.append(&skip_btn);
 
     let confirm_btn = gtk::Button::with_label(strings::CONFIRM);
+    super::widgets::wrap_button_label(&confirm_btn);
     confirm_btn.add_css_class("suggested-action");
     confirm_btn.set_sensitive(false);
     crate::testid::set_test_id(&confirm_btn, ids::RECOVERY_KIT_CONFIRM_BUTTON);

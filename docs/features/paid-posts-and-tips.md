@@ -88,10 +88,10 @@ Stamped 2026-11-07 at b844c771f6.
 | App | Status | Stamp |
 |---|---|---|
 | web | ✅ full | 0.1.6-dev+aa0b8e99 standalone |
-| linux | ⚠ partial | 0.1.5-dev+cbd813be standalone |
+| linux | ✅ full | 0.1.5-dev+cbd813be standalone |
 | windows | ⚠ partial | 0.1.5-dev+517219d5 standalone |
-| macos | ⚠ partial | 0.1.5-dev+3f9f2b95 standalone |
-| ios | ⚠ partial | 0.1.6-dev+aa0b8e99 standalone |
+| macos | ✅ full | 0.1.5-dev+3f9f2b95 standalone |
+| ios | ✅ full | 0.1.6-dev+aa0b8e99 standalone |
 | android |  no run recorded | |
 | tui | ✅ full | 0.1.6-dev+aa0b8e99 standalone |
 | android-kids | — absent | |
@@ -116,7 +116,7 @@ Stamped 2026-11-07 at b844c771f6.
 | 6 | nest | `tests/e2e-unified/tests/api/test_web_paywall_folder.py::test_web_paywall_folder_rotation_renews_the_grant` | nest (linux): passed |
 | 7 | app | `tests/e2e-unified/tests/test_paid_post_offers.py::test_a_non_subscriber_sees_only_the_teaser_and_the_tier_badge` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed |
 | 8 | app | `tests/e2e-unified/tests/test_paid_post_offers.py::test_a_post_sold_to_everyone_leaves_existing_subscribers_out` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed |
-| 9 | app | `tests/e2e-unified/tests/test_paid_post_offers.py::test_buying_a_subscribers_free_post_does_not_make_you_a_follower` | web (linux): passed, windows (windows): passed, tui (linux): passed, tui (macos): passed |
+| 9 | app | `tests/e2e-unified/tests/test_paid_post_offers.py::test_buying_a_subscribers_free_post_does_not_make_you_a_follower` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed |
 | 10 | app | `tests/e2e-unified/tests/test_sell_post.py::test_sell_post_mints_an_unlock_tier_and_gates_the_post` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (windows): passed |
 | 11 | app | `tests/e2e-unified/tests/test_paid_post_offers.py::test_a_sold_post_is_never_offered_as_a_tier_or_an_audience` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed |
 | 12 | app | `tests/e2e-unified/tests/test_paid_post_offers.py::test_a_sold_post_is_never_offered_as_a_tier_or_an_audience` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed |
@@ -130,9 +130,9 @@ Stamped 2026-11-07 at b844c771f6.
 | 19 | nest | `tests/e2e-unified/tests/api/test_zap_trust_gate.py::test_a_zap_counts_only_from_the_signer_the_payee_named` | nest (linux): passed |
 | 20 | nest | `tests/e2e-unified/tests/api/test_zap_trust_gate.py::test_a_named_signer_cannot_credit_a_tip_to_another_users_post` | nest (linux): passed |
 | 21 | nest | `tests/e2e-unified/tests/api/test_paywalled_post_search_teaser_only.py::test_search_finds_a_paywalled_post_by_its_teaser_and_never_by_its_gated_body` | nest (linux): passed |
-| 22 | app | `tests/e2e-unified/tests/test_gated_post_compose.py::test_a_restricted_post_s_picture_opens_for_an_entitled_reader` | web (linux): passed, linux (linux): passed, windows (windows): passed, tui (linux): passed |
-| 23 | app | `tests/e2e-unified/tests/test_gated_post_compose.py::test_a_repost_of_a_tier_gated_post_shows_an_outsider_the_teaser_and_the_tier_badge` | web (linux): passed, windows (windows): passed, tui (linux): passed |
-| 24 | app | `tests/e2e-unified/tests/test_sale_price_edit.py::test_change_price_sets_changes_and_clears_the_asking_price` | web (linux): passed, linux (linux): passed, macos (macos): passed, tui (linux): passed, tui (macos): passed |
-| 24 | app | `tests/e2e-unified/tests/test_sale_price_edit.py::test_change_price_sets_an_asking_price_on_a_post_sold_without_one` | web (linux): passed, linux (linux): passed, macos (macos): passed, tui (linux): passed, tui (macos): passed |
-| 25 | app | `tests/e2e-unified/tests/test_sale_price_edit.py::test_change_price_on_an_advertised_post_shows_the_note_and_re_advertises` | web (linux): passed, linux (linux): passed, macos (macos): passed, tui (linux): passed, tui (macos): passed |
+| 22 | app | `tests/e2e-unified/tests/test_gated_post_compose.py::test_a_restricted_post_s_picture_opens_for_an_entitled_reader` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed |
+| 23 | app | `tests/e2e-unified/tests/test_gated_post_compose.py::test_a_repost_of_a_tier_gated_post_shows_an_outsider_the_teaser_and_the_tier_badge` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed |
+| 24 | app | `tests/e2e-unified/tests/test_sale_price_edit.py::test_change_price_sets_changes_and_clears_the_asking_price` | web (linux): passed, linux (linux): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed |
+| 24 | app | `tests/e2e-unified/tests/test_sale_price_edit.py::test_change_price_sets_an_asking_price_on_a_post_sold_without_one` | web (linux): passed, linux (linux): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed |
+| 25 | app | `tests/e2e-unified/tests/test_sale_price_edit.py::test_change_price_on_an_advertised_post_shows_the_note_and_re_advertises` | web (linux): passed, linux (linux): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed |
 <!-- features-render:end -->

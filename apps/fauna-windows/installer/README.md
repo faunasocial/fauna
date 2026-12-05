@@ -62,10 +62,12 @@ A clean checkout hits several gotchas (all surfaced by the first real end-to-end
    `fauna-bridge-svc.exe` in `INSTALLFOLDER`; the C# app's own MSVC `fauna_ffi.dll` lands
    under `app/` — same name, **different MSI dir**, never collide.
 7. **Build shipped native binaries with the `dist` cargo profile (size).** Pass
-   `--profile dist` in place of `--release` for everything that ships: `just windows-ffi
-   dist`, `cargo build --locked --profile dist -p …`
-   for the 4 shipped service crates, and `just windows-mail-bridge-build <rust_target> <go_arch>
-   dist` (which also links the Go MDA with `-ldflags="-s -w"`). `dist` (`strip` + thin-LTO
+   `--profile dist` in place of `--release` for everything that ships, through the recipes
+   `release.yml`'s part jobs call: `just windows-ffi dist <triple>`, `just
+   windows-services-release <triple> dist` for the 4 shipped service crates (each its own
+   invocation), `just tui-release <triple> dist` for the terminal app, and `just
+   windows-mail-bridge-build <rust_target> <go_arch> dist` (which also links the Go MDA with
+   `-ldflags="-s -w"`). `dist` (`strip` + thin-LTO
    + `opt-level="s"`) trims the MSI ~21% — per-binary table in
    `docs/goal/architecture/installers/windows.md` § *Size & build profile*. Then **stage
    from the `…/dist/` output dir**, not `…/release/`. Dev/e2e builds keep `--release` (the
@@ -96,20 +98,20 @@ cargo invocation, as below: naming several packages in one invocation unifies th
 features, and the shipped agent must carry only the feature set it asks for.
 
 ```powershell
-# Rust binaries — the sync agent + the Windows service crates
-cargo build --locked --release -p fauna-sync-agent     --target x86_64-pc-windows-msvc
-cargo build --locked --release -p fauna-nest-service   --target x86_64-pc-windows-msvc
-cargo build --locked --release -p fauna-bridge-service --target x86_64-pc-windows-msvc
-cargo build --locked --release -p fauna-shell-ext      --target x86_64-pc-windows-msvc
+# The app's FFI + C# bindings, at dist (clean-checkout steps 2 and 7)
+just windows-ffi dist x86_64-pc-windows-msvc
+# Rust binaries — the sync agent + the Windows service crates, each crate its own
+# cargo invocation inside the recipe
+just windows-services-release x86_64-pc-windows-msvc dist
 # The TerminalApp feature: the terminal app + the cli app's device shell (one
 # invocation, as release.yml builds them)
-cargo build --locked --release -p fauna-tui -p fauna-cli-device --target x86_64-pc-windows-msvc
+just tui-release x86_64-pc-windows-msvc dist
 
 # .NET app
 dotnet publish apps/fauna-windows/FaunaApp/FaunaApp/FaunaApp.csproj -c Release -r win-x64
 
 # Go mail-bridge MDA (cgo, gnullvm) — see clean-checkout step 6. amd64 leg:
-just windows-mail-bridge-build x86_64-pc-windows-gnullvm amd64
+just windows-mail-bridge-build x86_64-pc-windows-gnullvm amd64 dist
 
 # Stage. NOTE: bin names are set by each crate's [[bin]] (fauna-sync-agent / fauna-nest-svc /
 # fauna-bridge-svc / fauna-cli); the shell-ext crate overrides [lib] name = "fauna_shell",
@@ -120,7 +122,7 @@ just windows-mail-bridge-build x86_64-pc-windows-gnullvm amd64
 # § Shell Extension § Upgrade handling. Bump $(var.ShellDllName) + Package/@Version
 # together when the shell DLL genuinely changes.)
 mkdir -p stage/x64/icons stage/x64/app
-$rel = "target/x86_64-pc-windows-msvc/release"
+$rel = "target/x86_64-pc-windows-msvc/dist"
 cp "$rel/fauna-sync-agent.exe"        stage/x64/
 cp "$rel/fauna-nest-svc.exe"    stage/x64/
 cp "$rel/fauna-bridge-svc.exe"  stage/x64/
@@ -167,17 +169,14 @@ $b = [IO.File]::ReadAllBytes($p); $o = [BitConverter]::ToInt32($b, 0x3C)
 The tier_3 `test_installer_structure.py` (`TestSyncAgentSubsystem`) gates the staged
 binary on this automatically.
 
-### 2. Build the sparse package
+### 2. No sparse package
 
-The **ShellExt** feature ships `Fauna-Sparse.msix` as a component (`ShellExt.wxs`'s
-`$(var.SparsePackage)`), built once and shared by every arch (it is
-`ProcessorArchitecture="neutral"` — § *Menu placement — the sparse package* in
-`docs/goal/architecture/installers/windows.md`; there is nothing to substitute per arch,
-only the version-stamped DLL name, which the manifest template already carries):
-
-This is built by a dedicated dev-fleet packaging script (internal tooling, not
-included in this public tree) into `build/installer/Fauna-Sparse.msix` (dev
-cert; a self-sign-and-trust option is also available).
+The sparse identity package the **ShellExt** feature once shipped is retired
+(`docs/goal/architecture/installers/windows.md` § Direct download, 6): the app's
+package identity, its default context-menu entry and its taskbar badge come from the
+full MSIX (`store/AppxManifest.xml.in`). Every MSI is linked with
+`-d NoSparsePackage=1`, which leaves `ShellExt.wxs`'s package component out; a link
+that names neither that define nor a `SparsePackage` fails with WIX0150.
 
 ### 3. Build MSI
 
@@ -189,8 +188,7 @@ The `-d` paths MUST be absolute (clean-checkout gotcha 5): WiX harvests
 `App.wxs`'s `<Files Include="$(var.AppDir)**">` relative to the **.wxs file's**
 directory, so a relative `AppDir` silently harvests zero app files and ships an
 app-less MSI. Running from the repo root, `$PWD` anchors them absolutely (the CI
-equivalent is `${{ github.workspace }}`). `SparsePackage` points at the ONE package
-step 2 built — same path for both arches.
+equivalent is `${{ github.workspace }}`). `NoSparsePackage=1` is step 2's.
 
 ```powershell
 # x64
@@ -210,7 +208,7 @@ wix build -arch x64 -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext `
   -d IconDir=$PWD/stage/x64/icons/ `
   -d AppDir=$PWD/stage/x64/app/ `
   -d NoticesDir=$PWD/stage/x64/notices/ `
-  -d SparsePackage=$PWD/build/installer/Fauna-Sparse.msix
+  -d NoSparsePackage=1
 
 # ARM64 (from Git Bash on Windows, replace $PWD with $(pwd -W) — clean-checkout step 5)
 wix build -arch arm64 -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext `
@@ -229,8 +227,48 @@ wix build -arch arm64 -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext `
   -d IconDir=$PWD/stage/arm64/icons/ `
   -d AppDir=$PWD/stage/arm64/app/ `
   -d NoticesDir=$PWD/stage/arm64/notices/ `
-  -d SparsePackage=$PWD/build/installer/Fauna-Sparse.msix
+  -d NoSparsePackage=1
 ```
+
+### 3b. Build the nest MSI
+
+The nest MSI (`nest/Package.wxs`; `docs/goal/architecture/installers/windows.md`
+§ Direct download (MSIX app + nest MSI), 1) carries the Nest, Bridge and
+Terminal App features alone — the hosting installer beside the app's MSIX
+bundle. It needs the staging of step 1 for its four Rust binaries, the mail
+bridge and `AppIcon.ico`, and no app publish, shell DLL or sparse package. Its
+notices are its own manifest artifact. It names its WiX files one by one: a
+glob over this directory would link the full-feature package and its client
+fragments into it.
+
+```powershell
+just windows-nest-msi-notices stage/arm64/nest-notices arm64 target/fauna-mail-bridge.exe
+wix build -arch arm64 `
+  -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext -ext WixToolset.Firewall.wixext `
+  -o Fauna-Nest-Setup-arm64.msi `
+  apps/fauna-windows/installer/nest/Package.wxs `
+  apps/fauna-windows/installer/Directories.wxs `
+  apps/fauna-windows/installer/ServiceNest.wxs `
+  apps/fauna-windows/installer/ServiceBridge.wxs `
+  apps/fauna-windows/installer/TerminalApp.wxs `
+  apps/fauna-windows/installer/Notices.wxs `
+  apps/fauna-windows/installer/UI.wxs `
+  -loc apps/fauna-windows/installer/Strings.wxl `
+  -d NestBin=$PWD/stage/arm64/fauna-nest-svc.exe `
+  -d BridgeBin=$PWD/stage/arm64/fauna-bridge-svc.exe `
+  -d MailBridgeBin=$PWD/stage/arm64/fauna-mail-bridge.exe `
+  -d MailBridgeFfiDll=$PWD/stage/arm64/fauna_ffi.dll `
+  -d MailBridgeLibunwindDll=$PWD/stage/arm64/libunwind.dll `
+  -d TuiBin=$PWD/stage/arm64/fauna-tui.exe `
+  -d CliBin=$PWD/stage/arm64/fauna-cli.exe `
+  -d IconDir=$PWD/stage/arm64/icons/ `
+  -d NoticesDir=$PWD/stage/arm64/nest-notices/
+```
+
+The test fixture builds it the same way (`tests/e2e-unified/helpers/windows_installer.py::build_nest_msi`,
+whose `NEST_WXS` is the file list above) and `test_nest_installer_structure.py`
+reads it. The public release builds the full-feature MSI above until its bundle
+leg switches to this one.
 
 ### 4. Test
 

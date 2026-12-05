@@ -25,6 +25,11 @@ domain over real HTTP, then asks the nest whether the identity is admitted there
 Two real requests, one of them to a resolver outside the nest — slower and less
 predictable than a single in-house round trip."""
 
+FILES_APP_LISTING_S = 120.0
+"""The system Files app, opened on a folder of a File Provider domain by URL,
+asks the extension to enumerate it and paints the listing — two processes and
+the OS's file-provider daemon, each poll a settled screen capture of its own."""
+
 PROVIDER_VERIFY_S = 60.0
 """An admin action verifies or publishes against an external DNS-provider API
 (real HTTP, a fake-provider test double, or the web app's CORS-proxied

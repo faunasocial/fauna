@@ -27,11 +27,13 @@ _JUSTFILE = Path(__file__).resolve().parents[3] / "justfile"
 
 
 def _slot_copies() -> list[str]:
+    # Command lines only: a comment that quotes the copy (the slot table's
+    # `slot_build_ffi_lib` row names `cp "$CARGO_LIB" …`) runs nothing.
     text = _JUSTFILE.read_text(encoding="utf-8")
     return [
         line.strip()
         for line in text.splitlines()
-        if re.search(r'\bcp\b[^\n]*"\$CARGO_LIB"', line)
+        if re.search(r'\bcp\b[^\n]*"\$CARGO_LIB"', line) and not line.lstrip().startswith("#")
     ]
 
 

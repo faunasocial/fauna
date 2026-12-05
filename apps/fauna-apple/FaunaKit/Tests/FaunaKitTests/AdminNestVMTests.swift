@@ -32,20 +32,24 @@ import Testing
 // `Load_*_ServingPort*`). The full UI round-trip (hydrate → render gate) is
 // the harness e2e; this pins the pure rule so an inverted gate fails fast.
 
-@Test @MainActor func servingPortEditableOnDirectListener() {
-    // Default direct-listener nest (fronted_by_router == false): editable.
-    #expect(AdminNestVM.servingPortEditable(isBusy: false, frontedByRouter: false) == true)
+@Test @MainActor func servingPortPossibleOnDirectListener() {
+    // Default direct-listener nest (fronted_by_router == false): possible.
+    #expect(adminServingPortSettablePossibility(frontedByRouter: false) == .possible)
+    #expect(adminServingPortSavePossibility(frontedByRouter: false, raw: "8443") == .possible)
 }
 
-@Test @MainActor func servingPortReadOnlyWhenRouterFronted() {
-    // Docker/cloud router-fronted nest: the field is locked read-only.
-    #expect(AdminNestVM.servingPortEditable(isBusy: false, frontedByRouter: true) == false)
-}
-
-@Test @MainActor func servingPortNotEditableWhileBusy() {
-    // A hydrate/save in flight disables the field regardless of fronting.
-    #expect(AdminNestVM.servingPortEditable(isBusy: true, frontedByRouter: false) == false)
-    #expect(AdminNestVM.servingPortEditable(isBusy: true, frontedByRouter: true) == false)
+@Test @MainActor func servingPortBlockedWhenRouterFronted() {
+    // Docker/cloud router-fronted nest: blocked, with the fronted hint as reason.
+    for answer in [
+        adminServingPortSettablePossibility(frontedByRouter: true),
+        adminServingPortSavePossibility(frontedByRouter: true, raw: "8443"),
+    ] {
+        if case .blocked(let reason) = answer {
+            #expect(reason.key == "admin.nest_page.serving_port_fronted_hint")
+        } else {
+            Issue.record("expected blocked, got \(answer)")
+        }
+    }
 }
 
 // Host-OS-maintenance status line (installers/vps.md § Host OS Maintenance § 4):

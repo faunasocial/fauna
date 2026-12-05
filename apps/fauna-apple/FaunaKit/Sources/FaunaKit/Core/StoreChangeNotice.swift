@@ -38,12 +38,33 @@ public final class StoreChangeNotice {
         generation += 1
     }
 
+    /// Bumped once per **store-ready** edge — an account store was installed
+    /// for this process's session (`libs/fauna-ffi/src/store_change.rs`,
+    /// ``FfiStoreReadyListener``). Not a notice: the store-change watch seeds
+    /// silently at the mount, so a read refused not-ready before it
+    /// (`common.needs_nest`) re-reads on this edge instead — and only a read
+    /// that has not resolved does (`mail-settings.md` § Errors & edge cases,
+    /// *Controls wait for their reads*). tui's twin is `AccountStoreReady`.
+    public private(set) var readyGeneration = 0
+
+    /// One store-ready edge arrived. `internal` so the tests can drive it.
+    func deliverReady() {
+        readyGeneration += 1
+    }
+
+    /// Run `resync` on every store-ready edge (coalesced, as ``watch(_:)``)
+    /// until the returned watch is cancelled — for an app-wide read with no
+    /// open surface to hang ``SwiftUI/View/onStoreReady(_:)`` on.
+    public func watchReady(_ resync: @escaping @MainActor () async -> Void) -> StoreChangeWatch {
+        StoreChangeWatch(notice: self, driver: StoreResyncDriver(resync: resync), ready: true)
+    }
+
     /// Run `resync` (coalesced, one pass at a time — ``StoreResyncDriver``) on
     /// every notice until the returned watch is cancelled. For the app-wide
     /// store-backed render sources that have no open surface to hang a view
     /// modifier on (the member-review roster, the inherited-filter marks).
     public func watch(_ resync: @escaping @MainActor () async -> Void) -> StoreChangeWatch {
-        StoreChangeWatch(notice: self, driver: StoreResyncDriver(resync: resync))
+        StoreChangeWatch(notice: self, driver: StoreResyncDriver(resync: resync), ready: false)
     }
 
     /// Set the process's one FFI listener — idempotent, callable from any
@@ -55,14 +76,23 @@ public final class StoreChangeNotice {
 
     /// Lazy-static: Swift runs this initializer exactly once, thread-safely.
     private nonisolated static let registration: Void = {
-        setStoreChangeListener(listener: StoreChangeRelay())
+        let relay = StoreChangeRelay()
+        setStoreChangeListener(listener: relay)
+        setStoreReadyListener(listener: relay)
     }()
 }
 
-/// The FFI listener: hops from the runtime thread to the main actor.
-private final class StoreChangeRelay: FfiStoreChangeListener, @unchecked Sendable {
+/// The FFI listener for both the notice and the store-ready edge: hops from
+/// the runtime thread to the main actor.
+private final class StoreChangeRelay: FfiStoreChangeListener, FfiStoreReadyListener,
+    @unchecked Sendable
+{
     func storeChanged() {
         Task { @MainActor in StoreChangeNotice.shared.deliver() }
+    }
+
+    func storeReady() {
+        Task { @MainActor in StoreChangeNotice.shared.deliverReady() }
     }
 }
 
@@ -100,16 +130,19 @@ public final class StoreResyncDriver {
     }
 }
 
-/// A live subscription from ``StoreChangeNotice/watch(_:)``.
+/// A live subscription from ``StoreChangeNotice/watch(_:)`` (the notice) or
+/// ``StoreChangeNotice/watchReady(_:)`` (the store-ready edge).
 @MainActor
 public final class StoreChangeWatch {
     private let notice: StoreChangeNotice
     private let driver: StoreResyncDriver
+    private let ready: Bool
     private var cancelled = false
 
-    fileprivate init(notice: StoreChangeNotice, driver: StoreResyncDriver) {
+    fileprivate init(notice: StoreChangeNotice, driver: StoreResyncDriver, ready: Bool) {
         self.notice = notice
         self.driver = driver
+        self.ready = ready
         arm()
     }
 
@@ -117,7 +150,7 @@ public final class StoreChangeWatch {
 
     private func arm() {
         withObservationTracking {
-            _ = notice.generation
+            _ = ready ? notice.readyGeneration : notice.generation
         } onChange: { [weak self] in
             // `onChange` fires before the new value is stored, from the
             // mutating context; run the pass and re-arm on the next turn.
@@ -143,7 +176,30 @@ private struct StoreChangeResync: ViewModifier {
     }
 }
 
+private struct StoreReadyReread: ViewModifier {
+    @State private var driver: StoreResyncDriver
+    private let notice = StoreChangeNotice.shared
+
+    init(reread: @escaping @MainActor () async -> Void) {
+        _driver = State(initialValue: StoreResyncDriver(resync: reread))
+    }
+
+    func body(content: Content) -> some View {
+        content.onChange(of: notice.readyGeneration) { _, _ in driver.notify() }
+    }
+}
+
 extension View {
+    /// Re-read what this view's visit read before the account store was up,
+    /// when the store comes up while the view is on screen (the store-ready
+    /// edge, ``StoreChangeNotice/readyGeneration``). `reread` must touch only
+    /// a read that has not resolved — a resolved one is the store-change
+    /// notice's to refresh (`mail-settings.md` § Errors & edge cases,
+    /// *Controls wait for their reads*).
+    public func onStoreReady(_ reread: @escaping @MainActor () async -> Void) -> some View {
+        modifier(StoreReadyReread(reread: reread))
+    }
+
     /// Re-drive this view's own store-backed load when the account store
     /// changes while the view is on screen. Attach it to the surface root:
     /// SwiftUI stops delivering once the view leaves the tree, which is the

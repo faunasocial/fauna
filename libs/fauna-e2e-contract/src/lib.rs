@@ -162,6 +162,117 @@ impl PaintedErrorTally {
     }
 }
 
+/// `fauna_e2e_agent::ROOT_SURFACE_KEY`'s name for the onboarding wizard (any
+/// of its steps).
+pub const ROOT_SURFACE_WIZARD: &str = "wizard";
+/// … for the launch progress view (ui.yaml `onboarding.launch_progress`).
+pub const ROOT_SURFACE_LAUNCH_PROGRESS: &str = "launch_progress";
+/// … for the signed-in app (any of its pages).
+pub const ROOT_SURFACE_APP: &str = "app";
+/// How many entries the journal keeps; older ones are dropped, `seq` keeps
+/// counting. A journey reads one sign-in's handful of changes.
+pub const ROOT_SURFACE_JOURNAL_CAP: usize = 64;
+
+/// The journal behind `fauna_e2e_agent::ROOT_SURFACE_KEY` — one per app, fed
+/// once per painted frame with what the app's root showed: one of the
+/// `ROOT_SURFACE_*` names, another launch surface's ui.yaml page name, or
+/// `None` when the frame painted nothing. An entry is appended only when that
+/// changes.
+#[derive(Debug, Default)]
+pub struct RootSurfaceJournal {
+    next_seq: u64,
+    entries: std::collections::VecDeque<(u64, Option<String>)>,
+    now: Option<Option<String>>,
+}
+
+impl RootSurfaceJournal {
+    /// Record one painted frame.
+    pub fn observe(&mut self, showing: Option<&str>) {
+        let showing = showing.map(str::to_string);
+        if self.now.as_ref() == Some(&showing) {
+            return;
+        }
+        if self.entries.len() == ROOT_SURFACE_JOURNAL_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((self.next_seq, showing.clone()));
+        self.next_seq += 1;
+        self.now = Some(showing);
+    }
+
+    /// The `fauna_e2e_agent::ROOT_SURFACE_KEY` value:
+    /// `{"journal": [{"seq": N, "showing": "…"|null}], "now": "…"|null}`.
+    pub fn json(&self) -> Value {
+        json!({
+            "journal": self
+                .entries
+                .iter()
+                .map(|(seq, showing)| json!({ "seq": seq, "showing": showing }))
+                .collect::<Vec<_>>(),
+            "now": self.now.clone().flatten(),
+        })
+    }
+}
+
+/// How many entries [`ToplevelWindowJournal`] keeps; older ones are dropped,
+/// `seq` keeps counting. The window set moves a handful of times per journey.
+pub const TOPLEVEL_WINDOWS_JOURNAL_CAP: usize = 512;
+
+/// The journal behind `fauna_e2e_agent::TOPLEVEL_WINDOWS_KEY` — one per app
+/// whose shell owns top-level windows, fed with the set of visible windows
+/// each time it may have changed: `(id, name)` pairs, `id` a process-local
+/// serial naming one window object for its whole life, `name` the window's
+/// own name (a widget name, a scene identifier). An entry is appended only
+/// when the set (or a visible window's name) changes; the caller's order is
+/// normalized by `id`.
+#[derive(Debug, Default)]
+pub struct ToplevelWindowJournal {
+    next_seq: u64,
+    entries: std::collections::VecDeque<(u64, Vec<(u64, String)>)>,
+    now: Vec<(u64, String)>,
+}
+
+impl ToplevelWindowJournal {
+    /// Record the visible windows now.
+    pub fn observe(&mut self, visible: &[(u64, &str)]) {
+        let mut set: Vec<(u64, String)> = visible
+            .iter()
+            .map(|(id, name)| (*id, (*name).to_string()))
+            .collect();
+        set.sort_by_key(|(id, _)| *id);
+        if self.entries.back().map(|(_, last)| last) == Some(&set) {
+            return;
+        }
+        if self.entries.len() == TOPLEVEL_WINDOWS_JOURNAL_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((self.next_seq, set.clone()));
+        self.next_seq += 1;
+        self.now = set;
+    }
+
+    /// The `fauna_e2e_agent::TOPLEVEL_WINDOWS_KEY` value:
+    /// `{"journal": [{"seq": N, "visible": [{"id": K, "name": "…"}]}],
+    /// "now": [{"id": K, "name": "…"}]}`.
+    pub fn json(&self) -> Value {
+        fn set_json(set: &[(u64, String)]) -> Value {
+            Value::Array(
+                set.iter()
+                    .map(|(id, name)| json!({ "id": id, "name": name }))
+                    .collect(),
+            )
+        }
+        json!({
+            "journal": self
+                .entries
+                .iter()
+                .map(|(seq, set)| json!({ "seq": seq, "visible": set_json(set) }))
+                .collect::<Vec<_>>(),
+            "now": set_json(&self.now),
+        })
+    }
+}
+
 /// Build `fauna_e2e_agent::LAUNCH_TOKEN_KEY`'s value:
 /// `{"expires_in_secs": <i64>|null, "own_session_ids": [..]}`.
 /// `expires_at_secs` is the held bearer's deadline on the client clock (or
@@ -270,9 +381,207 @@ impl PaintedTextArea {
     }
 }
 
+/// Past this many layout units beyond its room an element counts as running
+/// out of it — a sub-unit residue of rounding is never an overflow.
+pub const LAYOUT_REACH_TOLERANCE: f64 = 1.0;
+
+/// At most this many entries per reading per frame, for the reason
+/// [`PAINTED_TEXT_AREA_MAX`] gives.
+pub const LAYOUT_REACH_MAX: usize = 16;
+
+/// One id-bearing element as the app's own layout placed it — the input to
+/// [`LayoutReach`]. `left`/`top`/`right`/`bottom` are its frame in its window's
+/// content space (top-left origin, y growing down); `room_width`/`room_height`
+/// the room it must fit: the window's content, or, for an element of a sheet
+/// or dialog, the width of the window it was raised over (a sheet never asks
+/// for more than the window — `docs/goal/ui/README.md` § Navigation model).
+/// `scrolls_x` is true when some ancestor scrolls sideways (a container built
+/// to — a table's own scroller); `under_scroll` when any ancestor scrolls.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaidOutBox {
+    pub id: String,
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub room_width: f64,
+    pub room_height: f64,
+    pub scrolls_x: bool,
+    pub under_scroll: bool,
+}
+
+/// The values behind `fauna_e2e_agent::{SIDEWAYS_OVERFLOW_KEY,
+/// FIRST_VIEW_REACH_KEY}` — convention 17's `no-sideways-scroll` and
+/// `first-view-reachable` fields, the layout classes' invariants (1) and (3)
+/// (`docs/goal/architecture/e2e-systematic-ui-walks.md` § Layout classes;
+/// `frame_invariants.py` owns each contract and verdict). One per app, fed
+/// each laid-out frame; it keeps, in the order given and at most
+/// [`LAYOUT_REACH_MAX`] each:
+///
+/// * **overflowing** — an element that starts inside its room's width but
+///   ends more than [`LAYOUT_REACH_TOLERANCE`] past it, with no ancestor that
+///   scrolls sideways: the window would have to scroll sideways to show it,
+///   and nothing can. An element that STARTS outside the room is not kept —
+///   transition debris or a pane slid away, never present content.
+/// * **unreachable** — an element starting inside the room's width, under no
+///   scroll view at all, whose frame runs past the room's bottom (its top
+///   never above the room — a toolbar item sits above the content and is
+///   reachable): no scroll can bring it into view. Content inside a scroll
+///   view is never kept, because which of it is first-view is the page's
+///   placement, not this record's; the reading can miss an unreachable
+///   element, never invent one.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct LayoutReach {
+    overflowing: Vec<LaidOutBox>,
+    unreachable: Vec<LaidOutBox>,
+}
+
+impl LayoutReach {
+    /// Replace both readings with one laid-out frame's.
+    pub fn observe(&mut self, frame: impl IntoIterator<Item = LaidOutBox>) {
+        self.overflowing.clear();
+        self.unreachable.clear();
+        let t = LAYOUT_REACH_TOLERANCE;
+        for e in frame {
+            if e.room_width <= 0.0 || e.room_height <= 0.0 {
+                continue;
+            }
+            let starts_inside = e.left > -t && e.left < e.room_width;
+            if starts_inside
+                && !e.scrolls_x
+                && e.right > e.room_width + t
+                && self.overflowing.len() < LAYOUT_REACH_MAX
+            {
+                self.overflowing.push(e.clone());
+            }
+            if starts_inside
+                && !e.under_scroll
+                && e.top > -t
+                && e.bottom > e.room_height + t
+                && self.unreachable.len() < LAYOUT_REACH_MAX
+            {
+                self.unreachable.push(e);
+            }
+        }
+    }
+
+    /// The `fauna_e2e_agent::SIDEWAYS_OVERFLOW_KEY` value: `{"overflowing":
+    /// [{"id", "left", "right", "room"}, …]}`, `room` the width it must fit.
+    pub fn overflow_json(&self) -> Value {
+        json!({
+            "overflowing": self
+                .overflowing
+                .iter()
+                .map(|e| json!({
+                    "id": e.id, "left": e.left, "right": e.right, "room": e.room_width,
+                }))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    /// The `fauna_e2e_agent::FIRST_VIEW_REACH_KEY` value: `{"unreachable":
+    /// [{"id", "top", "bottom", "room"}, …]}`, `room` the height it must fit.
+    pub fn reach_json(&self) -> Value {
+        json!({
+            "unreachable": self
+                .unreachable
+                .iter()
+                .map(|e| json!({
+                    "id": e.id, "top": e.top, "bottom": e.bottom, "room": e.room_height,
+                }))
+                .collect::<Vec<_>>(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn boxed(id: &str, left: f64, top: f64, right: f64, bottom: f64) -> LaidOutBox {
+        LaidOutBox {
+            id: id.into(),
+            left,
+            top,
+            right,
+            bottom,
+            room_width: 320.0,
+            room_height: 600.0,
+            scrolls_x: false,
+            under_scroll: false,
+        }
+    }
+
+    /// An element running past its room's width is overflowing unless an
+    /// ancestor scrolls sideways; one starting outside the room is debris,
+    /// and a sub-unit residue is rounding.
+    #[test]
+    fn layout_reach_keeps_sideways_overflow_outside_a_side_scroller() {
+        let mut reach = LayoutReach::default();
+        assert_eq!(reach.overflow_json(), json!({ "overflowing": [] }));
+        assert_eq!(reach.reach_json(), json!({ "unreachable": [] }));
+        let mut table = boxed("table", 0.0, 10.0, 900.0, 40.0);
+        table.scrolls_x = true;
+        table.under_scroll = true;
+        reach.observe([
+            boxed("wide", 10.0, 10.0, 480.0, 40.0),
+            boxed("fits", 0.0, 10.0, 320.0, 40.0),
+            boxed("residue", 0.0, 10.0, 320.5, 40.0),
+            boxed("debris", -89.0, 10.0, 400.0, 40.0),
+            boxed("parked", 330.0, 10.0, 500.0, 40.0),
+            table,
+        ]);
+        assert_eq!(
+            reach.overflow_json(),
+            json!({ "overflowing": [
+                { "id": "wide", "left": 10.0, "right": 480.0, "room": 320.0 },
+            ]})
+        );
+        assert_eq!(reach.reach_json(), json!({ "unreachable": [] }));
+    }
+
+    /// Past the room's bottom is unreachable only under no scroll view; a
+    /// toolbar item above the content is not, and each frame replaces the last.
+    #[test]
+    fn layout_reach_keeps_unscrollable_content_past_the_bottom() {
+        let mut reach = LayoutReach::default();
+        let mut scrolled = boxed("scrolled", 0.0, 700.0, 100.0, 740.0);
+        scrolled.under_scroll = true;
+        reach.observe([
+            boxed("below", 0.0, 580.0, 100.0, 640.0),
+            boxed("gone", 0.0, 700.0, 100.0, 740.0),
+            boxed("toolbar", 0.0, -40.0, 100.0, -10.0),
+            boxed("inside", 0.0, 10.0, 100.0, 600.0),
+            scrolled,
+        ]);
+        assert_eq!(
+            reach.reach_json(),
+            json!({ "unreachable": [
+                { "id": "below", "top": 580.0, "bottom": 640.0, "room": 600.0 },
+                { "id": "gone", "top": 700.0, "bottom": 740.0, "room": 600.0 },
+            ]})
+        );
+        reach.observe([boxed("inside", 0.0, 10.0, 100.0, 600.0)]);
+        assert_eq!(reach.reach_json(), json!({ "unreachable": [] }));
+    }
+
+    /// A frame broken in a shared way is capped on both readings.
+    #[test]
+    fn layout_reach_caps_its_entries() {
+        let mut reach = LayoutReach::default();
+        reach.observe((0..40).map(|i| boxed(&format!("e{i}"), 0.0, 590.0, 400.0, 700.0)));
+        assert_eq!(
+            reach.overflow_json()["overflowing"]
+                .as_array()
+                .unwrap()
+                .len(),
+            LAYOUT_REACH_MAX
+        );
+        assert_eq!(
+            reach.reach_json()["unreachable"].as_array().unwrap().len(),
+            LAYOUT_REACH_MAX
+        );
+    }
 
     fn laid_out(id: &str, text: &str, width: f64, height: f64) -> LaidOutText {
         LaidOutText {
@@ -401,6 +710,79 @@ mod tests {
                 "{bad} must be refused"
             );
         }
+    }
+
+    /// The root-surface journal appends a CHANGE only, numbers entries from 0,
+    /// and records a frame that painted nothing as `null` — the one entry the
+    /// in-place witness forbids between the wizard and the app.
+    #[test]
+    fn the_root_surface_journal_records_each_change() {
+        let mut journal = RootSurfaceJournal::default();
+        assert_eq!(journal.json(), json!({ "journal": [], "now": null }));
+        journal.observe(Some(ROOT_SURFACE_WIZARD));
+        journal.observe(Some(ROOT_SURFACE_WIZARD));
+        journal.observe(None);
+        journal.observe(Some(ROOT_SURFACE_LAUNCH_PROGRESS));
+        journal.observe(Some(ROOT_SURFACE_APP));
+        assert_eq!(
+            journal.json(),
+            json!({
+                "journal": [
+                    { "seq": 0, "showing": "wizard" },
+                    { "seq": 1, "showing": null },
+                    { "seq": 2, "showing": "launch_progress" },
+                    { "seq": 3, "showing": "app" },
+                ],
+                "now": "app",
+            })
+        );
+    }
+
+    /// The journal is bounded: past its cap the OLDEST entries go, `seq` keeps
+    /// counting, so a reader anchored on a `seq` still finds what followed it.
+    #[test]
+    fn the_root_surface_journal_drops_the_oldest_past_its_cap() {
+        let mut journal = RootSurfaceJournal::default();
+        for i in 0..(ROOT_SURFACE_JOURNAL_CAP + 3) {
+            journal.observe(Some(if i % 2 == 0 {
+                ROOT_SURFACE_APP
+            } else {
+                ROOT_SURFACE_WIZARD
+            }));
+        }
+        let value = journal.json();
+        let entries = value["journal"].as_array().unwrap();
+        assert_eq!(entries.len(), ROOT_SURFACE_JOURNAL_CAP);
+        assert_eq!(entries[0]["seq"], 3);
+    }
+
+    /// The window journal appends a CHANGE of the visible set only, whatever
+    /// order the caller lists it in, and an empty set is an entry — the gap
+    /// the in-place witness forbids (a window closed before the next opened).
+    #[test]
+    fn the_toplevel_window_journal_records_each_change() {
+        let mut journal = ToplevelWindowJournal::default();
+        assert_eq!(journal.json(), json!({ "journal": [], "now": [] }));
+        journal.observe(&[(1, "main")]);
+        journal.observe(&[(1, "main")]);
+        journal.observe(&[(2, "sheet"), (1, "main")]);
+        journal.observe(&[(1, "main"), (2, "sheet")]);
+        journal.observe(&[]);
+        journal.observe(&[(3, "main")]);
+        assert_eq!(
+            journal.json(),
+            json!({
+                "journal": [
+                    { "seq": 0, "visible": [{ "id": 1, "name": "main" }] },
+                    { "seq": 1, "visible": [
+                        { "id": 1, "name": "main" }, { "id": 2, "name": "sheet" },
+                    ] },
+                    { "seq": 2, "visible": [] },
+                    { "seq": 3, "visible": [{ "id": 3, "name": "main" }] },
+                ],
+                "now": [{ "id": 3, "name": "main" }],
+            })
+        );
     }
 
     /// The tally counts APPEARANCES: a standing error once, a re-raised one

@@ -390,6 +390,50 @@ pub enum AccountIndexRefusal {
     Malformed,
 }
 
+impl AccountIndexRefusal {
+    /// `account-index-reset-button` and `account-index-reset-confirm-button`
+    /// (`docs/goal/ui/README.md` § Offer only what is possible, rules 2 and 6):
+    /// a newer build's index holds intact accounts an update restores, and a
+    /// start-over would destroy them, so it is `Possibility::Absent`; only a
+    /// malformed index, which updating cannot help, offers the documented
+    /// floor. Which of the two buttons shows (the reveal, then the confirm
+    /// stating the residual) is the surface's step, not this answer; both
+    /// gestures ask it first.
+    pub fn start_over_possibility(&self) -> fauna_core::possibility::Possibility {
+        use fauna_core::possibility::Possibility;
+        match self {
+            Self::NewerBuild { .. } => Possibility::Absent,
+            Self::Malformed => Possibility::Possible,
+        }
+    }
+}
+
+/// [`AccountIndexRefusal::start_over_possibility`] over FFI (a UniFFI enum
+/// carries no methods).
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn account_index_start_over_possibility(
+    refusal: AccountIndexRefusal,
+) -> fauna_core::possibility::Possibility {
+    refusal.start_over_possibility()
+}
+
+/// `launch-recover-button` on the transient-retry surface: the recover entry
+/// leads to the recovery hub's custodied boxes, so with none found by the
+/// launch-time read (this device's account store joined with a cold read of
+/// the saved nest, `box-recovery.md` § The plane-era recovery floor) it is
+/// `Possibility::Absent` — offering it would dead-end the admin on an empty
+/// hub (`docs/goal/ui/README.md` § Offer only what is possible, rules 2 and
+/// 6). The recover gesture asks it first.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn launch_recover_possibility(custodied_boxes: u32) -> fauna_core::possibility::Possibility {
+    use fauna_core::possibility::Possibility;
+    if custodied_boxes == 0 {
+        Possibility::Absent
+    } else {
+        Possibility::Possible
+    }
+}
+
 /// Long-term store interface.
 #[cfg_attr(feature = "uniffi", uniffi::export(with_foreign))]
 pub trait LaunchPersistence: Send + Sync {
@@ -602,6 +646,32 @@ impl LaunchPersistence for InMemoryPersistence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fauna_core::possibility::Possibility;
+
+    #[test]
+    fn start_over_is_absent_on_a_newer_builds_index_and_offered_on_a_malformed_one() {
+        let newer = AccountIndexRefusal::NewerBuild {
+            index_v: 2,
+            index_min: 2,
+            bin_v: 1,
+        };
+        assert_eq!(newer.start_over_possibility(), Possibility::Absent);
+        assert_eq!(
+            account_index_start_over_possibility(newer),
+            Possibility::Absent
+        );
+        assert_eq!(
+            AccountIndexRefusal::Malformed.start_over_possibility(),
+            Possibility::Possible
+        );
+    }
+
+    #[test]
+    fn recover_is_absent_until_the_launch_read_finds_a_custodied_box() {
+        assert_eq!(launch_recover_possibility(0), Possibility::Absent);
+        assert_eq!(launch_recover_possibility(1), Possibility::Possible);
+        assert_eq!(launch_recover_possibility(3), Possibility::Possible);
+    }
 
     fn sample_invite() -> PendingInviteRecord {
         PendingInviteRecord {

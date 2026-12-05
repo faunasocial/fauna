@@ -70,6 +70,10 @@ public enum AppStateObservables {
         // `launch_verdicts` (`fauna_e2e_agent::LAUNCH_VERDICTS_KEY`) — counted at
         // `LaunchMachineBox.deliver`, the one seam every launch verdict passes.
         state["launch_verdicts"] = LaunchVerdicts.observable
+        // The element holding the keyboard focus among the Settings-search
+        // targets (`SettingsSearchFocus`) — the additive `focused_element`
+        // field the driver's base `focused_element()` reads, as tui publishes.
+        state["focused_element"] = SettingsSearchFocus.shared.focused as Any
 
         // Convention 14's `alert_sweep_passes` observable — a straight
         // read off the shared `CriticalAlerts` registry.
@@ -201,6 +205,17 @@ public enum AppStateObservables {
         if let liveClient {
             let word = connectionStateWord(state: liveClient.connectionState)
             state["connection"] = ["state": word, "online": connectionIsOnline(state: word)]
+        }
+
+        // The main window's layout class (`fauna_e2e_agent::LAYOUT_CLASS_KEY`;
+        // `ui/README.md` § Navigation model: every app publishes the class it
+        // decided) — top-level, the one observer's value (`FaunaLayout`).
+        state["layout_class"] = FaunaLayout.currentName
+        // The size that class was decided from (`fauna_e2e_agent::LAYOUT_SIZE_KEY`),
+        // measured off the window's content — a column minimum holding the
+        // window wider than asked reads here, never in the class alone.
+        if let size = FaunaLayout.currentSize {
+            state["layout_size"] = ["width": Double(size.width), "height": Double(size.height)]
         }
 
         #if DEBUG
@@ -379,6 +394,11 @@ public enum AppStateObservables {
                 "peer_id": c.peerId,
                 "status": c.status,
                 "handle": NSNull(),
+                // The row's carried home (`ContactItem.home_nest_url`; null =
+                // this nest), so a profile opened from the row with the wrong
+                // home is told apart from a roster that never had one (e2e
+                // convention 6).
+                "home_nest_url": c.homeNestUrl as Any? ?? NSNull(),
             ] as [String: Any]
         }
 

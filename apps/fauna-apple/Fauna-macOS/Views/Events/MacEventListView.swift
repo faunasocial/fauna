@@ -12,6 +12,41 @@ struct MacEventListView: View {
     /// (`FaunaKit/Utilities/CalendarViewModeApple.swift`).
     private var viewMode: FfiCalendarViewMode { vm.viewMode }
 
+    /// The window's class (read observed, as `BackupSplitView` does).
+    private var layout: FaunaLayout { FaunaLayout.shared }
+
+    /// The month / week / day / agenda toggle. Toggle order comes from the
+    /// shared `calendarViewModes()`, not a local `allCases`, so the four apple
+    /// modes cannot drift out of the order the other six apps render.
+    private var viewToggle: some View {
+        Picker("", selection: $vm.viewMode) {
+            ForEach(calendarViewModes(), id: \.self) { mode in
+                Text(mode.displayLabel)
+                    .tag(mode)
+                    .accessibilityIdentifier(mode.accessibilityId)
+                    // The driver clicks the per-mode id (calendar-view-*),
+                    // not the segmented control's own id, to switch views.
+                    .automationActivate(
+                        mode.accessibilityId,
+                        attributes: { ["state": vm.viewMode == mode ? "on" : "off"] }
+                    ) { vm.viewMode = mode }
+            }
+        }
+        .pickerStyle(.segmented)
+        .accessibilityIdentifier(Ids.eventsViewToggle)
+        .automationSelect(
+            Ids.eventsViewToggle,
+            // The shared lowercase wire word, not a capitalized Swift
+            // `rawValue` — apple was the only app publishing the latter.
+            value: { viewMode.wire },
+            set: { wire in
+                if let match = calendarViewModes().first(where: { $0.wire == wire }) {
+                    vm.viewMode = match
+                }
+            }
+        )
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Toolbar
@@ -24,6 +59,7 @@ struct MacEventListView: View {
                     .controlSize(.small)
                     .accessibilityIdentifier(Ids.eventsPrevMonth)
                     .automationActivate(Ids.eventsPrevMonth) { vm.previousPeriod() }
+                    .faunaPossible(vm.panPossibility)
 
                 automationText(Ids.calendarDateLabel, vm.currentDateLabel)
                     .font(.subheadline)
@@ -33,45 +69,38 @@ struct MacEventListView: View {
                     .controlSize(.small)
                     .accessibilityIdentifier(Ids.eventsNextMonth)
                     .automationActivate(Ids.eventsNextMonth) { vm.nextPeriod() }
+                    .faunaPossible(vm.panPossibility)
 
                 Spacer()
+                // Painted from the shared create predicate (ruling 3): disabled
+                // with the reason while no calendar can hold an event; an open
+                // compose can always be cancelled.
                 Button(vm.showNewEvent ? L.common.cancel : L.events.newEvent) {
-                    vm.showNewEvent.toggle()
+                    vm.toggleNewEvent()
                 }
                 .controlSize(.small)
                 .accessibilityIdentifier(Ids.newEventBtn)
-                .automationActivate(Ids.newEventBtn) { vm.showNewEvent.toggle() }
+                .automationActivate(Ids.newEventBtn) { vm.toggleNewEvent() }
+                .faunaPossible(vm.showNewEvent ? .possible : vm.createPossibility)
 
-                // Toggle order comes from the shared `calendarViewModes()`, not a
-                // local `allCases`, so the four apple modes cannot drift out of
-                // the order the other six apps render.
-                Picker("", selection: $vm.viewMode) {
-                    ForEach(calendarViewModes(), id: \.self) { mode in
-                        Text(mode.displayLabel)
-                            .tag(mode)
-                            .accessibilityIdentifier(mode.accessibilityId)
-                            // The driver clicks the per-mode id (calendar-view-*),
-                            // not the segmented control's own id, to switch views.
-                            .automationActivate(mode.accessibilityId) { vm.viewMode = mode }
-                    }
+                if layout.layoutClass != .compact {
+                    viewToggle.frame(width: 240)
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 240)
-                .accessibilityIdentifier(Ids.eventsViewToggle)
-                .automationSelect(
-                    Ids.eventsViewToggle,
-                    // The shared lowercase wire word, not a capitalized Swift
-                    // `rawValue` — apple was the only app publishing the latter.
-                    value: { viewMode.wire },
-                    set: { wire in
-                        if let match = calendarViewModes().first(where: { $0.wire == wire }) {
-                            vm.viewMode = match
-                        }
-                    }
-                )
             }
             .padding(.horizontal)
-            .padding(.vertical, 8)
+            .padding(.top, 8)
+            .padding(.bottom, layout.layoutClass == .compact ? 4 : 8)
+
+            // A compact window has no room for the toggle beside the header
+            // (`docs/goal/ui/README.md` § Navigation model → *Floors — width
+            // and height*: no page content asks for more than 320 units), so it
+            // takes a row of its own, the window's width.
+            if layout.layoutClass == .compact {
+                viewToggle
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal)
+                    .padding(.bottom, 8)
+            }
 
             // `error-message` per ui.yaml's events page + e2e convention 2. Every
             // failing path in `EventsVM` — create/select/delete/rsvp/reminder —
@@ -84,11 +113,8 @@ struct MacEventListView: View {
                     .padding(.horizontal)
             }
 
-            if vm.showNewEvent {
-                MacEventFormView(vm: vm)
-                    .padding(.horizontal)
-                Divider()
-            }
+            // The compose form is the trailing pane's (`EventSplitView`), so
+            // opening it no longer pushes the grid down.
 
             if vm.isLoading {
                 ProgressView()

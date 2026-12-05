@@ -71,7 +71,8 @@ def test_nest_trust_lens_toggle_switches_now_history(ungranted_app):
     it. Exercises SetLens (local UI state, no nest round-trip).
 
     `ungranted_app` for the same reason as the test above — the flip-back
-    assertion is an empty-state assertion, and so is the mint-affordance one."""
+    assertion is an empty-state assertion. The mint affordance is still
+    offered to such an owner: holding no grant is not having nothing to mint."""
     app = ungranted_app
     app.linked_nests.navigate()
     assert app.linked_nests.is_page_visible()
@@ -89,10 +90,16 @@ def test_nest_trust_lens_toggle_switches_now_history(ungranted_app):
     assert app.nest_trust.is_empty_state_visible(), (
         "flipping back to Now restores the empty-grants state"
     )
-    # No enrolled content-processor holder ⇒ an empty mint-option catalog ⇒ the
-    # mint affordance stays hidden (never a picker that can only error).
-    assert app.nest_trust.mint_button_absent(), (
-        "nest-trust-grant-mint-button must be hidden when mint_options is empty"
+    # Every account mints its mail key at its first connect (mail-credentials.md
+    # § MSEK lifecycle → *Every account holds the key*) and every nest enrolls
+    # its own materializer holder at boot, so a never-granted member's home row
+    # offers "Keep my mail searchable" (nests.md § Mint → *The materialization
+    # option*) and the mint affordance renders with the Now lens. Its hiding on
+    # an EMPTY catalog is pinned below the app: the shared
+    # `LinkedNestRow::mint_possibility` and each shell's paint test.
+    assert app.nest_trust.mint_button_present(timeout=15.0), (
+        "nest-trust-grant-mint-button must be offered: a fresh member's catalog "
+        "holds the materialization options its own mail key derives"
     )
 
 

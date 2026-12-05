@@ -11,30 +11,56 @@
 > New to Fauna? Do [Getting started](getting-started.md) first; this tour
 > assumes you are signed in.
 
-> **A note on completeness.** Fauna is in alpha and the apps advance in parallel: everything below is real, implemented UI, but a few screens reach some platforms before others. This tour deliberately describes the app at its fullest rather than tracking who has what this week — if a screen is missing on your platform, it is still on its way there, not a design difference. A few differences are deliberate. The tour names most of them where they come up, and two are worth knowing up front: the apps installed from an app store leave out the payment features, and the terminal app shows formatting marks as you type them and opens videos in your system's own player.
+> **A note on completeness.** Fauna is in alpha and the apps advance in parallel: everything below is real, implemented UI, but a few screens are on some platforms only. This tour deliberately describes the app at its fullest. A few differences are deliberate. The tour names most of them where they come up, and two are worth knowing up front: the apps installed from an app store leave out the payment features, and the terminal app shows formatting marks as you type them and opens videos in your system's own player.
 
 ## One app, three shapes
 
-Navigation is the same everywhere; only its container changes with the form
-factor:
+Navigation is the same everywhere; what changes its shape is the room your
+window gives it. A phone held upright is a narrow window, and so is a desktop
+window you make narrow:
 
-- **Phones** (iOS, Android) show **Feeds**, **Conversations**, and **Contacts**
-  up front, with the remaining pages behind a *More* menu or drawer. A few
-  house-keeping pages (and the Admin area, if you are an admin) live inside
-  *Settings*, where phone apps traditionally keep them.
-- **Desktops** (Linux, macOS, Windows) and the terminal app show all pages in
-  a **sidebar**, with Settings at the bottom. In the terminal app a dim line
-  along the bottom of the screen names the keys that work where you are — left
-  and right move between the sidebar and the page, up and down move within one,
-  and Enter opens what is highlighted. The line changes as you go, so it only
-  ever offers keys that do something right then. Below every sidebar entry
-  sits **Exit Fauna** — the terminal app's only quit affordance besides `q`
-  and Ctrl+C, since a terminal window has no titlebar close button.
-- **The web app** puts the same list in a navigation bar; every page has its
-  own address under `https://<your-nest>/app/`.
+- **In a wide window** the pages are listed in a **sidebar**, with Settings at
+  the bottom.
+- **In a middling one** the sidebar narrows to a column of icons, each page's
+  name showing when you point at it.
+- **In a narrow one** the main pages move to a bar at the bottom —
+  **Conversations**, **Feed**, **Contacts** and **More** — and **More** lists
+  every other page, each with a **Back** to the list. **Admin** and
+  **Family**, when you have them, sit on the **Settings** page there. The
+  Android app keeps every page in a drawer behind its menu button instead.
+
+A larger text size counts as a narrower window, so the shape follows your text
+size as well as your window, except in the macOS and Windows apps, where the
+text size does not change it. Pages built around a list — Conversations, Feed,
+Contacts, Events — show what you open beside the list when there is room, and
+over it, with a back button, when there is not. The Windows app never moves
+to the bar: its sidebar stays at every width, narrowing to a column of icons
+in a smaller window.
+
+Two apps add to this:
+
+- **The terminal app** measures in columns: it keeps its sidebar in a terminal
+  60 columns or wider and shows the bar in a narrower one, where the **More**
+  list ends with **Exit Fauna**. Widen the terminal to 60 columns or more and
+  the sidebar returns with the same page still open; from the **More** list
+  itself it opens **Feed**. A terminal narrower than 40 columns or shorter
+  than 15 rows shows only a line asking for more room. A dim line along the
+  bottom of the screen names the keys that work where you are — left and right
+  move between the sidebar (or the bar) and the page, up and down move within
+  one, and Enter opens what is highlighted. When the highlighted item has an
+  explanation, the line also names `?` (F1 while you're typing in a field),
+  which opens it. The line changes as you go, so it only ever
+  offers keys that do something right then. Below every sidebar entry sits
+  **Exit Fauna** — the terminal app's only quit affordance besides `q` and
+  Ctrl+C, since a terminal window has no titlebar close button.
+- **The web app** gives every page its own address under
+  `https://<your-nest>/app/`.
 
 Every page shows errors in place — there is no hidden log to consult when
 something fails (though there is a log page, see [Settings](#settings)).
+
+Text the app shows you, rather than a button you press, an error included, can
+be selected and copied the way your device always does it.
 
 ## When the app cannot reach your nest
 
@@ -42,6 +68,12 @@ Most of the app keeps working without a connection. Writing a post, liking
 one, teaching a feed what you like, editing your profile, answering a
 subscription request, accepting a contact — all of these are yours to do
 offline; they are saved on the device and sent on as soon as your nest is back.
+Some of them wait on your nest's answer — a like, a message you send,
+accepting a contact, among others — and are listed under **Unsent changes** in
+Settings → **Account** until they reach it; the list says "Every change has
+reached your nest." once nothing is waiting. If one cannot be sent — your nest
+refused it, say — it stays on that list with the reason, and you can **Send again** or
+**Discard** it; discarding asks you to confirm with **Discard for good**.
 
 A few things genuinely cannot happen without your nest, because it is the one
 that has to decide them: paying for something, following or subscribing to
@@ -61,7 +93,7 @@ screen — each control answers for itself, and comes back on its own when the
 connection does. The current state is always on screen: see **Status** under
 [Settings](#settings).
 
-While the app is starting, and on the screen it shows when your nest does not answer — **Couldn't reach your nest**, with **Try again** — it names the account it is trying: your handle at your nest, followed by your account's tier once your nest has told the app one, both as your nest last confirmed them. So you know which account, and which nest, it is waiting for. Until the app has reached your nest once on this device, it has nothing confirmed to name, and the line is left out.
+While the app is starting, and on the screen it shows when your nest does not answer — **Couldn't reach your nest**, with **Try again** (the iPhone app shows it only when it starts without opening your account from its saved copy) — it names the account it is trying: your handle at your nest, followed by your account's tier once your nest has told the app one, both as your nest last confirmed them. So you know which account, and which nest, it is waiting for. Until the app has reached your nest once on this device, it has nothing confirmed to name, and the line is left out.
 
 ## Feeds
 
@@ -89,8 +121,7 @@ you can keep several and switch between them in the feed list.
   same way, fetched through your nest so its server never sees your address.
 - **Content provenance** — a small badge appears on images carrying embedded
   content-credential (C2PA) information — the kind cameras and editing tools
-  can attach to certify how a picture was captured or edited. Tap it to see
-  who signed it and when.
+  can attach to certify how a picture was captured or edited. In the web app, tap it to see who signed it and when.
 - **Post to a tier** — creators can limit a post to one of their subscription
   tiers with the composer's audience picker. You write a public teaser everyone can see and a full body for your subscribers; the full text is encrypted on your device before it leaves, so no server along the way can read it — unless you let your nest serve that tier's paywalled posts on your website (**Settings → Nests**).
   Gated posts wear a small tier badge in the feed; subscribers just open the
@@ -105,7 +136,7 @@ you can keep several and switch between them in the feed list.
   pay-per-view for everyone. You don't create or manage anything beforehand —
   the access is set up for you as part of publishing, and the post behaves like
   any other gated post from then on.
-  There are two separate price fields, and they do different things: the regular price is just text shown to readers (write it however you like, like "$3" or "pay what you want"), while the optional asking price is a number in sats that a payment able to match an amount is checked against — today that is a zap on a post you advertise on Nostr (see [Nostr](#nostr)); any other buyer is approved by you, by a payment provider's verified payment, or with a claim code. Leave it blank if you only want the display price. You can change either price after the post is published with **Change price…** on your post's **⋯** menu in the feed, where emptying a field removes that price; if the post is advertised on Nostr, the dialog tells you what saving does to the advertisement. A subscription tier can carry the same optional asking price, though no payment is checked against a subscription tier's asking price yet.
+  There are two separate price fields, and they do different things: the regular price is just text shown to readers (write it however you like, like "$3" or "pay what you want"), while the optional asking price is a number in sats that a payment able to match an amount is checked against — today that is a zap on a post you advertise on Nostr (see [Nostr](#nostr)); any other buyer is approved by you, by a payment provider's verified payment, or with a claim code. Leave it blank if you only want the display price. You can change either price after the post is published with **Change price…** on your post's **⋯** menu in the feed, where emptying a field removes that price; if the post is advertised on Nostr, the dialog tells you what saving does to the advertisement. A subscription tier can carry the same optional asking price, though no payment is checked against a subscription tier's asking price today.
   A sold post can carry a picture, and the picture is protected the same way the writing is. Attach the
   file the usual way — choose "Sell this post…" first, then attach, so the app
   knows to lock the picture rather than publishing a readable copy of it.
@@ -127,7 +158,7 @@ you can keep several and switch between them in the feed list.
   your own words to a quote is on the way. **Like and repost are both
   toggles**: tap once, tap again to take it back — no confirmation dance either
   way. A liked post keeps its heart lit so you can see at a glance what you
-  have already reacted to, and the count moves in both directions. A repost shows up in the timeline as a compact card of the original with a "reposted" note; open it to read and react to the original itself. When people have reacted to a post with an emoji, each emoji shows under the row of buttons with how many people chose it, and the ones you added are highlighted. Tap one to add the same reaction, or tap one of yours to take it back, again with no confirmation. There is no way yet to pick an emoji nobody has used on the post. A post from Bluesky shows no reactions, and on a post that came in over a bridge from another network, such as the Fediverse or Nostr, they show but you cannot add your own there yet.
+  have already reacted to, and the count moves in both directions. A repost shows up in the timeline as a compact card of the original with a "reposted" note; open it to read and react to the original itself. When people have reacted to a post with an emoji, each emoji shows under the row of buttons with how many people chose it, and the ones you added are highlighted. Tap one to add the same reaction, or tap one of yours to take it back, again with no confirmation. You can only add an emoji someone has already put on the post. A post from Bluesky shows no reactions, and on a post that came in over a bridge from another network, such as the Fediverse or Nostr, they show but you cannot add your own there. A post you brought in from a Facebook or Instagram archive is different: you can add your own there, as on any post written in Fauna.
 - **See who tipped a post** — a post that has received tips shows the total and
   how many people sent one, right on the card. Tap the total to see who they
   were: each tip names the sender when it can, or the account it came from on
@@ -148,7 +179,7 @@ you can keep several and switch between them in the feed list.
 - **Build your own feed** — create a feed from rules (include/require terms,
   tags, sources) combined with ranking factors and weights. Your feeds are
   yours: delete and remake them freely. Two of the factors are what other people did with a public post: **Watched to the end** and **Skipped past**, counted only from people who chose to share these signals, and only once at least three of them have said the same about a post. Weigh the first up
-  and the second down for a feed of what holds attention. A third, **Reported as spam**, counts the people here who share spam reports and marked a post as spam, again only once at least three of them have, and adds a small fixed amount when other nests report the same post — give it a negative weight to sink such posts in a feed of your own.
+  and the second down for a feed of what holds attention. A third, **Reported as spam**, counts the people here who share spam reports and marked a post as spam, again only once at least three of them have, and adds a small fixed amount when other nests report the same post, even if nobody here has — give it a negative weight to sink such posts in a feed of your own.
 - **Follow the wider world** — subscribe a feed to an external source through
   a [bridge](bridges-bluesky-nostr.md) (for example a Bluesky feed), and posts
   from there appear alongside native ones. Pictures on posts from Bluesky and
@@ -240,9 +271,12 @@ enabled), or a bridged network (Bluesky, Nostr, the Fediverse). An icon on each 
   everyone else in the room sees.
 - **Who runs a group** — a group you start is yours: you are its *owner*, and
   the header marks you and any *admins* you appoint beside your names. Owners
-  and admins invite people, remove them, and rename the group; everyone else
-  reads and writes, and their add and remove controls show greyed rather than
-  hidden, so the room's shape is visible to all. Nobody can remove the owner.
+  and admins invite people (any member can too, if the room's rules allow
+  it), remove them, and rename the group; everyone else reads and writes, and
+  sees the same member list without the remove control — and without the add
+  control too, unless the room lets any member invite — so the room's shape
+  is visible to all (the Windows app shows those two controls greyed out
+  instead). Nobody can remove the owner.
   These rules are enforced by the members' own devices, not by a server — a change someone's role does not allow is refused before it ever leaves their device, and every other member would refuse it if it did. Starting a group needs every member's app to support these rules; if someone's app is too old, the app names them and the group is not created. The header shows which kind of room you are in.
 - **Deleting someone else's message** — anyone can delete a message they sent
   themselves. In a group with roles, the owner and the admins can also delete a
@@ -258,24 +292,24 @@ enabled), or a bridged network (Bluesky, Nostr, the Fediverse). An icon on each 
   member) shows the room's rules: *who can invite* (owner and admins, or any
   member), *history for new members* (nothing before they join, or the whole
   conversation), and — for the owner alone — an admin switch and a *make
-  owner* control beside each member. The controls that change the rules and
-  Save are live for owners and admins and greyed for everyone else, who read
-  the settings but cannot edit them. Save applies the changes; a change your
+  owner* control beside each member. Owners and admins get the controls that
+  change the rules, and Save; everyone else reads the same rules as plain
+  lines, with nothing to edit. Save applies the changes; a change your
   role does not allow is refused right there, with the reason. Handing the
   room over is the owner's act
   and completes on the new owner's device: once it has, the room is theirs
   to run, and you are an ordinary member — free to leave, or to be removed
   like anyone else.
-  **Leave room** is in the same settings, below Save, and it asks you to
+  **Leave room** is at the foot of the same settings, and it asks you to
   confirm. It takes effect at once rather than waiting for Save, and nobody
   else has to act: the other members stop seeing you among them, and the room
-  stops reaching you. The owner cannot use it — a room always has an owner, so
-  hand the room over first and then leave. Leaving does not delete your copy:
+  stops reaching you. The owner sees it greyed, with the reason — a room
+  always has an owner, so hand the room over first and then leave. Leaving does not delete your copy:
   the conversation stays in your list and everything you already read is still
   there to re-read. A conversation over a bridge has no rules to show: its
-  room settings hold **Remove conversation from my nest**, described under
-  *Conversations over a bridge* above, and **Leave room**, greyed for the
-  networks your nest connects to itself.
+  room settings hold only **Remove conversation from my nest**, described
+  under *Conversations over a bridge* above; there is no **Leave room**,
+  because a bridge has no way to take you out of the conversation.
   In a **community** room — the kind the header describes as searched and
   labelled by the home nest — the same settings also list the community
   labelers published on that nest, each with an *Inspect* button that shows
@@ -283,7 +317,7 @@ enabled), or a bridged network (Bluesky, Nostr, the Fediverse). An icon on each 
   up to four, and Save applies them; from then on each new message is
   labelled as it arrives, with the same badges you see everywhere else, and
   every member's own settings decide what a label does. Other members see
-  which labelers the room uses, greyed.
+  which labelers the room uses, as plain lines.
   When history is shared, the person who adds someone sends them the
   conversation so far from their own device; under the other setting a
   newcomer sees only what is said after they arrive. The new-conversation box
@@ -424,7 +458,7 @@ subscribers paid rather than requested access directly.
 
 **Paying from the app.** On another profile's Tiers tab, a paid tier's **Payment Link** first sends your subscription request and then opens the creator's checkout; the **Payment Link** on a sold post in your feed does the same for that post. When the checkout is on Stripe's own pages and the Stripe provider the creator connected unlocks what you are paying for, your payment is matched to that request, so what you paid for unlocks as soon as the creator's app syncs, with no claim code to enter.
 
-Payments the app cannot match to an account produce a *claim code* the buyer can redeem later. A verified payment that grants the tier but did not come from a buyer's app through Stripe's own checkout pages gets one automatically; for a bank transfer, cash, or any other out-of-band payment, mint one yourself in the **Manual Claim Codes** section for any tier — hand the code to the buyer however you like. Every code, whether you minted it or a provider's webhook did, is listed there with its redemption status (unredeemed, redeemed, or voided) so you always have an audit trail of who's paid. If you minted a code by mistake, took a payment back, or want to withdraw a code you gave away, choose **Void** on its row. The button first changes to say what voiding will do — the code stops working, or, if someone already redeemed it, that person loses access to the tier — and only a second press voids it. A voided code is listed as voided and can no longer be redeemed in the app or on your website.
+Payments the app cannot match to an account produce a *claim code* the buyer can redeem later. A verified payment that grants the tier but did not come from a buyer's app through Stripe's own checkout pages gets one automatically; for a bank transfer, cash, or any other out-of-band payment, mint one yourself in the **Manual Claim Codes** section for any tier — hand the code to the buyer however you like. Every code, whether you minted it or a provider's webhook did, is listed there with its redemption status (unredeemed, redeemed, or voided) so you always have an audit trail of who's paid. If you minted a code by mistake, took a payment back, or want to withdraw a code you gave away, choose **Void** on its row. The button first changes to say what voiding will do — the code stops working, or, if someone already redeemed it, that person loses access to the tier — and only a second press voids it. A code you void before anyone redeems it is listed as voided; one voided after it was redeemed stays listed as redeemed. Either way, a voided code can no longer be redeemed in the app or on your website.
 
 Visitors to your website can use these codes without a Fauna account: every paid post and paid file shows a box to enter one. To have a buyer land back on your site with their code after paying, set your provider's "after payment" redirect to your site's return address. Once your web address is switched on (Settings → Web), the provider form shows that exact address for the provider you picked, with a button to copy it; it already ends in that provider's own placeholder for the payment reference. It is your site's address followed by `/api/v1/paywall/return/<provider>?ref=`, plus the reference your provider fills in — for Stripe that is `https://<your site>/api/v1/paywall/return/stripe?ref={CHECKOUT_SESSION_ID}`. The page they land on shows their code and tells them to keep it. If a paid page you published earlier doesn't show the code box yet, publish or edit a post to refresh your site.
 
@@ -434,7 +468,7 @@ Your own active subscriptions are listed under Settings →
 ## Events
 
 A full calendar. Create any number of calendars, control each one's
-visibility, and view them as an agenda, month, week, or day. Events carry description, location, start/end times, and reminders; invitees RSVP with **Going**, **Interested** or **Decline** right on the event — including invitees on other nests. People on Gmail or Outlook get an email invitation and answer from their own calendar (when your nest has mail set up).
+visibility, and view them as an agenda, month, week, or day. In the terminal app the calendar list and its controls sit one step back, under the page's **More**. Events carry description, location, start/end times, and reminders; invitees RSVP with **Going**, **Interested** or **Decline** right on the event — including invitees on other nests. People on Gmail or Outlook get an email invitation and answer from their own calendar, and their responses come back and update the roster on your event (when your nest has mail set up).
 
 The same calendars are served over CalDAV, so Apple Calendar, Thunderbird,
 and DAVx⁵ can edit them too — the whole story is in
@@ -444,7 +478,7 @@ and DAVx⁵ can edit them too — the whole story is in
 
 A file explorer over everything you store in Fauna. Media shows the contents
 of all your [folders](#folders) in one view — switch between list and
-thumbnail layouts, sort by name, size, or date, filter down to a single folder, and upload new files. The folder filter lists every folder you have, including one you created a moment ago and have not put anything in yet — so a brand-new folder is ready to receive its first upload, and a folder published as a website shows up here too, browsable like any other. (A folder whose content stays on your devices, or a folder shared with you to read but not to add to, can be browsed but not uploaded into — the page tells you why.)
+thumbnail layouts, sort by name, size, or date, filter down to a single folder, and upload new files. The folder filter lists every folder you have, including one you created a moment ago and have not put anything in yet — so a brand-new folder is ready to receive its first upload, and a folder published as a website shows up here too, browsable like any other. If you have no folder of your own and no folder is picked in the filter, your next upload makes one for you — a private folder named Personal — and puts the file in it; from then on it is a folder like any other under [Folders](#folders) in Settings, where you can share it, delete it, or make folders of your own beside it. (A folder whose content stays on your devices, or a folder shared with you to read but not to add to, can be browsed but not uploaded into — the page tells you why.)
 Each item shows whether the files in its folder can be
 reached right now, alongside the file's own state — synced, uploading, downloading, or
 waiting to be fetched. Opening an item gives you a detail view with the file's
@@ -467,8 +501,9 @@ it, with thumbnails and the **Download** button working as for any shared
 folder; whether its files can be reached is what their nest reports. As in any
 shared folder, a file's detail view shows its version history, and if the
 owner gave you write access you can upload into the folder, delete from it and
-restore an older version. If it was shared with you only to read, an upload or
-a restore tells you the folder is read-only, and a folder whose content stays
+restore an older version. If it was shared with you only to read, you are
+offered no delete or restore there, and an upload tells you the folder is
+read-only; a folder whose content stays
 on its owner's devices takes no uploads, as above. Unlike a folder on your own
 nest, its files are not in **All media**, and its list does not keep up on its own:
 it shows what their nest held when you chose it or last changed something in
@@ -500,7 +535,7 @@ sound, video or plain-text file shown in place; the file is unlocked in their
 own browser, and your nest never sees it, its name or the key. Because the
 key exists only in the link you copied when you made it, **Shared links**
 cannot copy a private link again — keep the one you copied. Files in a folder shared with other people offer no link unless the folder is public, and files in a folder you serve over WebDAV offer none.
-On Windows you can start from File Explorer too, and on Linux from GNOME Files or KDE's Dolphin: right-click a file in a public synced folder → **Fauna → Share**, and Fauna opens on that file with **Share a link** ready; on a synced folder itself, **Share** opens that folder's sharing in Fauna. In GNOME Files the entry appears once its Python extension support is installed (the `python3-nautilus` package on Debian and Ubuntu). Dolphin lists **Share** on every file and folder, and on one that can't be shared, choosing it does nothing. The Snap package offers the entry in neither. On iPhone and iPad the same **Share** is in the Files app's menu for a file in a public Fauna location and for a Fauna location itself; on a Mac it is built into Finder's menu for the same items, but the Finder location does not list your folders in the released Mac app yet.
+On Windows you can start from File Explorer too, and on Linux from GNOME Files or KDE's Dolphin: right-click a file in a public synced folder → **Fauna → Share**, and Fauna opens on that file with **Share a link** ready; on a synced folder itself, **Share** opens that folder's sharing in Fauna. In GNOME Files the entry appears once its Python extension support is installed (the `python3-nautilus` package on Debian and Ubuntu). Dolphin lists **Share** on every file and folder, and on one that can't be shared, choosing it does nothing. The Snap package offers the entry in neither. On iPhone and iPad the same **Share** is in the Files app's menu for a file in a public Fauna location and for a Fauna location itself; on a Mac it is built into Finder's menu for the same items, but the Finder location does not list your folders in the released Mac app.
 
 In the terminal app — which plays no audio or video inline — an audio or video file's detail view offers **Open externally** instead, and so does a video on a post in the feed: Fauna saves the file to a private temporary location (decrypting it first if it is stored encrypted) and hands it to your system's own media player. By default it asks before opening anything; **Play audio & video externally**, on the **Terminal** page of Settings, lets you choose **Always open** or **Never open (show details only)** instead, and the second removes the option from a file's detail view (a video on a post then just shows as a marker that opens nothing).
 
@@ -512,7 +547,7 @@ How files get here — sync locations, photo backup, sharing — is the
 Point-in-time snapshots of your folders, and the controls for keeping a
 copy of your nest's data somewhere else entirely.
 
-- **Snapshots** — pick a folder, see when it last backed up, create a snapshot now, browse a snapshot's files, apply the folder's retention policy (shown as a preview first, so you see what would go before anything does), and verify integrity. Snapshots you have deleted stay listed with the deadline they can still be recovered by. Deleting a snapshot immediately requires re-typing its number *and* an acknowledgement — a deletion that cannot be undone never rides on a single click here.
+- **Snapshots** — pick a folder, see when it last backed up, create a snapshot now, browse a snapshot's files, apply the folder's retention policy (shown as a preview first, so you see what would go before anything does), and verify integrity. Snapshots you have deleted stay listed with the deadline they can still be recovered by. Deleting a snapshot immediately requires re-typing its id *and* typing the exact phrase the app shows — a deletion that cannot be undone never rides on a single click here.
 - **Backup destinations** — register another nest as an off-site destination;
   each destination row shows its last successful upload and any backlog.
 - **Restore** — after losing your nest, the row of the destination that holds your copy offers **Restore my data to this nest**, which brings that copy back onto your nest — for a copy a nest you back up to holds, once the lost nest is rebuilt with **Recover a lost box** (for a server you set up by hand, **Install on my own server** shows a line holding the server's own key, which you add to the new server's setup file before it first starts, so it comes back as the same nest).
@@ -537,7 +572,7 @@ Nostr's key-based model gets its own page: generate or import your Nostr key
 cross-published (posts, replies, reactions), whether inbound Nostr posts show
 in your feed, and manage your relay list and follows. Nostr DMs land in Conversations like everything else.
 
-**Advertising a post you sell.** On a post you sell, your own post's **⋯** menu in the feed offers **Advertise on Nostr** when your nest supports it. It tells you first what happens: your post's public teaser and its price are published to your nest's relay and to your Nostr relays, where anyone on Nostr can read them, and a zap of at least that price whose receipt is signed by one of the signers you chose under **Zap signers** can buy the post for the person who sent it. Once you tap **Advertise**, the same menu offers **Stop advertising on Nostr** instead: it deletes the note from your nest's relay and, while your nest holds your Nostr key, asks your Nostr relays to delete their copies, though some may keep them. Advertising is refused for a sold post with no asking price, because a zap could not buy it — give it one when you choose "Sell this post…", or later with **Change price…** on your post's **⋯** menu — and advertising needs a Nostr key your nest holds, one you generated or imported on the Nostr page.
+**Advertising a post you sell.** On a post you sell, your own post's **⋯** menu in the feed offers **Advertise on Nostr** when your nest supports it (the Windows app does not offer it or **Stop advertising on Nostr**). It tells you first what happens: your post's public teaser and its price are published to your nest's relay and to your Nostr relays, where anyone on Nostr can read them, and a zap of at least that price whose receipt is signed by one of the signers you chose under **Zap signers** can buy the post for the person who sent it. Once you tap **Advertise**, the same menu offers **Stop advertising on Nostr** instead: it deletes the note from your nest's relay and, while your nest holds your Nostr key, asks your Nostr relays to delete their copies, though some may keep them. Advertising is refused for a sold post with no asking price, because a zap could not buy it — give it one when you choose "Sell this post…", or later with **Change price…** on your post's **⋯** menu — and advertising needs a Nostr key your nest holds, one you generated or imported on the Nostr page.
 
 ## Notifications
 
@@ -588,9 +623,7 @@ that a default install includes, and an install without it shows no badge.
 
 **Alerts on a device that isn't open.** In the browser, **Settings → General**
 turns on alerts your nest can send while the app is closed — one switch,
-**Notify me on this device**; an iPhone has the same switch there, but its
-alerts arrive only from a nest holding the project's key for Apple's
-notification service, which no nest you run holds. Switching it on asks your
+**Notify me on this device**. A Mac and an iPhone have the same switch there: on a Mac it cannot be turned on — it settles back off and the line under it says why — and an iPhone's alerts arrive only from a nest holding the project's key for Apple's notification service, which no nest you run holds. Switching it on asks your
 device for permission once, then tells your nest where to send them; switching
 it off tells your nest to stop and forget the address. Off stays off — the app
 will not quietly turn alerts back on the next time you open it, and the switch
@@ -621,7 +654,7 @@ say you reached it over SSH — the page tells you so under the switch.
 ## Search
 
 Search your public posts and profile info, with a type filter to narrow
-results. Every nest answers the same way — your private content is stored encrypted on your nest, and the nest's search on this page only ever reaches what is public (a community room's own search lives in the room — see [Conversations](#conversations)), so there is no per-nest setting that changes what search can see.
+results. Every nest answers the same way — your private content is stored encrypted on your nest, and the nest's search on this page reaches only what is public (a community room's own search lives in the room — see [Conversations](#conversations)), and no setting of the nest's own changes that. The one thing that widens it is yours: ask your nest to keep your mail, calendar or contacts searchable, and its search finds those too (below).
 
 Public posts that reach you over a [bridge](bridges-bluesky-nostr.md) are
 searchable too, so something you saw from someone you follow on Bluesky or
@@ -631,23 +664,21 @@ this way. Your nest keeps a recent window of bridged posts rather than all of
 them, so very old ones eventually drop out of search while staying untouched
 on the network they came from.
 
-Much of what's yours is searched **privately, on your own devices** — and that half works differently, because that content is stored encrypted on your nest. Your apps on a computer build a private search index as content arrives — and as you send it, so a message you just wrote there is findable straight away — and the index travels between your devices encrypted, stored alongside the rest of your content; a phone searches the index your computers built rather than building its own. Your nest cannot read the index, apart from the part covering your mail, which it can open with the password of a mail, calendar, contacts or file app you connect, and only for that app's signed-in session — the session in which that app's own searches of your mail run on your nest. (The web app runs in your browser, which cannot use this private index, so there search covers public posts and profiles only.)
+Much of what's yours is searched **privately, on your own devices** — and that half works differently, because that content is stored encrypted on your nest. Your apps on a computer build a private search index as content arrives — and as you send it, so a message you just wrote there is findable straight away — and the index travels between your devices encrypted, stored alongside the rest of your content; a phone searches the index your computers built rather than building its own. Your nest cannot read the index, apart from the parts covering your mail and your calendar, which it can open with the password of a mail, calendar, contacts or file app you connect, and only for that app's signed-in session — the session in which that app's own searches of your mail run on your nest. (The web app runs in your browser, which cannot use this private index, so there search covers public posts and profiles only — unless you keep your mail, calendar or contacts searchable on your nest, which then finds them for the web app too; see Nests under [Settings](#settings).)
 Each search runs that index on your device and also asks your nest's own
 search, and the results appear mixed in together. A device that hasn't caught
 up yet simply shows fewer results rather than an error, and it catches up on
 its own. Today this on-device search covers your mail, your conversations,
-your unsent drafts, your contacts, your own posts, and your synced or
-backed-up files by their names.
+your unsent drafts, your contacts, your calendar events, your own posts, and your synced or backed-up files by their names.
 
 Every result says what kind of thing it is — a post, a profile, an email, a
-message, a draft, a contact, a file — and shows the words around what matched,
+message, a draft, a contact, an event, a file — and shows the words around what matched,
 so you can tell results apart before opening any of them. If part of a search
 fails, the page says so and still shows everything the rest of it found,
 rather than going blank.
 
 Selecting a result opens it where it lives: a post opens in its full view, a
-message or draft opens its conversation, a contact opens that person's card in
-your address book, and a file opens its details on the Media page. When the
+message or draft opens its conversation, a contact opens that person's card in your address book, an event opens on the Events page, and a file opens its details on the Media page. When the
 result is a message, the conversation doesn't just open — it opens showing the
 message that matched, marked so you can tell it from the ones around it. In a
 long back-and-forth that is the difference between finding what you searched
@@ -657,9 +688,6 @@ post that is nowhere on your current feed is fetched when you open it, a contact
 is found whichever address book holds them, even one you have never opened, and
 a file opens even if you were browsing a different folder at the time — so you
 never land on an empty page. Anything that has gone since you last searched says so rather than opening blank: a post removed under a legal obligation or blocked by your nest's admin after a report, a deleted contact, a file you have since deleted or renamed.
-
-One honest caveat: search doesn't yet reach everything — events use the same
-on-device mechanism and are still being added to it.
 
 ## Family
 
@@ -671,7 +699,7 @@ Appears only when a family relationship involves you (set up when a guardian
   for review, or reject), whether people on other servers can initiate
   contact, whether new feed sources are allowed — plus a queue of pending
   approvals, a way to pre-approve contacts, and a **graduate** button that
-  converts the account to a normal one when the time comes. The same panel holds **Content rules**, the rules for the posts and messages that member sees. **Add rule** starts one. Pick its **Kind** — a **Category** of content (NSFW, spam, phishing or commercial), **Keywords** (separate them with commas), or a **Labeler**, either one you subscribe to or one these rules already include (the list also offers **Prompt**, a rule for an on-device language model; no app can apply one yet, so a prompt rule has no effect today) — and its **Verdict**: **Hide behind a warning** puts a matching post or message behind a "Flagged content" notice with a **Show anyway** button, and **Block** leaves a "Hidden by your family policy" notice in its place. A category, labeler or prompt rule also has a **Level**, how sure a label must be before the rule acts, from **Very strict** to **Very lenient**; a keyword rule has none, since a keyword either appears or it doesn't. Every rule needs a **Reason shown to the member**, in your own words: it appears beside the notice on what the rule hides or blocks, and on the member's own read-only list of your rules. **Save rules** saves them, apart from the rest of the policy; while a rule is incomplete the button stays unavailable, and the editor names the first rule that still needs something. **Remove** takes a rule out; save again to keep the change. The rules are applied on the member's own device after decryption, in their feeds and conversations, and you never see what they hide. The apps themselves detect spam and phishing; a rule on NSFW or commercial content is saved and applies as soon as a post or message is labelled that way. Switching on **Notify me about flagged content** shows, for each supervised member, how many posts or messages your category rules filtered today in each category — a running count only, never the content itself. The same panel
+  converts the account to a normal one when the time comes. The same panel holds **Content rules**, the rules for the posts and messages that member sees. **Add rule** starts one. Pick its **Kind** — a **Category** of content (NSFW, spam, phishing or commercial), **Keywords** (separate them with commas), or a **Labeler**, either one you subscribe to or one these rules already include (the list also offers **Prompt**, a rule for an on-device language model; no app applies one, so a prompt rule has no effect today) — and its **Verdict**: **Hide behind a warning** puts a matching post or message behind a "Flagged content" notice with a **Show anyway** button, and **Block** leaves a "Hidden by your family policy" notice in its place. A category, labeler or prompt rule also has a **Level**, how sure a label must be before the rule acts, from **Very strict** to **Very lenient**; a keyword rule has none, since a keyword either appears or it doesn't. Every rule needs a **Reason shown to the member**, in your own words: it appears beside the notice on what the rule hides or blocks, and on the member's own read-only list of your rules. **Save rules** saves them, apart from the rest of the policy; while a rule is incomplete the button stays unavailable, and the editor names the first rule that still needs something. **Remove** takes a rule out; save again to keep the change. The rules are applied on the member's own device after decryption, in their feeds and conversations, and you never see what they hide. The apps themselves detect spam and phishing; a rule on NSFW or commercial content is saved and applies as soon as a post or message is labelled that way. Switching on **Notify me about flagged content** shows, for each supervised member, how many posts or messages your **Category** rules filtered today in each category — a running count only, never the content itself; what a **Keywords** or **Labeler** rule filters is not counted. The same panel
   lists that account's **devices** with a **Guardian device** switch on each:
   switch it on for a device you enrolled yourself, and the supervised member
   can see it is yours but cannot remove it. Switching it back off lifts that protection; the device can then be removed like any other.
@@ -695,9 +723,15 @@ Appears only when a family relationship involves you (set up when a guardian
 
 ## Settings
 
-The house-keeping hub. On desktops and web it has its own sidebar of
-sub-pages; on phones the same entries stack the way platform settings usually
-do. The sub-pages:
+The house-keeping hub. On a computer it has its own sidebar of sub-pages unless the window is narrow; in a narrow window, and on a phone, the same entries stack the way platform settings usually do. The Windows app keeps that sidebar at every width. The terminal app stacks the same entries at every size: Settings opens on its status page with the list of sub-pages below it, and each one opens in that page's place.
+
+**Search settings** is the field at the top of Settings. Type a word from
+the name of a setting or a page, or from the line that explains it, and the
+matching settings and pages are listed, best first, each setting with the
+page it lives on. Pick a setting and the app opens its page with that
+setting picked out, ready to use; pick a page and the app opens it.
+
+The sub-pages:
 
 - **Status** — connection state, your **Actor ID** (the long code that identifies your account to nests and devices), the nest's address, service and sync/encryption information at a glance. Below that, the same page has these sections, among others:
   - **Quota** — how much of your tier's inbox, storage, and device allowance
@@ -765,8 +799,10 @@ do. The sub-pages:
   account's window forward whichever way it was opened — or **log in as a new
   user**, which normally hands you over to the window already running, since
   that's where adding an account happens, and otherwise starts you off right
-  here. If the window you asked to switch to closed in the meantime, Fauna
-  just carries on opening the account for you. **Export Identity** shows the
+  here. If you close every window that has the account open while Fauna is
+  still asking, it notices and opens the account here, without your picking
+  anything; and if the window you asked to switch to closed in the meantime,
+  Fauna just carries on opening the account for you. **Export Identity** shows the
   QR a new device scans to import you —
   hidden behind a *Show QR Code* button, with a warning beside it while it is
   on screen, because anyone who scans it gets your identity
@@ -776,8 +812,11 @@ do. The sub-pages:
   content itself stays on your nest, and signing back in re-downloads it.
   Removing a single account from the switcher does the same for just that one
   — unless another Fauna window is using that account, in which case nothing
-  is removed and Fauna asks you to close that window first.
-  **Export My Data** downloads what your nest holds for you as a single zip — your profile, contacts, messages, posts, folders, feeds and devices as JSON files. If you use your nest for mail, calendars or address books,
+  is removed and Fauna asks you to close that window first. An identity you
+  replaced when you took your account back is not removed either while it
+  still has changes waiting to move to your new identity: sign in as your new
+  identity and send or discard them first.
+  **Export My Data** downloads what your nest holds for you as a single zip — your profile, contacts, inbox, posts, folders, feeds and devices as JSON files. If you use your nest for mail, calendars or address books,
   the archive carries those too: your mailbox layout and which messages you had
   read, your calendars and their events, your address books and their cards,
   your addresses and aliases, the mail rules you wrote, your mail settings, and
@@ -823,15 +862,15 @@ do. The sub-pages:
   taking something back is the safe direction. Until the waiting period runs
   out, nothing has changed — a handle change you cancel never takes effect, and
   your old name keeps working exactly as before. One thing is not in this list,
-  because it is not yours to cancel: if your nest's admin starts removing your
-  account from the nest, every page of the app says so, with the date your
+  because it is not yours to cancel: if your nest's admin starts closing your
+  account on the nest, every page of the app says so, with the date your
   access ends and the date your account and its data are deleted, two weeks
   later, and you can export everything until access ends.
 - **Encryption** — how many one-use starter keys are waiting on your nest for
   people who want to start an encrypted conversation with you while your
   devices are off. Your app tops the supply up each time you sign in; the page
   tells you when it is running low, and **Refresh** tops it up on the spot.
-- **Privacy** — who may reach you (*inbox mode*: **Open**, **Allow Knocks**, **Contacts Only** or **Closed** — Allow Knocks and Contacts Only aren't applied yet to someone on another nest who starts a conversation with you, unless they do it by inviting you to a room), spam thresholds, and mail filter rules — create,
+- **Privacy** — who may reach you (*inbox mode*: **Open**, **Allow Knocks**, **Contacts Only** or **Closed** — Allow Knocks and Contacts Only aren't applied to someone on another nest who starts a conversation with you, unless they do it by inviting you to a room), spam thresholds, and mail filter rules — create,
   edit, or delete a rule any time; editing changes it in place, no need to
   delete and recreate.
 - **Devices** — every device signed into your identity, with online status
@@ -902,7 +941,10 @@ do. The sub-pages:
   is recorded at once, needs no approval from the creator, and goes through
   on its own the next time their app is running — the row stays listed
   until then, except that a subscription to someone on another nest leaves
-  the list at once. A subscription that has not gone through yet is simply
+  the list at once — though if it is a paid tier and you hold a higher one of
+  theirs, that higher tier, which the same leave ends, stays listed until
+  their app next runs (an unfollow takes every tier of theirs off the list at
+  once). A subscription that has not gone through yet is simply
   taken back when you unsubscribe, and its row goes at once.
 - **Nests** — link your *other* nests — the servers, or boxes, your account lives on — so one identity can live on several. A nest you have set up as a custodian (below), whether another of your own or a friend's, keeps a copy of your account that it cannot read — apart from what you have published to everyone, which is public by design — so if one of your nests is lost you can restore what it holds for you from it: **Restore from a custodian nest…** on this page takes the custodian's address, and works on a new device too, once you have signed in there (the steps are in [Your identity, devices & recovery](identity-and-devices.md#if-you-lose-every-device-and-your-nest)). Each nest's row shows
   what it is trusted to read, renewable and
@@ -910,10 +952,18 @@ do. The sub-pages:
   have put behind a paywall shows on its row by name, and so does each
   change to that trust in the history. To trust a nest
   with something new, pick what from the list on its row — read and filter
-  your mail, read your calendar, or serve one of your subscription tiers'
-  paywalled posts on the web — choose how long it lasts (a few hours, or 90
-  days) and confirm; the trust appears on the row immediately, ready to
-  revoke whenever you change your mind. Tick **Keep this box's trust
+  your mail, read your calendar, serve one of your subscription tiers'
+  paywalled posts on the web, or, on your home nest,
+  **Keep my mail searchable on this nest** (and the same for your calendar and
+  your contacts) — choose how long it lasts (a few hours, or 90 days; the
+  keep-searchable choices start at 90 days, except in the Windows app, which starts them at the same default as any other trust, described below) and confirm; the trust appears on
+  the row immediately, ready to revoke whenever you change your mind. Before
+  you confirm one of the keep-searchable choices, the app says what it means:
+  while it is on, that nest can read that part of
+  your account and keeps a searchable copy of it on its disk, which anyone who
+  can read the disk can read too; on an honest nest, turning it off deletes
+  the copy and the nest's key to it, but it cannot undo what a hostile nest
+  already read. The Windows app does not show this explanation. Tick **Keep this box's trust
   renewed** on a box you rely on, such as your home server: its 90-day trust
   then renews itself while you use Fauna, and new trust you give it defaults
   to 90 days. On a box you haven't ticked, new trust defaults to a few hours
@@ -926,7 +976,9 @@ do. The sub-pages:
   each backup destination keeps every version a revoked nest's writes
   superseded for a recovery window before it reclaims the space, and the
   same row lists them so you can review each one and roll back to it before
-  that window closes. If you have used your recovery kit to take an account
+  that window closes. A destination your app couldn't reach is listed as
+  **Could not reach this destination** rather than as empty, and offers no
+  roll-back while it can't be reached. If you have used your recovery kit to take an account
   back, this list asks you to look at it once, for the same reason the
   [backups list](#backups) does: the trust you had given was recorded under
   the *old* identity, so anyone who held it could have added some, and your
@@ -970,7 +1022,7 @@ do. The sub-pages:
   apps signed in with one of your app passwords, and the Nostr apps your nest
   signs for. Each row says what the app is, where it comes from, what it may
   reach in plain words, when it was last used and how long it lasts, and has
-  a **Disconnect** button that asks you to confirm before it acts. An app that holds keys in your account — to records it keeps there, or to a folder of yours it may read — also shows, under its row, the keys it holds: **Now** lists each one — what it opens (the app's own records by its publisher and the names it gave them, in quotes, and whether it may read and change them or only read them; or your folder by name, which it may only read), until when, and whether it is still active — and **History** lists when each was given and when it was taken back. Disconnecting the app ends them all: on an honest nest it stops the app getting keys again, though it cannot un-see what the app already read, and does not yet block content arriving after you disconnect. Turning off **Allow external apps**, just above the list, pauses every app it affects at once: they are still listed here, marked **Paused**, until you turn it back on. Above the switch, **Connect an app** is where you type the code an app on another device
+  a **Disconnect** button that asks you to confirm before it acts. An app given keys or permissions in your account — keys to records it keeps there or to a folder of yours it may read, or permission to put files into one of your folders, to post or edit your profile as you, to get short-lived Bluesky service tokens, to sign with a key your nest keeps for you, or to read or send in your conversations, among others — also shows, under its row, what it was given: **Now** lists each one — what it opens (the app's own records by its publisher and the names it gave them, in quotes, and whether it may read and change them or only read them; or your folder by name, which it may only read) or what it lets the app do, until when, and whether it is still active — and **History** lists when each was given and when it was taken back. Disconnecting the app ends them all: on an honest nest it stops the app getting keys again, though it cannot un-see what the app already read, and cannot stop an app that kept its keys from opening content that arrives after you disconnect. Turning off **Allow external apps**, just above the list, pauses every app it affects at once: they are still listed here, marked **Paused**, until you turn it back on. Above the switch, **Connect an app** is where you type the code an app on another device
   (a TV, a watch, a command-line tool) shows you; a valid code opens the same
   approval card a browser sign-in shows. An app on the same device as Fauna
   can skip the code: it hands you a link that opens Fauna straight onto its
@@ -982,7 +1034,7 @@ do. The sub-pages:
   you with a notification: its request just waits here. If you did not expect
   it, decline it, or choose **Never show requests from this app**. An app that asks to put files into one of your folders, or to read one, without naming which, shows a **Folder** choice on its approval card listing only the folders it can use — to put files in, a folder that keeps its files on your nest; to read, one you serve over WebDAV — and approving gives it the folder you picked and no other. Until you pick one the card cannot be approved, and if none of your folders fits, the card says why. An app you
   blocked that way is listed at the bottom of the page under **Blocked apps**,
-  with **Allow requests again** to undo it. A mail app password's row also shows the exact address a mail app signs in with, and lets you copy it and reveal or copy the password itself. A plugin's row also has **Plugin settings**, which opens its card on the Bridges page. An app Fauna has acted for — your nest signing for it with a key it keeps for you (Nostr events with the Nostr key it holds for you, say, a short-lived Bluesky service token signed with your Bluesky account's signing key, or records written to your Bluesky repository for it, which shows the kind of record and its key), or a Fauna app of yours reading or sending in your conversations for it — also says how many times that happened in the current window, how many of its requests were answered in all, and what the most recent one was and when, worded the way its approval card worded the permission. Except on the row of an app signed in with an app password, **Show what Fauna did for this app** then lists the most recent of those acts, newest first — when it happened, what Fauna did in the approval card's words, and exactly what it was — and **Hide what Fauna did for this app** closes the list again. The list is read from your nest each time you open it, and says **Nothing recorded for this app yet** when there is nothing to show. No app is ever handed one of the keys your nest signs with for it, or the keys that open your conversations, and none of them is your identity key: your nest never holds that in a form it can use.
+  with **Allow requests again** to undo it. A mail app password's row also shows the exact address a mail app signs in with, and lets you copy it and reveal or copy the password itself. A plugin's row also has **Plugin settings**, which opens its card on the Bridges page. An app Fauna has acted for — your nest signing for it with a key it keeps for you (Nostr events with the Nostr key it holds for you, say, a short-lived Bluesky service token signed with your Bluesky account's signing key, or records written to your Bluesky repository for it, which shows the kind of record and its key), or a Fauna app of yours reading or sending in your conversations for it — also says how many times that happened in the current window, how many of its requests were answered in all, and what the most recent one was and when, worded the way its approval card worded the permission. Except on the row of an app signed in with an app password, **Show what Fauna did for this app** then lists the most recent of those acts, newest first — when it happened, what Fauna did in the approval card's words, and exactly what it was — and **Hide what Fauna did for this app** closes the list again. The list is read from your nest each time you open it, and says **Nothing recorded for this app yet** when there is nothing to show. The Windows app does not show **Now**, **History** or **Show what Fauna did for this app**. No app is ever handed one of the keys your nest signs with for it, or the keys that open your conversations, and none of them is your identity key: your nest never holds that in a form it can use.
 - **Content Moderation** — its own **Moderation** page beside Settings, except
   in the web app, where it is a section of Settings → **Privacy**. It holds the
   training queue: correct the classifier when it mislabels something, and it
@@ -1025,9 +1077,7 @@ do. The sub-pages:
 - **Logs** — the app's own recent log, filterable by severity, copyable in
   one click for a bug report. (Admins get the equivalent page for the nest in
   the [admin area](admin-tour.md).)
-- **General** — in the browser and on an iPhone, the **Notify me on this
-  device** switch for alerts while the app is closed (see
-  [Notifications](#notifications)); on the desktop apps, small platform comforts
+- **General** — in the browser, on a Mac and on an iPhone, the **Notify me on this device** switch for alerts while the app is closed (see [Notifications](#notifications)) — the terminal, Linux, Windows and Android apps keep it under **Account** instead; on the desktop apps, small platform comforts
   too. Fauna starts automatically when you sign in to your computer, and on
   Linux and Windows it keeps running in the system tray when you close its
   window (on a Mac, closing a window never quits it), so folder badges and
@@ -1072,7 +1122,7 @@ On each folder you can then edit selective-sync include/exclude paths, bind a lo
 wizard adds that computer to the folder's devices, with all three switches on;
 change them on the folder's row if it should do less.
 
-Folders are also how you **share files with people**: share a folder with another Fauna user and they see it read-only or read-write under their own Media page; members show as pending until their app has joined — at once for a confirmed contact on your own nest, once they accept for anyone else, including anyone on another nest; removing a member re-keys the folder.
+Folders are also how you **share files with people**: share a folder with another Fauna user and they see it read-only or read-write under their own Media page; members show as pending until their app has joined — at once for a contact on your own nest marked **Confirmed** or **Accepted**, once they accept for anyone else, including anyone on another nest; removing a member re-keys the folder.
 The full story: [file sync](cloud-sync.md) and
 [family sharing](cloud-sharing-family.md).
 
@@ -1081,7 +1131,7 @@ The full story: [file sync](cloud-sync.md) and
 Everything about your mailbox, in one family of pages (your nest's admin must
 have [mail enabled](own-your-mail.md) first):
 
-- **The main page** — enable mail for your account, see sync status, and set up standard mail apps: **Add credential** creates an app password (generated for you, or one you choose) or a token, and **Mail, calendar & files app setup** shows the connection details (host, ports, username format) for IMAP/CalDAV/CardDAV clients. The credentials you have made are listed under **Connected apps** in [Settings](#settings), where you copy the address a mail app signs in with, reveal or copy its password, or disconnect it — to retire one app, disconnecting its credential is enough. **Rotate mail keys** is for when a password or token may have leaked: rotation walks you through it with a progress indicator, and you can mark any credential you think is compromised, so that it loses access while the others keep working. On a server created without email (the social-only choice in the [setup guide](nest-app-setup.md), or a server set up by hand with its mail parts left out ([Set up a nest on the internet](nest-internet-setup.md))), the page says mail can't be turned on there unless the server is set up again with email, and the **Enable mail** switch stays off.
+- **The main page** — enable mail for your account, see sync status, and set up standard mail apps: **Add credential** creates an app password (generated for you, or one you choose) or a token, and **Mail, calendar & files app setup** shows the connection details (host, ports, username format) for IMAP/CalDAV/CardDAV clients. The credentials you have made are listed under **Connected apps** in [Settings](#settings), where you copy the address a mail app signs in with, reveal or copy its password, or disconnect it — to retire one app, disconnecting its credential is enough. **Rotate mail keys** is for when a password or token may have leaked: rotation walks you through it with a progress indicator, and you can mark any credential you think is compromised, so that it loses access while the others keep working. On a server created without email (the social-only choice in the [setup guide](nest-app-setup.md), or a server set up by hand with its mail parts left out ([Set up a nest on the internet](nest-internet-setup.md))), the page says the server was set up without the virus scanner and spam filter that mail needs, so mail can't be turned on there unless the server is set up again with email, and the **Enable mail** switch stays off.
 - **Aliases** — extra addresses that deliver to you: exact aliases, wildcard prefixes, and one-click **disposable addresses**, each of which expires on its own — after a number of days, or sooner once it has taken as many messages as it allows. Any alias can carry its own **rate limit** — a cap on how much mail it accepts per hour (disposable addresses also have a built-in daily cap); once an address goes over, further mail
   is turned away with a "try again later" that real senders retry, so a leaked
   address can be throttled without losing it (set the cap back up, or to
@@ -1097,11 +1147,11 @@ have [mail enabled](own-your-mail.md) first):
   training history — every "marked as spam" event is listed and undoable.
   Opting back out, or resetting your filter, takes your training out of
   the shared baseline straight away, not the next time it is rebuilt.
-  A separate switch, **Share spam reports**, is off by default too: turn it
-  on and the fact that you flagged a message as spam joins an anonymized
+  A separate switch, **Share spam reports (anonymized)** (the web app does not
+  offer it), is off by default too: turn it on and the fact that you flagged a message as spam joins an anonymized
   count your nest shares with other nests — but only once you and at least
   two other people here have flagged the identical message, and never your
-  identity or the message itself. The same goes for posts. You mark someone else's post from its **⋯** menu with **Mark as spam**, which also collapses it for you at once; press it again to take the mark back. If you share spam reports, your mark also counts towards that post's shared count: once enough people here have marked the same post, it is collapsed for everyone here whose own spam threshold it reaches — at the default threshold that takes about twenty-one people, and a lower threshold acts sooner. Nothing is removed, and each reader's own threshold decides. Turning **Share spam reports** off withdraws every report you
+  identity or the message itself. The same goes for posts. You mark someone else's post from its **⋯** menu with **Mark as spam**, which also collapses it for you at once; press it again to take the mark back. If you share spam reports, your mark also counts towards that post's shared count: once enough people here have marked the same post, it is collapsed for everyone here whose own spam threshold it reaches — at the default threshold that takes about twenty-one people, and a lower threshold acts sooner. Nothing is removed, and each reader's own threshold decides. Turning **Share spam reports (anonymized)** off withdraws every report you
   contributed. **What this nest publishes**, just below the switch, shows
   exactly which anonymized counts your nest shares — the same view a peer
   nest sees.
@@ -1197,5 +1247,4 @@ words, the community labelers you subscribe to, and your trained topics.
 
 Trained topics — and the reading activity they may learn from — are private by construction: the learning happens on your device, and your nest stores them in a form only your devices can open. The nest never learns the topic's name, what it means, which posts you marked, or how long you lingered on anything — yet your topics follow you to your other devices automatically. There are two exceptions, and you choose both: with **Share anonymous engagement signals** on, your **Watched to the end** or **Skipped past** verdicts on public posts go to your nest, which shares only counts that three or more people reached; and what you deliberately publish from a topic, which carries neither your name nor your account — either the posts you ticked, or a word-pattern model rebuilt at that moment from the public posts you marked by hand. The topic's own learning — the thing on your device that knows how you read — is never what gets sent, in any case.
 
-If you run the nest, one more entry appears — beside Settings on desktops,
-inside Settings on phones. It gets [its own tour](admin-tour.md).
+If you run the nest, one more entry appears — beside Settings on a computer unless the window is narrow (in the Windows app, at every width), inside Settings in a narrow window and on phones. It gets [its own tour](admin-tour.md).

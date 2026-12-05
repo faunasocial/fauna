@@ -68,16 +68,17 @@ struct MacNatModeChoiceView: View {
 
                 Button(L.onboarding.natMode.confirmButton) { submitMode() }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!snap.submitEnabled)
                 .accessibilityIdentifier(Ids.natModeConfirmButton)
-                .automationActivate(Ids.natModeConfirmButton,
-                                    isEnabled: { vm.machine.natModeSnapshot().submitEnabled }) {
+                .automationActivate(Ids.natModeConfirmButton) {
                     submitMode()
                 }
+                .faunaPossible(vm.machine.natModeSubmitPossibility())
             }
         }
         .padding()
-        .frame(minWidth: 480)
+        // Narrows to the 320-point window floor (docs/goal/ui/README.md § Navigation
+        // model → *Floors — width and height*); opens at its ideal width.
+        .frame(minWidth: 320, idealWidth: 480)
         }
     }
 

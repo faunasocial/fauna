@@ -69,7 +69,9 @@ import time
 
 import pytest
 
+from drivers.gesture_record import setup_gestures
 from helpers.budgets import RPC_ROUNDTRIP_S
+from helpers.use_case_walk import assert_use_case_walked
 from helpers.waiting import wait_until
 from i18n.strings import S
 
@@ -234,18 +236,26 @@ def test_linked_panel_reuses_the_shared_bridge_surface(logged_in_app):
 @pytest.mark.macos
 @pytest.mark.ios
 @pytest.mark.android
+@pytest.mark.use_case("make-my-nest-my-bluesky-home")
 @pytest.mark.feature("atproto")
 def test_hosted_ladder_through_the_card(atproto_hosted_logged_in_app):
     """On a public-domain nest the hosted rungs are enabled. Drive the full
     ladder through the transition card: each hosted move opens a card whose copy
     is the machine's composed lines, confirm applies it, the hosted panel + the
     full-PDS panel reveal by level, and stepping back down is reversible (the
-    identity is retained)."""
+    identity is retained).
+
+    Its first half is the use case *make my nest my Bluesky home under my own
+    domain* (`docs/use-cases/make-my-nest-my-bluesky-home.md`): the page is
+    reached by gestures (Settings → AT Protocol), Off → Hosted visible is
+    confirmed on the card, and the hosted handle shown names the nest's own
+    domain. The reset to Off a module-scoped nest may need is declared setup."""
     app = atproto_hosted_logged_in_app
     bs = app.atproto_settings
-    bs.navigate()
+    app.settings.open_rail_row_by_click("settings-nav-row[atproto]", "atproto-depth-selector")
     assert bs.is_page_visible(), f"atproto page not reachable. error: {app.error_text()!r}"
-    _reset_to_off(bs)
+    with setup_gestures(app.driver):
+        _reset_to_off(bs)
 
     # Hosted rungs are ENABLED on a public domain (once the first status refresh
     # reports hosted_allowed — the snapshot defaults to greyed until then).
@@ -270,6 +280,12 @@ def test_hosted_ladder_through_the_card(atproto_hosted_logged_in_app):
     # full-PDS panel does NOT (that is hosted_full); delete-presence appears.
     assert bs.is_hosted_handle_visible(), (
         f"the hosted identity summary must render after minting. handle={bs.hosted_handle_text()!r}"
+    )
+    # The outcome the person reads: a handle under the nest's own domain
+    # (the fixture claims `fauna.test`, a public DNS name).
+    handle = bs.hosted_handle_text()
+    assert "fauna.test" in handle, (
+        f"the hosted handle must be under the nest's own domain fauna.test; got {handle!r}"
     )
     assert not bs.is_fullpds_visible(), "the full-PDS panel renders only at hosted_full"
     assert bs.is_delete_presence_visible(), (
@@ -310,6 +326,7 @@ def test_hosted_ladder_through_the_card(atproto_hosted_logged_in_app):
     assert bs.is_delete_presence_visible(), (
         "a deactivated identity stays visible (delete-presence retained after stepping off)"
     )
+    assert_use_case_walked(app.driver, "make-my-nest-my-bluesky-home")
 
 
 @pytest.mark.tui
@@ -832,6 +849,7 @@ def test_the_posting_permission_shows_and_stops_below_the_full_level(
 @pytest.mark.web
 @pytest.mark.macos
 @pytest.mark.ios
+@pytest.mark.android
 @pytest.mark.windows
 @pytest.mark.feature("atproto")
 def test_an_unsigned_posting_permission_shows_as_a_mismatch(
@@ -847,8 +865,7 @@ def test_an_unsigned_posting_permission_shows_as_a_mismatch(
     therefore the nest's own row (`atproto_authoring_keys.cert`), overwritten on
     this test-owned nest with a cert built by the SAME shared-Rust minter every
     app uses, for the account's own authoring sub-key, but signed by a key that
-    is not this account's. tui, linux, web, macos, ios and windows; android follows in its own
-    queue."""
+    is not this account's. All seven apps."""
     import os
     import sqlite3
 
@@ -934,10 +951,12 @@ def test_an_unsigned_posting_permission_shows_as_a_mismatch(
 @pytest.mark.web
 @pytest.mark.macos
 @pytest.mark.ios
+@pytest.mark.android
 @pytest.mark.windows
 @pytest.mark.feature("atproto")
 def test_an_app_password_is_shown_again_on_another_device(
-    request, atproto_hosted_logged_in_app, atproto_hosted_nest
+    request, atproto_hosted_logged_in_app, atproto_hosted_nest,
+    android_other_device_seat,
 ):
     """An app password minted on one device is shown again later on another
     device of the same account (`atproto-pds-full.md` § Implementation status
@@ -948,8 +967,9 @@ def test_an_app_password_is_shown_again_on_another_device(
     reveal cache. So the second read is a SECOND seat — the same identity, a
     distinct device id, a fresh empty state root — which can only show the
     secret by reading it back from the synced plane (on web, a twin page in its
-    own browser context). tui, linux, web, macos, ios and windows; android follows in its own
-    queue."""
+    own browser context; on android, where one emulator runs one app instance,
+    a tui seat — `android_other_device_seat`, declared so the prebuild hoist
+    builds it). All seven apps."""
     from conftest import _alice_extra_seat, _alice_web_twin_seat
     from helpers.app_surface import app_name
     from helpers.waiting import account_pump_role, await_account_runtime_assembled
@@ -979,12 +999,21 @@ def test_an_app_password_is_shown_again_on_another_device(
             screenshot_tag="atproto-second-device",
             node_url=request.getfixturevalue("atproto_hosted_spa_url"),
         )
+    elif name == "android":
+        seat_gen = None
     else:
         seat_gen = _alice_extra_seat(
             name, request, atproto_hosted_nest["user"], atproto_hosted_nest,
             screenshot_tag="atproto-second-device",
         )
-    seat_b, seat_b_driver = next(seat_gen)
+    if seat_gen is None:
+        # The fixture tears its seat down itself at the end of the test.
+        seat_b, seat_b_driver = android_other_device_seat(
+            "atproto-second-device", identity=atproto_hosted_nest["user"],
+            nest=atproto_hosted_nest,
+        )
+    else:
+        seat_b, seat_b_driver = next(seat_gen)
     try:
         # The plane is reachable only once the second seat's account runtime
         # has assembled — a task off the login path with no other signal.
@@ -1017,7 +1046,8 @@ def test_an_app_password_is_shown_again_on_another_device(
             f"got {shown!r}. error: {bs_b.current_error_text()!r}"
         )
     finally:
-        seat_gen.close()
+        if seat_gen is not None:
+            seat_gen.close()
         bs.revoke_credential(index)
         assert bs.wait_for_credential_count(before), (
             f"cleanup revoke failed. error: {bs.page_error_text()!r}"

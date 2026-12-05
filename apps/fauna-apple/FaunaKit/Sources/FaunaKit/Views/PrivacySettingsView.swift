@@ -157,6 +157,7 @@ public struct PrivacySettingsView: View {
                     if !vm.showFilterForm {
                         Button(L.settings.privacyPage.addFilter) { vm.showFilterForm = true }
                             .accessibilityIdentifier(Ids.addFilterBtn)
+                            .settingsSearchTarget(Ids.addFilterBtn)
                             .automationActivate(Ids.addFilterBtn) { vm.showFilterForm = true }
                     } else {
                         VStack(spacing: 8) {

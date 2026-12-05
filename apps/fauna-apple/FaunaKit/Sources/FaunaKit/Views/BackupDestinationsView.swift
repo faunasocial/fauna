@@ -415,7 +415,9 @@ public struct BackupDestinationsView: View {
         Button(L.backups.backupDestinationReseedButton) { Task { await vm.armReseed(source: source) } }
             .disabled(vm.reseedRunning)
             .accessibilityIdentifier(Ids.backupDestinationReseedButton)
-            .automationActivate(Ids.backupDestinationReseedButton) {
+            // The same predicate `.disabled` reads, so a press while a restore
+            // still runs is refused, never silently dropped (convention 11).
+            .automationActivate(Ids.backupDestinationReseedButton, isEnabled: { !vm.reseedRunning }) {
                 Task { await vm.armReseed(source: source) }
             }
     }
@@ -521,21 +523,22 @@ private struct AddEditForm: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(vm.formTitle)
                 .font(.headline)
-            // Add-only: disabled (not hidden) in edit mode — the kind is not
-            // an editable property (mirrors linux/tui). Prefilled from the
-            // row being edited; never read back while editing.
+            // Add-only: disabled (not hidden) in edit mode, saying why — a
+            // destination keeps the kind it was added with
+            // (`destination_kind_possibility`). Prefilled from the row being
+            // edited; never read back while editing.
             Picker(L.backups.backupDestinationKindSelectLabel, selection: $vm.kindInput) {
                 ForEach(vm.kindOptions, id: \.tag) {
                     Text($0.label).tag($0.tag).accessibilityIdentifier($0.tag)
                 }
             }
-            .disabled(vm.editingId != nil)
             .accessibilityIdentifier(Ids.backupDestinationKindSelect)
             .automationSelect(
                 Ids.backupDestinationKindSelect,
-                value: { vm.kindInput },
-                isEnabled: { vm.editingId == nil }
+                value: { vm.kindInput }
             ) { vm.kindInput = $0 }
+            .faunaPossible(vm.kindPossibility)
+            FaunaPossibilityReason(vm.kindPossibility)
             // The swap, not a disable — a custodian has no address at all.
             if !vm.isCustodianKind {
                 TextField(L.backups.backupDestinationUrlPlaceholder, text: $vm.urlText)
@@ -572,7 +575,12 @@ private struct AddEditForm: View {
                     // `fauna.account.state.put` is the only offline-safe part of the
                     // sequence, and it is not the part that can succeed alone.
                     .faunaGate("fauna.backup.destination.register")
+                    // The draft's own answer (a nest form needs its URL, a
+                    // typed capacity must read, a this-device edit is a
+                    // rename that needs nothing); `submitForm` asks it again.
+                    .faunaPossible(vm.formPossibility)
             }
+            FaunaPossibilityReason(vm.formPossibility)
         }
         .padding(8)
         .accessibilityElement(children: .contain)

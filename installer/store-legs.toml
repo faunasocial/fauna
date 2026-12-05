@@ -3,7 +3,11 @@
 # store; `furthest` is "testing" (every 0.1.x release: the testing track, and
 # for the App Store the external group's Beta App Review) or "public" (the
 # store's public listing as well). "public" is written only on the owner's
-# word for that store's first public release. Read by scripts/_store_legs.py.
+# word for that store's first public release, by the setting's one writer (a
+# fleet tool, store-review.md § The store legs, *A store's first public
+# release*), which adds `word = "<the answer's date>"`; never edit by hand —
+# the reader refuses a "public" with no word, so a leg goes red.
+# Read by scripts/_store_legs.py.
 
 [play]
 furthest = "testing"

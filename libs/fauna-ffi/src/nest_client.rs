@@ -1077,6 +1077,12 @@ pub struct FfiStaleSurfaces {
     /// § Acceptance at joining, and a change of rules): re-read on the nest's
     /// `fauna.nest.info_changed` and on reconnect (`StaleSurfaces::nest_info`).
     pub nest_info: bool,
+    /// The actor's bridge list (`fauna.bridges.list`) — which bridges are
+    /// linked, and as whom: re-read on the nest's
+    /// `fauna.bridges.push.link_changed` (a link an OAuth callback stored, or
+    /// a link or unlink made on another device) and on reconnect
+    /// (`StaleSurfaces::bridges`). Not page-gated.
+    pub bridges: bool,
 }
 
 #[cfg(feature = "push-subscription")]
@@ -1100,6 +1106,7 @@ impl From<fauna_protocol::StaleSurfaces> for FfiStaleSurfaces {
             mail_import: s.mail_import,
             devices: s.devices,
             nest_info: s.nest_info,
+            bridges: s.bridges,
         }
     }
 }
@@ -1266,15 +1273,20 @@ impl FfiNestClient {
 impl FfiNestClient {
     /// The once-per-sign-in look over this connection
     /// ([`fauna_client::update_look::look_at_sign_in`]): the newer release this
-    /// nest reports, or `None` — nothing newer, the nest says nothing, or a
+    /// nest reports holding this app's file, or `None` — nothing newer, the
+    /// nest says nothing, or a
     /// failed read (silent by rule). One read of `fauna.nest.info`; no request
     /// reaches the release host (`installers/README.md` § Knowing a newer
     /// version is out → *The nest's newest-release field*). Each app calls it
     /// from its post-sign-in hook, on the client it just signed in with.
     pub async fn look_for_newer_release_at_sign_in(&self) -> Option<crate::version::NewerRelease> {
-        fauna_client::update_look::look_at_sign_in(&self.nest, env!("CARGO_PKG_VERSION"))
-            .await
-            .map(crate::version::NewerRelease::from_tag)
+        fauna_client::update_look::look_at_sign_in(
+            &self.nest,
+            env!("CARGO_PKG_VERSION"),
+            crate::version::THIS_APP,
+        )
+        .await
+        .map(crate::version::NewerRelease::from_tag)
     }
 }
 
@@ -3930,6 +3942,29 @@ mod tests {
             .devices
         );
         assert!(!stale_surfaces_for_push_kind("fauna.sync.changed".into()).devices);
+    }
+
+    /// The bridge list's re-read reaches the UniFFI apps from the link push —
+    /// which arrives as `Other`, so the kind-string door is what classifies it
+    /// — and from both sweeps (`transport.md` § Which surfaces a push
+    /// invalidates, the `bridges` paragraph), and from no other kind.
+    #[cfg(feature = "push-subscription")]
+    #[test]
+    fn the_link_push_and_both_sweeps_stale_the_bridge_list() {
+        let pushed = stale_surfaces_for_push_kind("fauna.bridges.push.link_changed".into());
+        assert_eq!(
+            pushed,
+            FfiStaleSurfaces {
+                bridges: true,
+                ..FfiStaleSurfaces::from(fauna_protocol::StaleSurfaces::NONE)
+            }
+        );
+        assert!(stale_surfaces_on_reconnect().bridges);
+        assert!(
+            stale_surfaces_for_push_event(&FfiPushEvent::ResyncRequired { dropped_count: 1 })
+                .bridges
+        );
+        assert!(!stale_surfaces_for_push_kind("fauna.sync.changed".into()).bridges);
     }
 
     /// The export and import wizards' events reach the UniFFI apps as `Other`

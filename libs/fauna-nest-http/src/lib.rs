@@ -91,6 +91,8 @@ pub mod bearer;
 pub mod capped;
 #[cfg(feature = "client")]
 pub mod content;
+#[cfg(feature = "client")]
+pub mod throttle;
 
 #[cfg(feature = "client")]
 mod fake;

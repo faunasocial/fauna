@@ -205,6 +205,63 @@ def enable_mail(app, password: str, *, box: str | None = None) -> bool:
     return True
 
 
+#: The display name of the PLAIN credential a destructive live mail module adds
+#: when the mailbox already exists with a password it cannot know
+#: (:func:`enable_mail_login`). Its credential id derives as ``e2e``.
+E2E_CREDENTIAL = "E2E"
+
+
+def sub_addressed_login(address: str, credential_id: str) -> str:
+    """The MUA username of credential ``credential_id`` on ``address``'s
+    mailbox — ``<local>+<credential_id>@<domain>`` (`mail-credentials.md`
+    § MUA-username, RFC 5233 sub-addressing)."""
+    local, _, domain = address.partition("@")
+    return f"{local}+{credential_id}@{domain}"
+
+
+def known_mail_logins(address: str) -> tuple[str, ...]:
+    """Every username a module may log in as with the box's mailbox password,
+    in the order to try them: the default credential (bare address), then the
+    ``E2E`` credential :func:`enable_mail_login` adds when the default one's
+    password is not the box's."""
+    return (address, sub_addressed_login(address, "e2e"))
+
+
+def enable_mail_login(app, address: str, password: str, *, box: str | None = None) -> str:
+    """:func:`enable_mail`, then the username ``password`` logs in as.
+
+    A re-claim of a factory-reset box by the same identity RESTORES the
+    account's mailbox from its custody (`mail-credentials.md` § A nest that
+    lost the mailbox) — and the first claim's serving enablement minted that
+    mailbox with a GENERATED password (`onboarding.md` § 3b), so the default
+    credential's password is not the box's. No surface resets a credential's
+    password, so a PLAIN ``E2E`` credential carrying ``password`` is added
+    through the add-credential form (once — an existing ``E2E`` row is
+    reused), and its sub-addressed username is returned. When this call minted
+    the default credential itself, the bare address is the login."""
+    if enable_mail(app, password, box=box):
+        return address
+    ms = app.mail_settings
+    ms.open_by_click()
+    count = ms.credential_count()
+    for index in range(count):
+        if ms.credential_name(index) == E2E_CREDENTIAL:
+            return ms.credential_username(index)
+    ms.add_credential_plain(E2E_CREDENTIAL, password)
+    assert ms.wait_for_credential_count_at_least(count + 1, timeout=40.0), (
+        "adding the E2E mail credential did not land a row. mail-page error: "
+        f"{ms.page_error_text(timeout=3.0)!r}; app error: {app.error_text()!r}"
+    )
+    for index in range(ms.credential_count()):
+        if ms.credential_name(index) == E2E_CREDENTIAL:
+            box_actions.record(box, "E2E mail credential added through the app")
+            return ms.credential_username(index)
+    pytest.fail(
+        f"no {E2E_CREDENTIAL!r} row on the mail-settings roster after adding it; "
+        f"rows: {[ms.credential_name(i) for i in range(ms.credential_count())]}"
+    )
+
+
 def bring_box_mail_up(app, password: str | None, *, box: str | None = None) -> bool:
     """A kept box's mail step: with a stored password, :func:`enable_mail`
     (credential, then the switch); without one — a resume whose admin

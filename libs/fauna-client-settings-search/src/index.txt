@@ -1,0 +1,359 @@
+# Settings search index — the one data file every app's Settings search reads
+# (docs/goal/ui/README.md § Placement, cost and explanation, rule 9), and the one
+# the `settings-search-lint` holds ui.yaml to (scripts/lint-settings-search.py).
+#
+# One entry per line, six whitespace-separated columns, `-` for none:
+#
+#   kind  nav  page  element  label  explanation
+#
+#   kind         `page`    — a Settings sub-page: a hit opens it.
+#                `setting` — a settings-tier control: a hit opens its sub-page and
+#                            puts the focus on it.
+#                `within`  — a control reached through a flow, a row or another
+#                            control on its page (a wizard field, a sheet's input, a
+#                            per-row value, a type-to-confirm gate). Not a hit of
+#                            its own: the line records that the choice was made.
+#   nav          the two-element nav slug that opens the sub-page
+#                ({"view":"settings","id":"<nav>"}, settings.md § Navigation model).
+#   page         the ui.yaml page key the element sits on (`settings` for the
+#                sub-pages realized from the settings page itself).
+#   element      the ui.yaml element id (`-` on a `page` line).
+#   label        the i18n key of the label the person reads (`page`: the title).
+#   explanation  the i18n key of the words of its explanation, or `-`.
+#
+# "Settings-tier" is read off ui.yaml's `placement` (README § Placement, the
+# ui.yaml fields): every interactive element a page lists whose placement
+# resolves to tier `settings` must have a `setting` or a `within` line on that
+# page. A display element is owed none. Hidden features' entry points join once
+# the single "add to your Fauna" place exists.
+#
+# A line whose element belongs to a gated-feature registry member (ui.yaml
+# `gated_features:`) lives in that member's own file, `index-<member>.txt`,
+# compiled in only under the crate feature of the same name — this file is
+# compiled whole into every artifact, a store-safe one included
+# (dynamic-features.md § Which element IDs belong to a gated feature).
+
+# ── the sub-pages, in rail order ──
+page     status                 settings               -  common.status                        -
+page     account                settings               -  settings.account_page.title          -
+page     member-review          member_review          -  settings.member_review_page.title    -
+page     privacy                settings               -  settings.privacy_page.title          settings.privacy_page.inbox_mode_description
+page     muted-words            muted-words            -  muted_words.title                    -
+page     general                settings               -  settings.general                     -
+page     encryption             settings               -  settings.encryption_page.title       -
+page     mail-settings          mail-settings          -  mail_settings.title                  -
+page     mail-aliases           mail-aliases           -  mail_aliases.title                   -
+page     mail-spam              mail-spam              -  mail_spam.title                      mail_spam.description
+page     mail-export            mail-export            -  mail_export.title                    -
+page     mail-import            mail-import            -  mail_import.title                    -
+page     archive-import         archive-import         -  archive_import.title                 -
+page     mail-lists             mail-lists             -  mail_lists.title                     -
+page     mail-list-members      mail-list-members      -  mail_lists.members_title             -
+page     devices                devices                -  devices.title                        -
+page     sessions               sessions               -  sessions.title                       -
+page     folders                folders                -  folders.title                        -
+page     atproto                atproto                -  atproto_settings.title               -
+page     nests                  nests                  -  nests.title                          -
+page     task-delegation        task-delegation        -  task_delegation.title                -
+page     connected-apps         connected-apps         -  connected_apps.title                 -
+page     personalization        personalization        -  personalization.title                -
+page     labeler-catalog        labeler-catalog        -  labeler_catalog.title                -
+page     web                    web-settings           -  web_settings.title                   -
+page     subscription-settings  subscription-settings  -  subscriptions.title                  -
+page     tui-settings           tui-settings           -  tui_settings.title                   tui_settings.external_media_subtitle
+page     logs                   settings-logs          -  logs.title                           -
+
+# ── settings-tier controls ──
+setting  account          settings          new-handle                                settings.account_page.new_handle                -
+setting  account          settings          push-notifications-opt-in-toggle          settings.push_notifications.opt_in_label        settings.push_notifications.device_description
+setting  privacy          settings          inbox-mode-open                           settings.inbox_mode                             settings.privacy_page.inbox_mode_description
+setting  privacy          settings          spam-threshold                            status.spam.spam_threshold                      -
+setting  privacy          settings          phishing-threshold                        status.spam.phishing_threshold                  -
+setting  mail-settings    mail-settings     mail-settings-enabled-toggle              settings.mail.enable_title                      settings.mail.enable_subtitle
+setting  mail-settings    mail-settings     mail-settings-serve-here-toggle           mail_settings.serve_here_label                  mail_settings.serve_here_subtitle
+setting  mail-settings    mail-settings     mail-settings-forward-all-to-input        mail_settings.forward_all_to_label              mail_settings.forward_all_to_subtitle
+setting  mail-settings    mail-settings     mail-settings-forward-per-hour-input      mail_settings.forward_per_hour_label            mail_settings.forward_per_hour_subtitle
+setting  mail-settings    mail-settings     mail-settings-receive-toggle              mail_settings.receive_label                     mail_settings.receive_subtitle
+setting  mail-settings    mail-settings     mail-settings-send-toggle                 mail_settings.send_label                        mail_settings.send_subtitle
+setting  mail-settings    mail-settings     mail-settings-scan-result-visible-toggle  mail_settings.scan_result_visible_label         mail_settings.scan_result_visible_subtitle
+setting  mail-settings    mail-settings     mail-settings-autorespond-toggle          mail_settings.autorespond_label                 mail_settings.autorespond_subtitle
+setting  mail-settings    mail-settings     mail-settings-autorespond-message-input   mail_settings.autorespond_message_label         -
+setting  mail-spam        mail-spam         mail-spam-contribute-baseline-toggle      mail_spam.contribute_baseline_label             mail_spam.contribute_baseline_subtitle
+setting  mail-spam        mail-spam         mail-spam-share-reports-toggle            mail_spam.share_reports_label                   mail_spam.share_reports_subtitle
+setting  mail-spam        mail-spam         mail-spam-threshold-override-input        mail_spam.threshold_override_label              mail_spam.threshold_override_subtitle
+setting  folders          folders           sync-default-conflict-policy-select       devices.default_conflict_policy                 -
+setting  folders          folders           sync-agent-linger-toggle                  folders.keep_syncing_when_logged_out            folders.keep_syncing_help
+setting  connected-apps   connected-apps    atproto-external-apps-enable              atproto_settings.external_apps_toggle           atproto_settings.external_apps_hint
+setting  personalization  personalization   personalization-share-signals-toggle      personalization.share_signals_label             personalization.share_signals_subtitle
+setting  web              web-settings      web-settings-subdomain-toggle             web_settings.subdomain_toggle_label             web_settings.subdomain_toggle_subtitle
+setting  tui-settings     tui-settings      tui-settings-external-media               tui_settings.external_media_label               tui_settings.external_media_subtitle
+setting  account          settings          account-add-button                            settings.account_page.add_account               -
+setting  account          settings          credential-store-passkey-add-button           credential_store.passkey_add_button             credential_store.passkey_explainer
+setting  account          settings          credential-store-rekey-button                 credential_store.rekey_button                   -
+setting  account          settings          identity-export-show-qr-button                settings.identity_export.show_qr                settings.identity_export.desc
+setting  account          settings          recovery-kit-create-button                    settings.recovery_kit.create                    -
+setting  account          settings          settings-delete-account-button                settings.account_page.delete_account            -
+setting  account          settings          settings-export-data-button                   settings.account_page.export_my_data            settings.account_page.export_subtitle
+setting  account          settings          sign-out-button                               settings.sign_out                               settings.account_page.sign_out_subtitle
+setting  atproto          atproto           atproto-app-credential-mint                   atproto_settings.mint_button                    -
+setting  atproto          atproto           atproto-delegation-authorize                  atproto_settings.delegation_authorize_button    -
+setting  atproto          atproto           atproto-delete-presence                       atproto_settings.delete_presence_button         -
+setting  atproto          atproto           bridge-add-follow-button                      bridges.add_follow                              -
+setting  general          settings          close-to-tray-toggle                          settings.close_to_tray_header                   settings.close_to_tray_subtitle
+setting  general          settings          settings-autostart-toggle                     settings.autostart_header                       -
+setting  general          settings          settings-check-updates-button                 settings.check_for_updates                      -
+setting  general          settings          settings-icloud-backup-toggle                 settings.icloud_backup.toggle                   settings.icloud_backup.footer
+setting  mail-aliases     mail-aliases      mail-aliases-add-button                       mail_aliases.add_button                         -
+setting  mail-aliases     mail-aliases      mail-aliases-generate-disposable-button       mail_aliases.generate_button                    -
+setting  mail-aliases     mail-aliases      mail-aliases-import-button                    mail_aliases.import_button                      mail_aliases.import_subtitle
+setting  mail-export      mail-export       mail-export-start-button                      mail_export.start_button                        -
+setting  mail-import      mail-import       mail-import-start-button                      mail_import.start_button                        -
+setting  mail-list-members mail-list-members mail-list-members-add-button                  mail_lists.add_member_button                    -
+setting  mail-lists       mail-lists        mail-lists-add-button                         mail_lists.add_button                           -
+setting  mail-settings    mail-settings     mail-settings-add-credential-button           settings.mail.add_credential                    -
+setting  mail-settings    mail-settings     mail-settings-rotate-keys-button              settings.mail.rotate_keys                       -
+setting  mail-spam        mail-spam         mail-spam-reset-model-button                  mail_spam.reset_button                          mail_spam.reset_subtitle
+setting  muted-words      muted-words       muted-word-add-button                         muted_words.add                                 -
+setting  personalization  personalization   personalization-browse-catalog-button         personalization.browse_catalog                  -
+setting  personalization  personalization   personalization-clear-engagement-data-button  personalization.clear_engagement_data           -
+setting  personalization  personalization   personalization-trained-factor-create-button  personalization.trained_factor_create           -
+setting  privacy          settings          add-filter-btn                                settings.privacy_page.add_filter                -
+setting  status           settings          settings-terms-link                           settings.terms_link                             -
+
+# ── reached through a flow, a row or another control ──
+within   status           settings          settings-search-input                     -  -
+within   account          settings          account-require-confirm-toggle            -  -
+within   account          settings          feature-policy-editor-on-radio            -  -
+within   account          settings          feature-policy-editor-off-radio           -  -
+within   account          settings          feature-policy-editor-cell-input          -  -
+within   account          settings          settings-delete-confirm-field             -  -
+within   account          settings          recovery-kit-let-go-confirm-field         -  -
+within   account          settings          recovery-entry-phrase-field               -  -
+within   account          settings          identity-stolen-confirm-field             -  -
+within   account          settings          credential-store-rekey-current-input      -  -
+within   account          settings          credential-store-rekey-new-input          -  -
+within   account          settings          credential-store-rekey-confirm-input      -  -
+within   logs             settings-logs     log-level-filter                          -  -
+within   devices          devices           custody-mint-host-select                  -  -
+within   devices          devices           device-rename-input                       -  -
+within   sessions         sessions          sessions-lockout-confirm-field            -  -
+within   folders          folders           folder-include-paths                      -  -
+within   folders          folders           folder-exclude-paths                      -  -
+within   folders          folders           folder-audience-select                    -  -
+within   folders          folders           folder-website-toggle                     -  -
+within   folders          folders           folder-webdav-toggle                      -  -
+within   folders          folders           folder-paywall-tier-select                -  -
+within   folders          folders           wizard-name-input                         -  -
+within   folders          folders           wizard-audience-select                    -  -
+within   folders          folders           wizard-device-check                       -  -
+within   folders          folders           wizard-device-originates                  -  -
+within   folders          folders           wizard-device-accepts                     -  -
+within   folders          folders           wizard-device-applies-deletes             -  -
+within   folders          folders           folder-conflict-policy-select             -  -
+within   folders          folders           folder-place-originates                   -  -
+within   folders          folders           folder-place-accepts                      -  -
+within   folders          folders           folder-place-applies-deletes              -  -
+within   folders          folders           folder-destination-attach-select          -  -
+within   folders          folders           folder-nest-snapshots-select              -  -
+within   folders          folders           folder-nest-quiet-input                   -  -
+within   folders          folders           folder-nest-retention-snapshots           -  -
+within   folders          folders           folder-nest-retention-days                -  -
+within   folders          folders           folder-version-retention-count            -  -
+within   folders          folders           folder-version-retention-days             -  -
+within   folders          folders           folder-nest-residency-select              -  -
+within   folders          folders           folder-exclusive-editing-toggle           -  -
+within   folders          folders           folder-member-role-select                 -  -
+within   folders          folders           folder-follow-name-input                  -  -
+within   folders          folders           folder-share-role-select                  -  -
+within   folders          folders           folder-member-cap-input                   -  -
+within   folders          folders           folder-location-path-input                -  -
+within   folders          folders           folder-location-mode-toggle               -  -
+within   folders          folders           folder-on-demand-toggle                   -  -
+within   atproto          atproto           atproto-depth-off                         -  -
+within   atproto          atproto           atproto-depth-linked                      -  -
+within   atproto          atproto           atproto-depth-hosted-visible              -  -
+within   atproto          atproto           atproto-depth-hosted-full                 -  -
+within   atproto          atproto           atproto-history-backfill                  -  -
+within   atproto          atproto           atproto-did-method-plc                    -  -
+within   atproto          atproto           atproto-did-method-web                    -  -
+within   atproto          atproto           atproto-delete-tombstone                  -  -
+within   atproto          atproto           atproto-app-credential-dm-access          -  -
+within   nests            nests             nests-add-input                           -  -
+within   nests            nests             nests-custody-restore-input               -  -
+within   muted-words      muted-words       muted-word-input                          -  -
+within   connected-apps   connected-apps    connected-apps-connect-code               -  -
+within   mail-aliases     mail-aliases      mail-aliases-add-sheet-kind-picker        -  -
+within   mail-aliases     mail-aliases      mail-aliases-add-sheet-pattern-input      -  -
+within   mail-aliases     mail-aliases      mail-aliases-add-sheet-label-input        -  -
+within   mail-aliases     mail-aliases      mail-aliases-add-sheet-spam-threshold-input  -  -
+within   mail-aliases     mail-aliases      mail-aliases-add-sheet-rate-per-hour-input   -  -
+within   mail-aliases     mail-aliases      mail-aliases-add-sheet-ttl-input          -  -
+within   mail-aliases     mail-aliases      mail-aliases-add-sheet-uses-input         -  -
+within   mail-export      mail-export       mail-export-format-picker                 -  -
+within   mail-export      mail-export       mail-export-scope-mailboxes               -  -
+within   mail-export      mail-export       mail-export-scope-mailbox-item            -  -
+within   mail-export      mail-export       mail-export-scope-date-from               -  -
+within   mail-export      mail-export       mail-export-scope-date-to                 -  -
+within   mail-export      mail-export       mail-export-scope-strip-headers-toggle    -  -
+within   mail-import      mail-import       mail-import-source-picker                 -  -
+within   mail-import      mail-import       mail-import-source-app-password           -  -
+within   mail-import      mail-import       mail-import-source-host                   -  -
+within   mail-import      mail-import       mail-import-source-port                   -  -
+within   mail-import      mail-import       mail-import-source-tls-mode               -  -
+within   mail-import      mail-import       mail-import-source-username               -  -
+within   mail-import      mail-import       mail-import-source-password               -  -
+within   mail-import      mail-import       mail-import-scope-mailboxes               -  -
+within   mail-import      mail-import       mail-import-scope-mailbox-item            -  -
+within   mail-import      mail-import       mail-import-scope-date-from               -  -
+within   mail-import      mail-import       mail-import-scope-max-size                -  -
+within   mail-import      mail-import       mail-import-scope-import-duplicates-toggle   -  -
+within   archive-import   archive-import    archive-import-source-picker              -  -
+within   archive-import   archive-import    archive-import-archive-path               -  -
+within   archive-import   archive-import    archive-import-scope-category-item        -  -
+within   archive-import   archive-import    archive-import-scope-audience-mode        -  -
+within   archive-import   archive-import    archive-import-scope-date-from            -  -
+within   archive-import   archive-import    archive-import-scope-date-to              -  -
+within   mail-lists       mail-lists        mail-lists-add-sheet-name-input           -  -
+within   mail-lists       mail-lists        mail-lists-add-sheet-local-part-input     -  -
+within   mail-lists       mail-lists        mail-lists-add-sheet-domain-picker        -  -
+within   mail-lists       mail-lists        mail-lists-add-sheet-description-input    -  -
+within   mail-lists       mail-lists        mail-lists-add-sheet-list-help-url-input  -  -
+within   mail-lists       mail-lists        mail-lists-add-sheet-list-archive-url-input  -  -
+within   mail-lists       mail-lists        mail-lists-add-sheet-per-send-cap-input   -  -
+within   mail-list-members  mail-list-members  mail-list-members-add-sheet-address-input  -  -
+within   mail-list-members  mail-list-members  mail-list-members-import-sheet-input       -  -
+within   personalization  personalization   personalization-trained-factor-name-input  -  -
+within   account          settings          account-activate-reauth-cancel-button         -                                               -
+within   account          settings          account-activate-reauth-confirm-button        -                                               -
+within   account          settings          account-open-new-instance-button              -                                               -
+within   account          settings          account-remove-button                         -                                               -
+within   account          settings          account-switcher-button                       -                                               -
+within   account          settings          change-handle                                 -                                               -
+within   account          settings          credential-store-passkey-remove-button        -                                               -
+within   account          settings          credential-store-rekey-cancel-button          -                                               -
+within   account          settings          credential-store-rekey-submit-button          -                                               -
+within   account          settings          feature-limits-own-edit-button                -                                               -
+within   account          settings          feature-policy-editor-cancel-button           -                                               -
+within   account          settings          feature-policy-editor-remove-button           -                                               -
+within   account          settings          feature-policy-editor-save-button             -                                               -
+within   account          settings          identity-stolen-button                        -                                               -
+within   account          settings          pending-action-cancel-button                  -                                               -
+within   account          settings          push-notifications-open-settings-button       -                                               -
+within   account          settings          recovery-kit-escrow-reseal-button             -                                               -
+within   account          settings          recovery-kit-let-go-button                    -                                               -
+within   account          settings          recovery-kit-lost-button                      -                                               -
+within   account          settings          recovery-kit-replace-button                   -                                               -
+within   account          settings          recovery-kit-secret-copy-btn                  -                                               -
+within   account          settings          recovery-kit-sweep-retry-button               -                                               -
+within   account          settings          recovery-pending-veto-button                  -                                               -
+within   account          settings          sign-out-cancel-button                        -                                               -
+within   account          settings          sign-out-confirm-button                       -                                               -
+within   atproto          atproto           atproto-app-credential-reveal                 -                                               -
+within   atproto          atproto           atproto-app-credential-revoke                 -                                               -
+within   atproto          atproto           atproto-contest                               -                                               -
+within   atproto          atproto           atproto-contest-cancel                        -                                               -
+within   atproto          atproto           atproto-contest-confirm                       -                                               -
+within   atproto          atproto           atproto-delegation-revoke                     -                                               -
+within   atproto          atproto           atproto-delete-cancel                         -                                               -
+within   atproto          atproto           atproto-delete-confirm                        -                                               -
+within   atproto          atproto           atproto-depth-cancel                          -                                               -
+within   atproto          atproto           atproto-depth-confirm                         -                                               -
+within   atproto          atproto           bridge-action-button                          -                                               -
+within   atproto          atproto           bridge-follow-id-input                        -                                               -
+within   atproto          atproto           bridge-follow-petname-input                   -                                               -
+within   atproto          atproto           bridge-follow-remove                          -                                               -
+within   atproto          atproto           bridge-follow-request-approve                 -                                               -
+within   atproto          atproto           bridge-follow-request-refuse                  -                                               -
+within   atproto          atproto           bridge-link-field-bunker_url                  -                                               -
+within   atproto          atproto           bridge-link-field-handle                      -                                               -
+within   atproto          atproto           bridge-link-field-nsec                        -                                               -
+within   encryption       settings          encryption-keypackage-refresh-button          -                                               -
+within   labeler-catalog  labeler-catalog   labeler-catalog-item-inspect-button           -                                               -
+within   labeler-catalog  labeler-catalog   labeler-catalog-item-subscribe-button         -                                               -
+within   labeler-catalog  labeler-catalog   labeler-catalog-item-unsubscribe-button       -                                               -
+within   logs             settings-logs     log-clear-button                              -                                               -
+within   logs             settings-logs     log-copy-button                               -                                               -
+within   mail-aliases     mail-aliases      mail-aliases-list-item-disabled-toggle        -                                               -
+within   mail-aliases     mail-aliases      mail-aliases-list-item-edit-button            -                                               -
+within   mail-aliases     mail-aliases      mail-aliases-list-item-extend-button          -                                               -
+within   mail-aliases     mail-aliases      mail-aliases-list-item-overflow-menu          -                                               -
+within   mail-aliases     mail-aliases      mail-aliases-list-item-revoke-button          -                                               -
+within   mail-aliases     mail-aliases      mail-aliases-list-item-show-audit             -                                               -
+within   mail-export      mail-export       mail-export-cancel-button                     -                                               -
+within   mail-export      mail-export       mail-export-discard-button                    -                                               -
+within   mail-export      mail-export       mail-export-download-button                   -                                               -
+within   mail-export      mail-export       mail-export-pause-button                      -                                               -
+within   mail-export      mail-export       mail-export-resume-button                     -                                               -
+within   mail-export      mail-export       wizard-back-button                            -                                               -
+within   mail-export      mail-export       wizard-next-button                            -                                               -
+within   mail-import      mail-import       mail-import-cancel-button                     -                                               -
+within   mail-import      mail-import       mail-import-connect-button                    -                                               -
+within   mail-import      mail-import       mail-import-dismiss-button                    -                                               -
+within   mail-import      mail-import       mail-import-pause-button                      -                                               -
+within   mail-import      mail-import       mail-import-quota-skip-rest-button            -                                               -
+within   mail-import      mail-import       mail-import-restart-button                    -                                               -
+within   mail-import      mail-import       mail-import-resume-button                     -                                               -
+within   mail-import      mail-import       mail-import-review-skipped-button             -                                               -
+within   mail-import      mail-import       mail-import-source-forget-button              -                                               -
+within   mail-import      mail-import       mail-import-source-oauth-button               -                                               -
+within   mail-import      mail-import       mail-import-view-imported-button              -                                               -
+within   mail-import      mail-import       wizard-back-button                            -                                               -
+within   mail-import      mail-import       wizard-next-button                            -                                               -
+within   mail-list-members mail-list-members mail-list-members-import-button               -                                               -
+within   mail-list-members mail-list-members mail-list-members-list-item-resubscribe-button -                                               -
+within   mail-list-members mail-list-members mail-list-members-list-item-unsubscribe-button -                                               -
+within   mail-lists       mail-lists        mail-lists-list-item-delete-button            -                                               -
+within   mail-lists       mail-lists        mail-lists-list-item-edit-button              -                                               -
+within   mail-lists       mail-lists        mail-lists-list-item-members-button           -                                               -
+within   mail-settings    mail-settings     mail-settings-disable-confirm-button          -                                               -
+within   mail-settings    mail-settings     mail-settings-pending-rotation-resume-button  -                                               -
+within   mail-spam        mail-spam         mail-spam-training-history-list-item-undo-button -                                               -
+within   member-review    settings          member-review-defer-button                    -                                               -
+within   member-review    settings          member-review-keep-button                     -                                               -
+within   member-review    settings          member-review-remove-button                   -                                               -
+within   muted-words      muted-words       muted-word-level-select                       -                                               -
+within   muted-words      muted-words       muted-word-remove-button                      -                                               -
+within   personalization  personalization   labeler-catalog-item-inspect-button           -                                               -
+within   personalization  personalization   labeler-catalog-item-subscribe-button         -                                               -
+within   personalization  personalization   labeler-catalog-item-unsubscribe-button       -                                               -
+within   personalization  personalization   personalization-feeds-link                    -                                               -
+within   personalization  personalization   personalization-muted-words-link              -                                               -
+within   personalization  personalization   personalization-trained-factor-delete-button  -                                               -
+within   personalization  personalization   personalization-trained-factor-engagement-toggle -                                               -
+within   personalization  personalization   personalization-trained-factor-publish-button -                                               -
+within   personalization  personalization   personalization-trained-factor-publish-exemplar-checkbox -                                               -
+within   personalization  personalization   personalization-trained-factor-publish-ngram-checkbox -                                               -
+within   personalization  personalization   personalization-trained-factor-rename-button  -                                               -
+within   privacy          settings          create-filter                                 -                                               -
+within   privacy          settings          filter-action-select                          -                                               -
+within   privacy          settings          filter-add-label                              -                                               -
+within   privacy          settings          filter-auto-reply-body                        -                                               -
+within   privacy          settings          filter-auto-reply-interval-hours              -                                               -
+within   privacy          settings          filter-auto-reply-subject                     -                                               -
+within   privacy          settings          filter-continue-toggle                        -                                               -
+within   privacy          settings          filter-delete                                 -                                               -
+within   privacy          settings          filter-edit                                   -                                               -
+within   privacy          settings          filter-file-into-mailbox                      -                                               -
+within   privacy          settings          filter-forward-address                        -                                               -
+within   privacy          settings          filter-keep-local-copy                        -                                               -
+within   privacy          settings          filter-name-input                             -                                               -
+within   privacy          settings          filter-priority-input                         -                                               -
+within   privacy          settings          filter-review-keep-button                     -                                               -
+within   privacy          settings          filter-rule-header-value                      -                                               -
+within   privacy          settings          filter-rule-spam-score                        -                                               -
+within   privacy          settings          filter-rule-type                              -                                               -
+within   privacy          settings          filter-rule-value                             -                                               -
+within   privacy          settings          inbox-mode-allow_knock                        -                                               -
+within   privacy          settings          inbox-mode-closed                             -                                               -
+within   privacy          settings          inbox-mode-contacts_only                      -                                               -
+within   privacy          settings          save-filter                                   -                                               -
+within   privacy          settings          save-spam-prefs                               -                                               -
+within   status           settings          account-actor-id-copy-btn                     -                                               -
+within   status           settings          unsent-change-discard-button                  -                                               -
+within   status           settings          unsent-change-discard-confirm-button          -                                               -
+within   status           settings          unsent-change-retry-button                    -                                               -
+within   subscription-settings subscription-settings subscription-mine-unsubscribe-button          -                                               -
+within   task-delegation  task-delegation   task-delegation-assignment-picker             -                                               -
+within   web              web-settings      web-published-post-copy-link-button           -                                               -
+within   web              web-settings      web-published-post-copy-paywall-link-button   -                                               -
+within   web              web-settings      web-published-post-unpublish-button           -                                               -

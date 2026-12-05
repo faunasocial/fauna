@@ -3,6 +3,16 @@ import FaunaKit
 
 struct MacFeedListView: View {
     let vm: FeedVM
+    /// Run when the person picks a feed (Trending, Local or one of theirs) —
+    /// in a compact window the page pushes the chosen feed's posts over this
+    /// list (`FeedSplitView`).
+    var onPick: () -> Void = {}
+
+    /// Pick a feed: tell the page, then run the selection.
+    private func pick(_ select: @escaping @MainActor () async -> Void) {
+        onPick()
+        Task { await select() }
+    }
 
     @State private var showBridgeSubscribe = false
     @State private var bridgeName = "bluesky"
@@ -47,7 +57,7 @@ struct MacFeedListView: View {
                     // (shared-Rust-enforced: `FeedManager::select_feed` clears it,
                     // `select_trending_feed` sets it and clears `selectedFeedId`).
                     Button {
-                        Task { await vm.selectTrendingFeed() }
+                        pick { await vm.selectTrendingFeed() }
                     } label: {
                         HStack {
                             Text(L.feed.list.trending)
@@ -59,14 +69,18 @@ struct MacFeedListView: View {
                     .accessibilityIdentifier(Ids.feedTrendingItem)
                     .automationActivate(
                         Ids.feedTrendingItem,
-                        value: { vm.trendingSelected ? "on" : "off" }
-                    ) { Task { await vm.selectTrendingFeed() } }
+                        value: { vm.trendingSelected ? "on" : "off" },
+                        // `state` names the one-of-N choice in force, as tui's
+                        // radio does, so a re-chosen current feed reads as the
+                        // current choice (`e2e-systematic-ui-walks.md`, layer (c)).
+                        attributes: { ["state": vm.trendingSelected ? "on" : "off"] }
+                    ) { pick { await vm.selectTrendingFeed() } }
 
                     // Built-in Local entry (feed.md § Layout & flow, region 1) —
                     // directly below Trending, above the user's own feeds; the
                     // way back to Local from a custom or Trending feed.
                     Button {
-                        Task { await vm.selectLocalFeed() }
+                        pick { await vm.selectLocalFeed() }
                     } label: {
                         HStack {
                             Text(L.feed.list.local)
@@ -78,13 +92,14 @@ struct MacFeedListView: View {
                     .accessibilityIdentifier(Ids.feedLocalItem)
                     .automationActivate(
                         Ids.feedLocalItem,
-                        value: { vm.trendingSelected || vm.selectedFeedId != nil ? "off" : "on" }
-                    ) { Task { await vm.selectLocalFeed() } }
+                        value: { vm.trendingSelected || vm.selectedFeedId != nil ? "off" : "on" },
+                        attributes: { ["state": vm.trendingSelected || vm.selectedFeedId != nil ? "off" : "on"] }
+                    ) { pick { await vm.selectLocalFeed() } }
 
                     ForEach(Array(vm.feeds.enumerated()), id: \.element.feedId) { index, feed in
                         HStack {
                             Button {
-                                Task { await vm.selectFeed(feed.feedId) }
+                                pick { await vm.selectFeed(feed.feedId) }
                             } label: {
                                 HStack {
                                     Text(feed.name)
@@ -95,7 +110,7 @@ struct MacFeedListView: View {
                             .buttonStyle(.plain)
                             .accessibilityIdentifier(Ids.feedItem)
                             .automationActivate(Ids.feedItem, value: { feed.name }) {
-                                Task { await vm.selectFeed(feed.feedId) }
+                                pick { await vm.selectFeed(feed.feedId) }
                             }
                             .contextMenu {
                                 Button(L.common.delete, role: .destructive) {
@@ -214,14 +229,13 @@ struct MacFeedListView: View {
                                 Button(L.feed.list.subscribeBridge) {
                                     subscribeBridgeAction()
                                 }
-                                .disabled(bridgeFeedUri.isEmpty || bridgeFeedName.isEmpty)
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
                                 .accessibilityIdentifier(Ids.bridgeFormSubscribeButton)
-                                .automationActivate(
-                                    Ids.bridgeFormSubscribeButton,
-                                    isEnabled: { !(bridgeFeedUri.isEmpty || bridgeFeedName.isEmpty) }
-                                ) { subscribeBridgeAction() }
+                                .automationActivate(Ids.bridgeFormSubscribeButton) {
+                                    subscribeBridgeAction()
+                                }
+                                .faunaPossible(bridgeSubscribePossibility)
                                 Button(L.common.cancel) {
                                     showBridgeSubscribe = false
                                 }
@@ -231,6 +245,7 @@ struct MacFeedListView: View {
                                     showBridgeSubscribe = false
                                 }
                             }
+                            FaunaPossibilityReason(bridgeSubscribePossibility)
                         }
                         .padding(.vertical, 4)
                     }
@@ -275,12 +290,25 @@ struct MacFeedListView: View {
 
     /// The bridge-subscribe button's action, factored out so the automation
     /// sibling drives the exact same code path the Button does.
+    ///
+    /// `FeedVM.subscribeBridge` asks the shared predicate again; the form
+    /// clears and closes only once the subscription is saved — a refusal or a
+    /// failure keeps what was typed (`ui/README.md` § Offer only what is
+    /// possible, rule 7).
     private func subscribeBridgeAction() {
         Task {
-            await vm.subscribeBridge(bridge: bridgeName, feedUri: bridgeFeedUri, name: bridgeFeedName)
+            guard await vm.subscribeBridge(
+                bridge: bridgeName, feedUri: bridgeFeedUri, name: bridgeFeedName) else { return }
             bridgeFeedUri = ""
             bridgeFeedName = ""
             showBridgeSubscribe = false
         }
+    }
+
+    /// `bridge-form-subscribe-button`'s shared draft-validity answer
+    /// (`fauna_feed::forms::bridge_subscribe_possibility`): the bridge and the
+    /// feed URI; the name is optional.
+    private var bridgeSubscribePossibility: Possibility {
+        vm.bridgeSubscribePossibility(bridge: bridgeName, feedUri: bridgeFeedUri)
     }
 }

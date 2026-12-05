@@ -337,7 +337,11 @@ def _ensure_pkg_built() -> str:
             )
 
         if cache_is_fresh:
-            return existing[0]
+            # The NEWEST package: a version bump leaves the previous version's
+            # `Fauna-<old>.pkg` beside it, and the glob's order is the
+            # filesystem's — `existing[0]` graded a 0.1.6 package that predates
+            # the doc component (2026-11-22).
+            return max(existing, key=os.path.getmtime)
 
         # Cache miss (non-root) — build
         result = _build_pkg(repo)
@@ -636,6 +640,131 @@ class TestDryRun:
             ["codesign", "--verify", "--deep", "--strict", str(app)],
             capture_output=True, check=True,
         )
+
+    # --- The provisioning-profile embed (installers/macos.md § Identifier domain →
+    # *Path A*). The two build inputs carry each profile's PATH, never a choice a
+    # person makes; these pins hold the mechanism over placeholder files and the
+    # ad-hoc identity — no test launches a bundle signed with the profile-authorized
+    # entitlements (it would be killed without a real profile), and none signs with
+    # a Developer ID identity (a keychain dialog nobody answers on macOS).
+
+    _PROFILE_VARS = ("FAUNA_APP_PROVISION_PROFILE", "FAUNA_APPEX_PROVISION_PROFILE")
+    _APP_ID_KEYS = ("com.apple.application-identifier", "com.apple.developer.team-identifier")
+
+    @staticmethod
+    def _sign_copy(pkg_path, tmp_path, **profiles):
+        """Copy the staged `Fauna.app` and run `sign-app-bundle.sh` over the copy
+        with the ad-hoc identity and exactly the given profile inputs."""
+        src = Path(pkg_path).parent / "Release" / "Fauna.app"
+        assert src.is_dir(), f"the staged app bundle is missing beside the .pkg: {src}"
+        app = tmp_path / "Fauna.app"
+        subprocess.run(["ditto", str(src), str(app)], check=True)
+        env = {k: v for k, v in os.environ.items() if k not in TestDryRun._PROFILE_VARS}
+        env.update({k: str(v) for k, v in profiles.items()})
+        script = Path(_get_repo_root()) / "installer" / "macos" / "sign-app-bundle.sh"
+        result = subprocess.run(
+            [str(script), str(app), "-"], env=env, capture_output=True, text=True,
+        )
+        return app, result
+
+    @staticmethod
+    def _entitlements(path):
+        out = subprocess.run(
+            ["codesign", "-d", "--entitlements", "-", "--xml", str(path)],
+            capture_output=True, check=True,
+        ).stdout
+        start = out.find(b"<?xml")
+        return plistlib.loads(out[start:]) if start >= 0 else {}
+
+    def test_shipped_bundle_embeds_no_profile_without_the_inputs(self, pkg_path):
+        """Unset, the inputs embed nothing: the bundle this fixture built (no
+        profile inputs, the `mac-app`/e2e shape) carries no
+        `embedded.provisionprofile` in the app or the File Provider appex, and the
+        app claims neither profile-authorized key."""
+        app = Path(pkg_path).parent / "Release" / "Fauna.app"
+        appex = app / "Contents" / "PlugIns" / "Fauna-FileProvider.appex"
+        for bundle in (app, appex):
+            assert not (bundle / "Contents" / "embedded.provisionprofile").exists(), bundle
+        ents = self._entitlements(app)
+        for key in self._APP_ID_KEYS:
+            assert key not in ents, (key, ents)
+
+    def test_profiles_embed_before_the_seal_and_ad_hoc_claims_no_app_id(
+        self, pkg_path, tmp_path,
+    ):
+        """Set, each profile lands byte-equal at its bundle's
+        `Contents/embedded.provisionprofile` BEFORE that bundle is sealed — the
+        strict deep verify fails on a file added after the appex's own signature —
+        and the ad-hoc signature still claims neither the App ID nor the team: a
+        profile-less (here: placeholder-profiled, ad-hoc) process carrying them is
+        killed at launch, so only a Developer ID build adds them."""
+        app_profile = tmp_path / "app-placeholder.provisionprofile"
+        appex_profile = tmp_path / "appex-placeholder.provisionprofile"
+        app_profile.write_bytes(b"placeholder app profile -row-7226-\n")
+        appex_profile.write_bytes(b"placeholder File Provider profile -row-7226-\n")
+        signed = tmp_path / "signed"
+        signed.mkdir()
+        app, result = self._sign_copy(
+            pkg_path, signed,
+            FAUNA_APP_PROVISION_PROFILE=app_profile,
+            FAUNA_APPEX_PROVISION_PROFILE=appex_profile,
+        )
+        assert result.returncode == 0, result.stderr
+        appex = app / "Contents" / "PlugIns" / "Fauna-FileProvider.appex"
+        assert (app / "Contents" / "embedded.provisionprofile").read_bytes() == \
+            app_profile.read_bytes()
+        assert (appex / "Contents" / "embedded.provisionprofile").read_bytes() == \
+            appex_profile.read_bytes()
+        # Only the File Provider appex is profiled: the others embed nothing.
+        for other in ("Fauna-FileProviderUI.appex", "Fauna-Widget.appex"):
+            assert not (app / "Contents" / "PlugIns" / other / "Contents"
+                        / "embedded.provisionprofile").exists(), other
+        verify = subprocess.run(
+            ["codesign", "--verify", "--deep", "--strict", str(app)],
+            capture_output=True, text=True,
+        )
+        assert verify.returncode == 0, verify.stderr
+        ents = self._entitlements(app)
+        for key in self._APP_ID_KEYS:
+            assert key not in ents, (key, ents)
+        assert ents.get("com.apple.security.application-groups") == [
+            "7457N3M72H.group.social.fauna.shared",
+        ], ents
+
+    def test_one_profile_without_the_other_is_refused(self, pkg_path, tmp_path):
+        """One input without the other is refused with a message naming both, and
+        nothing is embedded."""
+        profile = tmp_path / "only.provisionprofile"
+        profile.write_bytes(b"placeholder -row-7226-\n")
+        for var in self._PROFILE_VARS:
+            work = tmp_path / var
+            work.mkdir()
+            app, result = self._sign_copy(pkg_path, work, **{var: profile})
+            assert result.returncode != 0, (var, result.stdout)
+            for name in self._PROFILE_VARS:
+                assert name in result.stderr, (var, result.stderr)
+            assert not (app / "Contents" / "embedded.provisionprofile").exists()
+            assert not (app / "Contents" / "PlugIns" / "Fauna-FileProvider.appex"
+                        / "Contents" / "embedded.provisionprofile").exists()
+
+    def test_signed_app_entitlements_add_the_app_id_and_team(self, tmp_path):
+        """The profiled Developer ID signature's entitlements are the app's own
+        file plus exactly the App ID and team the profile authorizes (the
+        2026-10-30 entitlement change) — pinned here through the helper
+        `sign-app-bundle.sh` calls, with no Developer ID signature."""
+        repo = Path(_get_repo_root())
+        base = repo / "apps" / "fauna-apple" / "Fauna-macOS" / "Fauna-macOS.entitlements"
+        out = tmp_path / "signed.entitlements"
+        subprocess.run(
+            ["bash", str(repo / "installer" / "macos" / "signed-app-entitlements.sh"),
+             str(base), str(out)],
+            check=True, capture_output=True,
+        )
+        base_ents = plistlib.loads(base.read_bytes())
+        ents = plistlib.loads(out.read_bytes())
+        assert ents["com.apple.application-identifier"] == "7457N3M72H.social.fauna.fauna"
+        assert ents["com.apple.developer.team-identifier"] == "7457N3M72H"
+        assert {k: v for k, v in ents.items() if k not in self._APP_ID_KEYS} == base_ents
 
     def test_distribution_xml_structure(self, pkg_path, tmp_path):
         """Distribution XML has correct structure and no unresolved placeholders."""

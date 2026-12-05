@@ -1,0 +1,6 @@
+# Settings search index — the `p2p-share` registry member's lines, in index.txt's
+# format (its header documents the columns). Compiled in only under this
+# crate's `p2p-share` feature, so a build that excises the member ships none of
+# these ids (dynamic-features.md § Which element IDs belong to a gated feature).
+
+within   folders          folders           offline-share-peer-code-input             -  -

@@ -120,7 +120,17 @@ pub trait FolderGroupCrypto {
     /// [`CreatedGroup`] the share orchestration threads into `fauna.folders.share`
     /// (the raw group id), `bind_set` (the derived ChannelId), and the per-member
     /// `welcome.deliver` (the serialized Welcome).
+    ///
+    /// The created group is held out of the folder poll until
+    /// [`Self::mark_group_bound`]: the nest registers whoever reads an
+    /// unclaimed channel onto its roster, and a populated roster refuses the
+    /// first binder's claim (`already_claimed`).
     fn create_group(&self, member_key_packages: &[Vec<u8>]) -> Result<CreatedGroup, Self::Error>;
+
+    /// The nest has claimed `channel_id` for this set (`fauna.folders.share`
+    /// answered): release the hold [`Self::create_group`] put on the folder
+    /// poll. Idempotent; the default is a no-op for a seam with no poll.
+    fn mark_group_bound(&self, _channel_id: &[u8; 32]) {}
 
     /// Whether this client's engine currently **holds** the set's MLS group
     /// (`channel_id` = the derived ChannelId custody stores). The share flow's
@@ -636,8 +646,8 @@ type AuthorResult<T, R, G> =
 /// Error from the composed per-set WebDAV serve toggle
 /// ([`FoldersAuthor::serve_set`] — the `folder-webdav-toggle` production
 /// caller). Distinguishes the two legs so a client can react to each: a
-/// `Provision(NoMsek)` in particular means the actor has no mail credential yet,
-/// so the UI keeps the toggle disabled with a "set up mail first" hint rather
+/// `Provision(NoMsek)` in particular means the actor's mail key is not minted yet,
+/// so the UI keeps the toggle disabled "still loading" rather
 /// than surfacing a raw failure (webdav-server.md § Independent enablement).
 #[cfg(feature = "mls")]
 #[derive(Debug)]
@@ -3772,6 +3782,9 @@ where
                          (replica restoring); retry the share after restore"
                     )));
                 }
+                // The nest reports this set bound to this group, so a hold left
+                // by a first share whose reply never arrived is lifted here.
+                self.group.mark_group_bound(&channel_id);
                 self.share_set_add(
                     convs,
                     name,
@@ -3859,6 +3872,9 @@ where
                 nest: reply.channel_id,
             });
         }
+        // The claim landed: the folder poll may read the channel now (its
+        // read can no longer seat anyone on an unclaimed roster).
+        self.group.mark_group_bound(&created.channel_id);
 
         // 4. Genesis content key + envelope publish (custody-first, idempotent).
         self.bind_set(name, created.channel_id).await?;

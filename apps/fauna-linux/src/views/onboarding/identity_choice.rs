@@ -23,12 +23,13 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 16);
     content.set_margin_top(32);
     content.set_margin_bottom(32);
-    content.set_margin_start(48);
-    content.set_margin_end(48);
+    content.set_margin_start(super::widgets::PAGE_SIDE_MARGIN);
+    content.set_margin_end(super::widgets::PAGE_SIDE_MARGIN);
     content.set_halign(gtk::Align::Center);
 
     let title = gtk::Label::new(Some(strings::TITLE));
     title.add_css_class("title-1");
+    super::widgets::wrap_label(&title);
     title.add_css_class("fauna-accent");
     content.append(&title);
 
@@ -39,6 +40,7 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     content.append(&subtitle);
 
     let create_btn = gtk::Button::with_label(strings::CREATE_NEW);
+    super::widgets::wrap_button_label(&create_btn);
     create_btn.add_css_class("suggested-action");
     create_btn.add_css_class("pill");
     create_btn.set_hexpand(true);
@@ -52,6 +54,7 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     content.append(&create_btn);
 
     let import_btn = gtk::Button::with_label(strings::IMPORT_EXISTING);
+    super::widgets::wrap_button_label(&import_btn);
     import_btn.add_css_class("pill");
     import_btn.set_hexpand(true);
     crate::testid::set_test_id(&import_btn, ids::IMPORT_IDENTITY_BUTTON);
@@ -66,6 +69,7 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     // The phrase-only IDENTITY restore (`onboarding.md` § 1 Identity) —
     // distinct from the lost-box NEST recovery below it.
     let restore_btn = gtk::Button::with_label(strings::RESTORE_FROM_RECOVERY_KIT);
+    super::widgets::wrap_button_label(&restore_btn);
     restore_btn.add_css_class("pill");
     restore_btn.set_hexpand(true);
     crate::testid::set_test_id(&restore_btn, ids::RESTORE_FROM_RECOVERY_KIT_BUTTON);
@@ -82,6 +86,7 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     // loaded to open the account's deployment-seed custody map), then lands on
     // nest_recovery.
     let recover_btn = gtk::Button::with_label(strings::RECOVER_LOST_BOX);
+    super::widgets::wrap_button_label(&recover_btn);
     recover_btn.add_css_class("flat");
     recover_btn.set_hexpand(true);
     crate::testid::set_test_id(&recover_btn, ids::RECOVER_LOST_BOX_BUTTON);
@@ -97,6 +102,7 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     // from a device the owner will not sign in on, and persists nothing
     // (`ui/sessions.md` § The signed-out door). The label says so.
     let lockout_btn = gtk::Button::with_label(strings::EMERGENCY_LOCKOUT_ENTRY);
+    super::widgets::wrap_button_label(&lockout_btn);
     lockout_btn.add_css_class("flat");
     lockout_btn.set_hexpand(true);
     crate::testid::set_test_id(&lockout_btn, ids::EMERGENCY_LOCKOUT_ENTRY_BUTTON);
@@ -146,6 +152,7 @@ fn build_residue_view(content: &gtk::Box) -> Rc<dyn Fn()> {
     residue.append(&message);
 
     let retry = gtk::Button::with_label(fauna_i18n::strings::settings::SIGN_OUT_RESIDUE_RETRY);
+    super::widgets::wrap_button_label(&retry);
     retry.add_css_class("pill");
     retry.set_halign(gtk::Align::Center);
     crate::testid::set_test_id(&retry, ids::SIGN_OUT_RESIDUE_RETRY_BUTTON);

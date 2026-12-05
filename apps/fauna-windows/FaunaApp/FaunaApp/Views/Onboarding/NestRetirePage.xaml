@@ -73,6 +73,11 @@
                             <ProgressRing x:Name="ListingRing" IsActive="False"
                                           Visibility="Collapsed" Width="20" Height="20" />
                         </StackPanel>
+                        <!-- The blocked answer's reason (verify_possibility), within
+                             eyeshot of the button; painted with it by ApplyPossibility. -->
+                        <TextBlock x:Name="VerifyReasonText"
+                                   FontSize="11" Opacity="0.7" TextWrapping="Wrap"
+                                   Visibility="Collapsed" />
                     </StackPanel>
                 </StackPanel>
 

@@ -219,19 +219,20 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
           persist-credentials: false
-          ref: ${{ inputs.commit || github.sha }}
+          ref: ${{ inputs.attempt != '' && github.sha || inputs.commit || github.sha }}
           fetch-depth: 0
 
       # ...and one the dispatched branch carries, so a dispatch can never build
       # a commit that is not on it. Every later job needs this one, so the guard
       # holds for the whole run.
       - name: Check the commit input is on the dispatched branch
-        if: ${{ inputs.commit != '' }}
+        if: ${{ inputs.commit != '' && inputs.attempt == '' }}
         env:
           COMMIT: ${{ inputs.commit }}
         run: |
           git merge-base --is-ancestor "$COMMIT" "$GITHUB_SHA" \
             || { echo "::error::commit $COMMIT is not on the dispatched branch ($GITHUB_SHA)"; exit 1; }
+
 
       # The upgrade smoke decides its window through a Python helper run under uv.
       - name: Install uv
@@ -527,6 +528,19 @@ jobs:
           ./scripts/image-upgrade-smoke.sh "$IMAGE:$ARCH_TAG" \
             --expect-commit ${{ inputs.commit || github.sha }} "${previous[@]}"
 
+      # The private repository's pin advances at every merged candidate, so the
+      # step above reads a second candidate of a version upgrading only from the
+      # first; the hop from the released build is read here, from the public
+      # :latest (resolved to its digest by the script; absent or refused to an
+      # anonymous caller is a printed skip). False on the public repository,
+      # whose first step already reads :latest (image-pipeline.md § Image tags &
+      # channels, *What moves :dev without a session's initiative*, part 6).
+      - name: Upgrade smoke — the candidate boots healthy on the released :latest's /data
+        if: matrix.arch == 'amd64' && github.event.repository.private
+        run: |
+          ./scripts/image-upgrade-smoke.sh "$IMAGE:$ARCH_TAG" \
+            --expect-commit ${{ inputs.commit || github.sha }} --previous-image "$IMAGE:latest"
+
       # A version may be staged on :test several times before its public tag,
       # and a Test box applies each candidate, so the same hop runs from every
       # earlier candidate of THIS version that reached :test — read off this
@@ -683,8 +697,9 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
           persist-credentials: false
-          ref: ${{ inputs.commit || github.sha }}
+          ref: ${{ inputs.attempt != '' && github.sha || inputs.commit || github.sha }}
           fetch-depth: ${{ env.RUNNER_LEG == 'hosted' && 1 || 0 }}
+
 
       # The mirror step reads the vetted table through `uv run`.
       - name: Install uv
@@ -803,8 +818,9 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
           persist-credentials: false
-          ref: ${{ inputs.commit || github.sha }}
+          ref: ${{ inputs.attempt != '' && github.sha || inputs.commit || github.sha }}
           fetch-depth: ${{ env.RUNNER_LEG == 'hosted' && 1 || 0 }}
+
 
       # The scanner probe and the admission run under uv.
       - name: Install uv
@@ -889,7 +905,9 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
           persist-credentials: false
-          ref: ${{ inputs.commit || github.sha }}
+          ref: ${{ inputs.attempt != '' && github.sha || inputs.commit || github.sha }}
+          fetch-depth: ${{ inputs.attempt == '' && 1 || 0 }}
+
 
       - name: Install uv
         run: |

@@ -675,6 +675,9 @@ async fn adopt_minted(
         if let Some(refused) = replaces_refused {
             state.capability.note_refused_replaced(refused);
         }
+        // And whatever it replaced, an app's push of an OLDER bearer never
+        // displaces this one (`pipe_server::handle_refresh_bearer`).
+        state.capability.note_self_minted(&cap.bearer.token);
         if let Some(store) = &state.credentials {
             crate::credentials::persist_capability(store, cap);
         }
@@ -1243,6 +1246,63 @@ mod tests {
             state.capability.read().await.as_ref().unwrap().bearer.token,
             "app-fresh"
         );
+    }
+
+    /// A pushed bearer never replaces a NEWER one the loop minted itself,
+    /// whatever the loop's mint replaced. The 0.1.7 reading: the report named
+    /// the bearer from before a nest restart, the app pushed its post-restart
+    /// one while the mint was in flight, and the loop's newer mint was then
+    /// overwritten by the app's next 30 s push of that older bearer — one the
+    /// "refused and replaced" record never named. Expiries compare on this
+    /// machine's clock: both are anchored at receipt.
+    #[tokio::test]
+    async fn a_pushed_bearer_never_replaces_a_newer_one_the_loop_minted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = state_over(dir.path(), None);
+        *state.capability.write().await = Some(provisioned_capability());
+        let key = slot_key(&state).await;
+        // The report named "tok"; the loop's mint lands over whatever the slot
+        // holds by then.
+        adopt_minted(&state, &key, "renewed".into(), 2_000_000_100, Some("tok")).await;
+
+        let push = |token: &str, expires_at: u64| {
+            fauna_ipc::sync::RequestMethod::RefreshBearer(fauna_ipc::sync::BearerToken::new(
+                token.into(),
+                expires_at,
+            ))
+        };
+        let slot_token = |state: &Arc<SyncServiceState>| {
+            let state = Arc::clone(state);
+            async move {
+                state
+                    .capability
+                    .read()
+                    .await
+                    .as_ref()
+                    .unwrap()
+                    .bearer
+                    .token
+                    .clone()
+            }
+        };
+
+        let pushed = request(&state, push("app-older", 2_000_000_000)).await;
+        assert!(matches!(pushed, fauna_ipc::sync::ResponseResult::Ok(_)));
+        assert_eq!(
+            slot_token(&state).await,
+            "renewed",
+            "an app's bearer older than the loop's own mint never displaces it"
+        );
+
+        // The app's next bearer, newer than the loop's, lands as before — and
+        // from then on the slot is the app's: an older push follows the
+        // ordinary rule again.
+        let pushed = request(&state, push("app-newer", 2_000_000_200)).await;
+        assert!(matches!(pushed, fauna_ipc::sync::ResponseResult::Ok(_)));
+        assert_eq!(slot_token(&state).await, "app-newer");
+        let pushed = request(&state, push("app-older", 2_000_000_000)).await;
+        assert!(matches!(pushed, fauna_ipc::sync::ResponseResult::Ok(_)));
+        assert_eq!(slot_token(&state).await, "app-older");
     }
 
     /// A provision is the other handler that writes a bearer: same rule.

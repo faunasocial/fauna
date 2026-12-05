@@ -1,0 +1,8 @@
+=== dependency-exploited ===
+Fauna {version} (build {build}) fixes a security vulnerability that is being actively exploited: {advisory_ids}, in a component the app includes. This version is Fauna {base_version} with only the changes needed for that fix. We ask for an expedited review so that the people using Fauna get the fix quickly.
+
+=== dependency ===
+Fauna {version} (build {build}) fixes a security vulnerability: {advisory_ids}, in a component the app includes. This version is Fauna {base_version} with only the changes needed for that fix. We ask for an expedited review so that the people using Fauna get the fix quickly.
+
+=== own-code ===
+Fauna {version} (build {build}) fixes a security vulnerability in {component}. This version is Fauna {base_version} with only the changes needed for that fix. We ask for an expedited review so that the people using Fauna get the fix quickly.

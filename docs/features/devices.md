@@ -7,6 +7,7 @@ guide: docs/guides/identity-and-devices.md § Adding a device
 absences:
   web (outcome 27): "docs/goal/architecture/apps/sync-agent-credentials.md § Credential model"
   web (outcome 12): "docs/goal/ui/devices.md § Where logic lives"
+  web (outcomes 13, 14, 15): "docs/goal/ui/devices.md § Where logic lives"
   android (outcome 27): "docs/goal/architecture/apps/sync-agent-credentials.md § Credential model"
   ios (outcome 27): "docs/goal/architecture/apps/sync-agent-credentials.md § Credential model"
 ---
@@ -125,15 +126,18 @@ Stamped 2026-11-07 at ac836c937b.
 | 8 | app | `tests/e2e-unified/tests/test_device_removal_refusal.py::test_removing_the_device_in_hand_is_refused_and_deletes_nothing` | web (linux): passed, linux (linux): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
 | 9 | app | `tests/e2e-unified/tests/test_device_member_removal.py::test_a_device_whose_entry_was_deleted_elsewhere_is_listed_by_fingerprint_and_removed` | web (linux): passed, linux (linux): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
 | 9 | app | `tests/e2e-unified/tests/test_device_member_removal.py::test_a_device_that_misstates_its_row_is_refused_on_its_row_and_removed_by_its_card` | web (linux): passed, linux (linux): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
-| 10 | app | `tests/e2e-unified/tests/test_custody_ceremony_journey.py::test_a_device_that_holds_no_keys_is_marked_relay_only` | ios (macos): passed, tui (linux): passed |
+| 10 | app | `tests/e2e-unified/tests/test_custody_ceremony_journey.py::test_a_device_that_holds_no_keys_is_marked_relay_only` | web (linux): passed, linux (linux): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed |
 | 11 | app | `tests/e2e-unified/tests/test_custody_ceremony_journey.py::test_custody_ceremony_two_accounts` | linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
 | 11 | app | `tests/e2e-unified/tests/test_custody_ceremony_journey.py::test_a_web_owner_mints_an_offer_a_native_friend_accepts` | web (linux): passed |
 | 12 | app | `tests/e2e-unified/tests/test_custody_ceremony_journey.py::test_custody_ceremony_two_accounts` | linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
 | 12 | app | absent by design on web | — |
 | 13 | app | `tests/e2e-unified/tests/test_custody_ceremony_journey.py::test_a_declined_custody_offer_goes_away` | linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
+| 13 | app | absent by design on web | — |
 | 14 | app | `tests/e2e-unified/tests/test_custody_ceremony_journey.py::test_custody_ceremony_two_accounts` | linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
+| 14 | app | absent by design on web | — |
 | 15 | app | `tests/e2e-unified/tests/test_custody_ceremony_journey.py::test_a_removed_custody_stays_gone_when_its_owner_sends_again` — requires `custody-ceremony-resend` (test harness) (not built: web) | linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
 | 15 | app | `tests/e2e-unified/tests/test_custody_ceremony_journey.py::test_a_declined_custody_offer_stays_gone_when_its_owner_sends_again` — requires `custody-ceremony-resend` (test harness) (not built: web) | linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
+| 15 | app | absent by design on web | — |
 | 16 | nest | `tests/e2e-unified/tests/api/test_sign_in_ending_and_lockout.py::test_removing_a_device_ends_every_sign_in_it_made_for_good` | nest (linux): passed, nest (macos): passed, nest (windows): passed |
 | 17 | app | `tests/e2e-unified/tests/test_custody_ceremony_journey.py::test_a_custody_minted_on_another_device_renders_and_revokes_here` | web (linux): passed, linux (linux): passed, macos (macos): passed, ios (macos): passed, tui (linux): passed, tui (macos): passed, tui (windows): passed |
 | 18 | app | `tests/e2e-unified/tests/test_device_names.py::test_a_phone_that_syncs_no_folder_is_named_for_its_app_on_a_siblings_devices_page` | ios (macos): passed |

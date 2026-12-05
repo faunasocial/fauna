@@ -31,6 +31,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::app::{App, Zone};
+use crate::pages::Page;
 
 /// ui.yaml element IDs painted by this module (beyond the per-row
 /// `Page::tab_id` and the wizard's own), served to the automation agent by
@@ -72,6 +73,10 @@ const PANE_KEYS: &str = "←/→";
 const MOVE_KEYS: &str = "↑/↓";
 const ENTER_KEY: &str = "⏎";
 const QUIT_KEY: &str = "q";
+/// Opens the focused element's explanation outside a text input; inside one,
+/// where `?` is a character, [`EXPLAIN_INPUT_KEY`] does.
+const EXPLAIN_KEY: &str = "?";
+const EXPLAIN_INPUT_KEY: &str = "F1";
 /// Middle dot with hair spaces — the terminal convention (tig, mc), and narrow
 /// enough that the whole row still fits an 80-column terminal.
 const HINT_SEPARATOR: &str = " · ";
@@ -111,6 +116,18 @@ pub(crate) fn nav_key_hints_text(app: &App) -> String {
         hints.push(strings::next(ENTER_KEY));
     } else {
         hints.push(strings::open(ENTER_KEY));
+    }
+    // The explain key is named only while the focused element has an
+    // explanation: the footer never names a key that would do nothing here.
+    if app.focused_explanation().is_some() {
+        let key = if app.focused_input().is_some() {
+            EXPLAIN_INPUT_KEY
+        } else {
+            EXPLAIN_KEY
+        };
+        hints.push(strings::explain(key));
+    }
+    if app.focused_input().is_none() {
         hints.push(strings::quit(QUIT_KEY));
     }
     hints.join(HINT_SEPARATOR)
@@ -128,6 +145,11 @@ pub(crate) fn nav_key_hints_text(app: &App) -> String {
 /// the agent's `in-viewport` attribute and its targeted scroll-into-view read.
 pub fn register_frame(app: &App, registry: &mut crate::automation::Registry, page: &PaintedPage) {
     registry.clear();
+    // A terminal under the floor paints only its too-small line, so nothing
+    // registers: no id answers visible without pixels behind it.
+    if app.frame.too_small() {
+        return;
+    }
     registry.text(CONNECTION_STATUS_ID, connection_status_text(app.connection));
     // nav-key-hints — registered exactly where `render_shell` paints it, through
     // the same predicate, so a hint can never be registered without pixels behind
@@ -147,34 +169,36 @@ pub fn register_frame(app: &App, registry: &mut crate::automation::Registry, pag
         }
         registry.text(CRITICAL_ALERT_ID, line);
     }
-    // sync-agent-status — registered exactly where it paints: the authenticated
-    // sidebar, and only on a build that drives a local agent. version/uptime are
-    // empty unless the agent answered, and an empty text does not register, so
+    // sync-agent-status — registered exactly where it paints: the
+    // authenticated shell's status header ([`status_header_lines`]), and only
+    // on a build that drives a local agent. version/uptime are empty unless
+    // the agent answered, and an empty text does not register, so
     // "empty/absent while sync-agent-status reads 'Not running'" (ui.yaml) is
-    // literal absence rather than an empty string.
+    // literal absence rather than an empty string; nor do they register in a
+    // short compact terminal, whose folded header does not paint them.
     if let Some(status) = app
         .sync_agent
         .rendered_status()
         .filter(|_| app.authenticated())
     {
         registry.text(SYNC_AGENT_STATUS_ID, sync_agent_status_text(status.health));
-        if !status.version.is_empty() {
-            registry.text(SYNC_AGENT_STATUS_VERSION_ID, &status.version);
-        }
-        if !status.uptime.is_empty() {
-            registry.text(SYNC_AGENT_STATUS_UPTIME_ID, &status.uptime);
+        if sync_agent_subtitle_painted(app) {
+            if !status.version.is_empty() {
+                registry.text(SYNC_AGENT_STATUS_VERSION_ID, &status.version);
+            }
+            if !status.uptime.is_empty() {
+                registry.text(SYNC_AGENT_STATUS_UPTIME_ID, &status.uptime);
+            }
         }
     }
-    // supervised-indicator — registered exactly where it paints: the
-    // authenticated sidebar's status header, and only for a supervised account
-    // (`crate::family::supervised_indicator_text` answers `None` otherwise, so an
-    // ordinary account gets literal absence, not an empty string). ui.yaml types
-    // it a BUTTON that navigates to the family page, so it registers as a real
-    // `Gesture::Nav` element rather than a text line — a driver click reaches the
-    // page the same way it does on linux's header button.
-    if let Some(text) = crate::family::supervised_indicator_text(&app.family)
-        .filter(|_| app.authenticated() && !app.showing_launch_surface())
-    {
+    // supervised-indicator — registered exactly where it paints: the status
+    // header, and only for a supervised account ([`supervised_line_text`]
+    // answers `None` otherwise, so an ordinary account gets literal absence,
+    // not an empty string). ui.yaml types it a BUTTON that navigates to the
+    // family page, so it registers as a real `Gesture::Nav` element rather than
+    // a text line — a driver click reaches the page the same way it does on
+    // linux's header button.
+    if let Some(text) = supervised_line_text(app) {
         registry.element(crate::element::Element::gesture_button(
             SUPERVISED_INDICATOR_ID,
             text,
@@ -278,7 +302,36 @@ pub fn sync_agent_status_text(health: crate::sync_agent::AgentHealth) -> &'stati
 /// main loop consumes the hit regions the same way, on the next mouse event,
 /// and the painted page for everything that asks what is on screen
 /// ([`PaintedPage`]).
+/// What the frame just drawn showed at the root, for the
+/// `fauna_e2e_agent::ROOT_SURFACE_KEY` journal: the signed-in app, or the
+/// launch surface the screen is handed to (the wizard, the launch progress
+/// view, …), or `None` when the screen frame painted no title, no description
+/// line and no element — nothing a person could read. The branch is
+/// [`render`]'s own: [`App::showing_launch_surface`] decides whether the page
+/// area shows a launch surface (the append-mode wizard over a live session
+/// included), which is what [`App::page_elements`] paints.
+pub fn root_surface(app: &App, page: &PaintedPage) -> Option<&'static str> {
+    if !app.showing_launch_surface() {
+        return Some(fauna_e2e_agent::ROOT_SURFACE_APP);
+    }
+    let name = if app.wizard.retire.is_some() {
+        "nest_retire"
+    } else {
+        app.launch.root_surface_name()
+    };
+    let painted_nothing = page.elements.is_empty()
+        && app.screen_title().trim().is_empty()
+        && app.screen_description().iter().all(|l| l.trim().is_empty());
+    (!painted_nothing).then_some(name)
+}
+
 pub fn render(frame: &mut Frame, app: &App) -> DrawnFrame {
+    // Under the floor a frame would break, so it is not drawn at all: one line
+    // says so (`ui/README.md` § Navigation model → *Floors*), and nothing
+    // registers behind it ([`register_frame`]).
+    if app.frame.too_small() {
+        return render_too_small(frame);
+    }
     if app.authenticated() {
         render_shell(frame, app)
     } else {
@@ -321,6 +374,11 @@ fn control_text(element: &crate::element::Element) -> String {
         // (`mua_webdav_url()` must start with "https://", not with a prompt). A
         // label-less value paints alone — which is also what makes a grid's
         // fixed-width cell come through untouched.
+        // An activity indicator paints its frame, never its text: the text is
+        // the registry's stable read (`Element::spinner`, `crate::spinner`).
+        Role::Label if element.spinner.is_some() => {
+            crate::spinner::glyph(element.spinner.unwrap_or_default()).to_string()
+        }
         Role::Label => match element.label.as_deref() {
             Some(prompt) => format!("{}: {}", prompt, element.text),
             None => element.text.clone(),
@@ -420,6 +478,22 @@ fn element_lines_at(
     elements: &[crate::element::Element],
     focused: Option<usize>,
     width: Option<usize>,
+) -> PaintedLines {
+    element_lines_capped(elements, focused, width, None)
+}
+
+/// [`element_lines_at`] with each text input painting at most `input_cap`
+/// lines — the short rule's composer (`ui/README.md` § Navigation model →
+/// *Floors — width and height*: one line, growing to at most a third of the
+/// window's height; [`crate::layout::FrameSize::input_line_cap`]). An input
+/// whose value wraps past the cap keeps its LAST lines, where the caret sits
+/// (a tui input edits at its end), so it scrolls inside itself; its first kept
+/// line carries the gutter and the focus style. `None` caps nothing.
+fn element_lines_capped(
+    elements: &[crate::element::Element],
+    focused: Option<usize>,
+    width: Option<usize>,
+    input_cap: Option<usize>,
 ) -> PaintedLines {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut focused_line = 0;
@@ -600,12 +674,33 @@ fn element_lines_at(
         // art painted as a single unscannable strip this way). Split first, so
         // one text row is one `Line`; continuation rows keep the element's
         // indent and align under its gutter.
-        for (row_index, row) in body.split('\n').enumerate() {
-            let prefix = if row_index == 0 {
-                format!("{gutter}{indent}")
+        // Every text row of the body, wrapped at the pane, in paint order; the
+        // gutter and indent go on below, once the input cap has kept its tail.
+        let prefix = format!("{gutter}{indent}");
+        let continuation = " ".repeat(prefix.len());
+        let capacity = width.map_or(usize::MAX, |w| w.saturating_sub(prefix.len()).max(1));
+        let mut segments: Vec<String> = Vec::new();
+        for row in body.split('\n') {
+            if row.chars().count() > capacity {
+                segments.extend(crate::critical_alerts::wrapped_lines(
+                    &[row.to_string()],
+                    capacity as u16,
+                ));
             } else {
-                format!("{}{indent}", " ".repeat(gutter.len()))
-            };
+                segments.push(row.to_string());
+            }
+        }
+        let is_input = matches!(
+            element.role,
+            crate::element::Role::Input(_) | crate::element::Role::InputCommit { .. }
+        );
+        if let Some(cap) = input_cap.filter(|_| is_input) {
+            let cap = cap.max(1);
+            if segments.len() > cap {
+                segments.drain(..segments.len() - cap);
+            }
+        }
+        for (line_index, segment) in segments.iter().enumerate() {
             // The focused row reads as focused, not merely marked. The `> `
             // gutter alone loses against rows that carry their own state
             // styling — a live user reported every option looking "equally
@@ -623,30 +718,21 @@ fn element_lines_at(
             // `app.zone == Zone::Page`, so at most one pane ever has a focused
             // element to paint, and `render_screen` (the other caller) has no
             // sidebar to compete with.
-            // Row 0 only, exactly like the gutter: a focused multi-row element
+            //
+            // Line 0 only, exactly like the gutter: a focused multi-row element
             // still reads as one block instead of a wall of reverse video.
-            let row_style = if is_focused && row_index == 0 {
-                style.add_modifier(Modifier::REVERSED)
-            } else {
-                style
-            };
-            let capacity = width.map_or(usize::MAX, |w| w.saturating_sub(prefix.len()).max(1));
-            let continuation = " ".repeat(prefix.len());
-            let segments = if row.chars().count() > capacity {
-                crate::critical_alerts::wrapped_lines(&[row.to_string()], capacity as u16)
-            } else {
-                vec![row.to_string()]
-            };
-            for (segment_index, segment) in segments.iter().enumerate() {
-                let lead = if segment_index == 0 {
-                    &prefix
+            let (lead, segment_style) = if line_index == 0 {
+                let row_style = if is_focused {
+                    style.add_modifier(Modifier::REVERSED)
                 } else {
-                    &continuation
+                    style
                 };
-                let segment_style = if segment_index == 0 { row_style } else { style };
-                lines.push(Line::styled(format!("{lead}{segment}"), segment_style));
-                element_at_line.push(element_index);
-            }
+                (&prefix, row_style)
+            } else {
+                (&continuation, style)
+            };
+            lines.push(Line::styled(format!("{lead}{segment}"), segment_style));
+            element_at_line.push(element_index);
         }
     }
     // The gate. Strip control characters from every painted line, HERE and
@@ -690,6 +776,73 @@ fn page_focused_index(app: &App) -> Option<usize> {
     (app.zone == Zone::Page)
         .then(|| app.focused_index())
         .flatten()
+}
+
+/// One whole frame drawn at the app's own frame size, as the render loop
+/// draws it — the layout walk's reading (`walk.rs`'s layout invariants), so
+/// what it checks is what a terminal of that size shows.
+#[cfg(test)]
+pub(crate) fn draw_at_frame_size(app: &App) -> DrawnFrame {
+    draw_screen_at_frame_size(app).0
+}
+
+/// [`draw_at_frame_size`] plus the screen it left: one string per terminal
+/// row, as a person reads it — the reading for chrome painted straight to the
+/// frame (the status header, the bar, the footer), which no element list sees.
+#[cfg(test)]
+pub(crate) fn draw_screen_at_frame_size(app: &App) -> (DrawnFrame, Vec<String>) {
+    let (columns, rows) = (app.frame.columns, app.frame.rows);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(columns, rows))
+        .expect("a test terminal");
+    let mut drawn = None;
+    terminal
+        .draw(|frame| drawn = Some(render(frame, app)))
+        .expect("a test draw");
+    let buffer = terminal.backend().buffer();
+    let screen = (0..rows)
+        .map(|row| {
+            (0..columns)
+                .map(|col| buffer[(col, row)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    (drawn.expect("draw runs its closure once"), screen)
+}
+
+/// The global status elements the shell's status header carries — each one
+/// registered only where it paints ([`register_frame`]); the layout walk's L6
+/// reads them against the screen.
+#[cfg(test)]
+pub(crate) const STATUS_HEADER_IDS: [&str; 5] = [
+    CONNECTION_STATUS_ID,
+    SYNC_AGENT_STATUS_ID,
+    SYNC_AGENT_STATUS_VERSION_ID,
+    SYNC_AGENT_STATUS_UPTIME_ID,
+    SUPERVISED_INDICATOR_ID,
+];
+
+/// The page lines wider than the room `page` was laid out in — each one a
+/// line the pane cuts off at its right edge, i.e. text a person would have to
+/// scroll sideways to read, which no tui pane can. Empty when every line fits.
+#[cfg(test)]
+pub(crate) fn lines_wider_than_the_pane(app: &App, page: &PaintedPage) -> Vec<String> {
+    let focused = if app.authenticated() && !app.showing_launch_surface() {
+        page_focused_index(app)
+    } else {
+        app.focused_index()
+    };
+    let width = usize::from(page.width);
+    element_lines_capped(
+        &page.elements,
+        focused,
+        Some(width),
+        app.frame.input_line_cap(),
+    )
+    .lines
+    .iter()
+    .filter(|line| line.width() > width)
+    .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+    .collect()
 }
 
 /// How many lines the current page paints with the focus highlight
@@ -1047,6 +1200,12 @@ pub struct PaintedPage {
     top: usize,
     /// How many lines the band shows.
     height: usize,
+    /// Rows the pane keeps pinned above its scrolled band that are page
+    /// header, not a message: the top border carrying the title and a blank
+    /// `error-message` row. Zero in a short terminal, where the header scrolls
+    /// with the content (`ui/README.md` § Navigation model → *Floors — width
+    /// and height*) — the layout walk's reading of that rule.
+    pub pinned_header_rows: u16,
 }
 
 impl PaintedPage {
@@ -1064,6 +1223,7 @@ impl PaintedPage {
             width: 0,
             top: 0,
             height: 0,
+            pinned_header_rows: 0,
         }
     }
 
@@ -1122,6 +1282,7 @@ impl PaintedPage {
             width,
             top: offset as usize,
             height,
+            pinned_header_rows: 0,
         }
     }
 
@@ -1312,19 +1473,25 @@ fn render_screen(frame: &mut Frame, app: &App) -> DrawnFrame {
         status_area,
     );
 
-    let mut lines: Vec<Line> = app
-        .screen_description()
-        .into_iter()
-        .map(|d| Line::styled(d, Style::default().add_modifier(Modifier::DIM)))
-        .collect();
+    let short = app.frame.is_short();
+    let (block, mut lines) = page_block(short, &app.screen_title());
+    let inner = block.inner(body_area);
+    lines.extend(
+        app.screen_description()
+            .into_iter()
+            .map(|d| Line::styled(d, Style::default().add_modifier(Modifier::DIM))),
+    );
     lines.push(Line::from(""));
     let header = lines.len();
 
     let elements = app.page_elements();
-    let painted = element_lines_at(
+    // Capped at the reading width, as on every page (`render_page`).
+    let text_width = crate::layout::reading_width(inner.width);
+    let painted = element_lines_capped(
         &elements,
         app.focused_index(),
-        Some(body_area.width.saturating_sub(2) as usize),
+        Some(text_width as usize),
+        app.frame.input_line_cap(),
     );
     lines.extend(painted.lines);
 
@@ -1341,45 +1508,40 @@ fn render_screen(frame: &mut Frame, app: &App) -> DrawnFrame {
         }
     }
 
-    let height = body_area.height.saturating_sub(2) as usize; // the block's borders
+    let height = inner.height as usize;
     let offset = scroll_offset(header + painted.focused_line, lines.len(), height);
     frame.render_widget(
-        Paragraph::new(sanitized(lines)).scroll((offset, 0)).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(app.screen_title()),
-        ),
+        Paragraph::new(sanitized(lines))
+            .scroll((offset, 0))
+            .block(block),
         body_area,
     );
 
     // No wizard or launch page paints art today, so this is all but always
     // empty — but it is derived from the same offsets as every other surface
     // rather than assumed away, so the day one does, it simply works.
-    let placements = placements_of(
-        painted.art,
-        (body_area.x + 1, body_area.y + 1),
-        height,
-        offset,
-        header,
-    );
+    let placements = placements_of(painted.art, (inner.x, inner.y), height, offset, header);
     let hits = page_hit_regions(
         &painted.element_at_line,
         &painted.inline_bands,
-        (body_area.x + 1, body_area.y + 1),
-        body_area.width.saturating_sub(2),
+        (inner.x, inner.y),
+        inner.width,
         height,
         offset,
         header,
     );
-    let page = PaintedPage::measure(
+    let mut page = PaintedPage::measure(
         elements,
         &painted.element_at_line,
         &painted.inline_bands,
         &painted.text_starts,
         header,
         offset,
-        (body_area.width.saturating_sub(2), height),
+        (text_width, height),
     );
+    // The border's title row, when it is pinned (the status line above is the
+    // connection's, not the screen's header).
+    page.pinned_header_rows = inner.y - body_area.y;
     DrawnFrame {
         placements,
         hits,
@@ -1429,6 +1591,9 @@ fn render_shell(frame: &mut Frame, app: &App) -> DrawnFrame {
     // reverse. Zero-height when the footer is absent (the add-account wizard
     // over a live session), so that screen's layout is byte-identical to before.
     let hints = nav_key_hints_visible(app);
+    if app.uses_bar() {
+        return render_compact_shell(frame, app, shell_area, hints);
+    }
     let [body_area, hints_area] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(u16::from(hints))])
@@ -1436,7 +1601,7 @@ fn render_shell(frame: &mut Frame, app: &App) -> DrawnFrame {
 
     let [sidebar_area, page_area] = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(24), Constraint::Min(1)])
+        .constraints([Constraint::Length(SIDEBAR_COLUMNS), Constraint::Min(1)])
         .areas(body_area);
 
     let mut hits = render_sidebar(frame, app, sidebar_area);
@@ -1459,45 +1624,279 @@ fn render_shell(frame: &mut Frame, app: &App) -> DrawnFrame {
     drawn
 }
 
-fn render_sidebar(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) -> Vec<RowHit> {
-    // The status header is connection-status plus — on builds that drive a local
-    // agent — the sync-agent-status line and its dim version/uptime subtitle,
-    // the same stack linux pins above its sidebar tabs. A supervised account
-    // adds the permanent `supervised-indicator` line beneath them.
-    let agent_status = app.sync_agent.rendered_status();
-    let supervised = crate::family::supervised_indicator_text(&app.family);
-    let status_height =
-        if agent_status.is_some() { 3 } else { 1 } + u16::from(supervised.is_some());
-    let [status_area, tabs_area] = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(status_height), Constraint::Min(1)])
-        .areas(area);
+/// The sidebar's width at `medium` and wider — the room its longest label and
+/// the focus caret need; the class thresholds are fauna_core's, this is only
+/// the pane's own measure.
+pub(crate) const SIDEBAR_COLUMNS: u16 = 24;
 
-    // connection-status — pinned above the tab rows, like the linux sidebar.
-    let mut status_lines: Vec<Line<'static>> =
-        vec![Line::from(connection_status_text(app.connection))];
-    if let Some(status) = agent_status {
-        // Distinct concept from connection-status directly above it: that is the
-        // nest WS-RPC link, this is whether the LOCAL agent process is running
-        // and current (`sync-agent.md` § Local agent health).
-        status_lines.push(Line::from(sync_agent_status_text(status.health)));
-        // Both children are empty unless the agent answered, so a "Not running"
-        // reading leaves this subtitle blank rather than showing stale values.
-        let subtitle = [status.version, status.uptime]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("  ");
-        status_lines.push(Line::from(subtitle).style(Style::default().add_modifier(Modifier::DIM)));
+/// The one line a terminal under tui's floor shows.
+fn render_too_small(frame: &mut Frame) -> DrawnFrame {
+    use fauna_core::presentation::layout;
+    let text = fauna_i18n::strings::common::terminal_too_small(
+        &layout::FLOOR_COLUMNS.to_string(),
+        &layout::FLOOR_ROWS.to_string(),
+    );
+    frame.render_widget(
+        Paragraph::new(sanitized(vec![Line::from(text)])),
+        frame.area(),
+    );
+    DrawnFrame {
+        placements: Vec::new(),
+        hits: Vec::new(),
+        page: PaintedPage::default(),
+    }
+}
+
+/// The compact shell (`ui/README.md` § Navigation model → *Navigation shape per
+/// class*): the page over the full width, then the one-row bar
+/// Conversations / Feed / Contacts / More above the key-hint footer. In a
+/// short terminal the bar and the footer share one row, and the bar gives its
+/// share up while a text input holds the focus.
+fn render_compact_shell(
+    frame: &mut Frame,
+    app: &App,
+    area: ratatui::layout::Rect,
+    hints: bool,
+) -> DrawnFrame {
+    let short = app.frame.is_short();
+    let bar = !(short && app.focused_input().is_some());
+    let chrome_rows = if short {
+        u16::from(bar || hints)
+    } else {
+        u16::from(bar) + u16::from(hints)
+    };
+    // The status header sits above the page, as on every app's narrow window
+    // (macos's compact shell, linux's page column) — the bar has no room for
+    // it, and connection-status is always visible (`transport-connection.md`
+    // § Connection-status indicator).
+    // A line wider than the terminal wraps and the band grows (the supervised
+    // line is never cut off), as the sidebar's header does.
+    let status_lines = wrap_status_lines(status_header_lines(app), area.width);
+    let [status_area, page_area, chrome_area] = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(status_lines.len() as u16),
+            Constraint::Min(1),
+            Constraint::Length(chrome_rows),
+        ])
+        .areas(area);
+    frame.render_widget(Paragraph::new(sanitized(status_lines)), status_area);
+    let (bar_area, hints_area) = if short {
+        let bar_width = if bar { bar_text_width(app) } else { 0 };
+        let [bar_area, hints_area] = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(bar_width), Constraint::Min(0)])
+            .areas(chrome_area);
+        (bar_area, hints_area)
+    } else {
+        let [bar_area, hints_area] = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(u16::from(bar)), Constraint::Min(0)])
+            .areas(chrome_area);
+        (bar_area, hints_area)
+    };
+
+    let mut drawn = render_page(frame, app, page_area);
+    if bar {
+        let mut hits = render_bar(frame, app, bar_area);
+        hits.append(&mut drawn.hits);
+        drawn.hits = hits;
+    }
+    if hints && hints_area.width > 0 && hints_area.height > 0 {
+        let text = if short && bar {
+            format!("{HINT_SEPARATOR}{}", nav_key_hints_text(app))
+        } else {
+            nav_key_hints_text(app)
+        };
+        frame.render_widget(
+            Paragraph::new(sanitized(vec![Line::from(text)]))
+                .style(Style::default().add_modifier(Modifier::DIM)),
+            hints_area,
+        );
+    }
+    drawn
+}
+
+/// One bar entry's painted cell: its label with a space either side.
+fn bar_cell(page: Page) -> String {
+    format!(" {} ", page.label())
+}
+
+/// The painted width of the whole bar.
+pub(crate) fn bar_text_width(app: &App) -> u16 {
+    app.sidebar_pages()
+        .into_iter()
+        .map(|page| bar_cell(page).chars().count() as u16)
+        .sum()
+}
+
+/// The compact bar: the four entries side by side on one row, the current one
+/// highlighted as the sidebar highlights its row — reversed while the keyboard
+/// is in the bar, dim otherwise. Each entry's cell is a click target, the
+/// sidebar row's twin ([`HitTarget::Sidebar`] over the same
+/// [`App::sidebar_pages`] index).
+fn render_bar(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) -> Vec<RowHit> {
+    let focused = app.zone == Zone::Sidebar;
+    let selected = app.sidebar_index();
+    let mut spans = Vec::new();
+    let mut hits = Vec::new();
+    let mut col = area.x;
+    for (index, page) in app.sidebar_pages().into_iter().enumerate() {
+        let cell = bar_cell(page);
+        let width = cell.chars().count() as u16;
+        let style = if Some(index) == selected {
+            if focused {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            }
+        } else {
+            Style::default()
+        };
+        spans.push(ratatui::text::Span::styled(cell, style));
+        let end = (col + width).min(area.x + area.width);
+        if col < end && area.height > 0 {
+            hits.push(RowHit {
+                row: area.y,
+                col_start: col,
+                col_end: end,
+                target: HitTarget::Sidebar(index),
+            });
+        }
+        col = col.saturating_add(width);
+    }
+    frame.render_widget(Paragraph::new(sanitized(vec![Line::from(spans)])), area);
+    hits
+}
+
+/// Whether the shell's status header folds to its one-row form: a compact
+/// terminal that is also short (`ui/README.md` § Navigation model → *Floors —
+/// width and height*), where every row the header takes is a row the page
+/// loses. There `connection-status` and `sync-agent-status` share one row and
+/// the agent's dim version/uptime subtitle is not painted — so not registered.
+fn status_header_folds(app: &App) -> bool {
+    app.uses_bar() && app.frame.is_short()
+}
+
+/// The `supervised-indicator` line's text, when it paints: a supervised
+/// account's authenticated shell, never a launch surface over it. The paint
+/// and [`register_frame`] both read it, so the two cannot drift.
+fn supervised_line_text(app: &App) -> Option<String> {
+    crate::family::supervised_indicator_text(&app.family)
+        .filter(|_| app.authenticated() && !app.showing_launch_surface())
+}
+
+/// Whether the sync agent's version/uptime subtitle paints this frame.
+fn sync_agent_subtitle_painted(app: &App) -> bool {
+    app.sync_agent.rendered_status().is_some() && !status_header_folds(app)
+}
+
+/// The authenticated shell's status header, one entry per painted row — the
+/// sidebar's head at `medium` and wider, the band above the page in compact
+/// (`ui/README.md` § Navigation model, the tui paragraph of *Implementation
+/// status today*). `connection-status` first; on a build that drives a local
+/// agent, `sync-agent-status` and its dim version/uptime subtitle; for a
+/// supervised account the permanent `supervised-indicator`. In a short compact
+/// terminal ([`status_header_folds`]) the connection and agent readings share
+/// the first row and the subtitle goes, while the supervised line keeps its own
+/// row: supervision is never silent (`family-safety.md` § The trust shape,
+/// invariant 4).
+fn status_header_lines(app: &App) -> Vec<Line<'static>> {
+    let connection = connection_status_text(app.connection);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    match app.sync_agent.rendered_status() {
+        // Distinct concept from connection-status beside it: that is the nest
+        // WS-RPC link, this is whether the LOCAL agent process is running and
+        // current (`sync-agent.md` § Local agent health).
+        Some(status) if status_header_folds(app) => {
+            lines.push(Line::from(format!(
+                "{connection}{HINT_SEPARATOR}{}",
+                sync_agent_status_text(status.health)
+            )));
+        }
+        Some(status) => {
+            lines.push(Line::from(connection));
+            lines.push(Line::from(sync_agent_status_text(status.health)));
+            // Both children are empty unless the agent answered, so a "Not
+            // running" reading leaves this subtitle blank rather than showing
+            // stale values.
+            let subtitle = [status.version, status.uptime]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("  ");
+            lines.push(Line::from(subtitle).style(Style::default().add_modifier(Modifier::DIM)));
+        }
+        None => lines.push(Line::from(connection)),
     }
     // `supervised-indicator` (ui.yaml `global`) — permanent, non-dismissable
-    // chrome on every authenticated page (`family-safety.md` § The trust shape
-    // invariant 4: supervision is never silent). The sidebar header is the tui
-    // analogue of linux's header-bar placement: it is outside the page pane, so
-    // it survives every page switch including the Settings and Admin shells.
-    if let Some(text) = supervised {
-        status_lines.push(Line::from(text).style(Style::default().add_modifier(Modifier::BOLD)));
+    // chrome on every authenticated page: outside the page pane, so it survives
+    // every page switch including the Settings and Admin shells.
+    if let Some(text) = supervised_line_text(app) {
+        lines.push(Line::from(text).style(Style::default().add_modifier(Modifier::BOLD)));
     }
+    lines
+}
+
+/// Word-wrap each status line to `width` columns, keeping the line's style on
+/// every row it becomes. A word wider than the pane is split by characters; an
+/// empty line stays one empty row. Words rejoin with single spaces, so the
+/// wrapped rows read back as the original text.
+fn wrap_status_lines(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
+    let width = usize::from(width).max(1);
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let mut rows: Vec<String> = Vec::new();
+        let mut current = String::new();
+        for word in text.split_whitespace() {
+            let mut word: Vec<char> = word.chars().collect();
+            loop {
+                let used = current.chars().count();
+                let need = word.len() + usize::from(used > 0);
+                if used + need <= width {
+                    if used > 0 {
+                        current.push(' ');
+                    }
+                    current.extend(word.iter());
+                    break;
+                }
+                if used > 0 {
+                    rows.push(std::mem::take(&mut current));
+                    continue;
+                }
+                // A word wider than the pane, alone on its row: split it.
+                let rest = word.split_off(width);
+                rows.push(word.iter().collect());
+                word = rest;
+            }
+        }
+        if !current.is_empty() || rows.is_empty() {
+            rows.push(current);
+        }
+        out.extend(
+            rows.into_iter()
+                .map(|row| Line::from(row).style(line.style)),
+        );
+    }
+    out
+}
+
+fn render_sidebar(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) -> Vec<RowHit> {
+    // The status header — connection-status, the sync-agent lines, the
+    // supervised line — pinned above the tab rows, the same stack linux pins
+    // above its sidebar tabs ([`status_header_lines`]).
+    // The pane is [`SIDEBAR_COLUMNS`] wide, so a long line (the supervised
+    // indicator, the version/uptime subtitle) wraps onto further rows and the
+    // header grows to match, rather than being cut off at the pane's edge.
+    let status_lines = wrap_status_lines(status_header_lines(app), area.width);
+    let [status_area, tabs_area] = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(status_lines.len() as u16),
+            Constraint::Min(1),
+        ])
+        .areas(area);
     frame.render_widget(Paragraph::new(sanitized(status_lines)), status_area);
 
     // The gate-aware visible rows (`App::sidebar_pages`): the 12 always-on
@@ -1526,10 +1925,24 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) -> 
 }
 
 fn render_page(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) -> DrawnFrame {
+    // A short terminal (`ui/README.md` § Navigation model → *Floors — width
+    // and height*): the page's header scrolls with its content instead of
+    // staying pinned — the title leaves the pane border for the first scrolled
+    // line, and the `error-message` band takes a row only while it has
+    // something to say (a message is never scrolled out of sight, so a failure
+    // stays loud). Elsewhere the title sits in the border and the band keeps
+    // its row, blank or not.
+    let short = app.frame.is_short();
     // error-message — every page has one (ui.yaml); blank when no error. The
     // injected warning/info lines (the test-agent `messages` patch) extend the
     // banner band below it only while set, so the everyday layout is unchanged.
-    let mut banner_lines = vec![Line::from(app.error_line_text().unwrap_or_default())];
+    let error = app.error_line_text().unwrap_or_default();
+    let blank_banner = error.is_empty();
+    let mut banner_lines = if short && blank_banner {
+        Vec::new()
+    } else {
+        vec![Line::from(error)]
+    };
     for msg in [&app.injected_warning, &app.injected_info] {
         if let Some(text) = msg.clone().filter(|t| !t.is_empty()) {
             banner_lines.push(Line::from(text));
@@ -1544,63 +1957,84 @@ fn render_page(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) -> Dra
         .areas(area);
     frame.render_widget(Paragraph::new(sanitized(banner_lines)), error_area);
 
+    let (block, title_lines) = page_block(short, app.page.label());
+    let inner = block.inner(body_area);
+    let lead = title_lines.len();
+
     // The page's own elements, from the same list the registry reads. Pages
     // still building out (M4+) contribute none and paint an empty titled pane.
     let elements = app.page_elements();
-    let painted = element_lines_at(
+    // Running text is capped at the reading width at every class
+    // (`ui/README.md` § Navigation model → *Page shape per class*): a wider
+    // pane keeps the rest as margin, never a stretched line.
+    let text_width = crate::layout::reading_width(inner.width);
+    let painted = element_lines_capped(
         &elements,
         page_focused_index(app),
-        Some(body_area.width.saturating_sub(2) as usize),
+        Some(text_width as usize),
+        app.frame.input_line_cap(),
     );
-    let height = body_area.height.saturating_sub(2) as usize; // the block's borders
-    let offset = scroll_offset(painted.focused_line, painted.lines.len(), height);
-    let window = visible_window(
-        painted.lines,
-        offset as usize,
-        height,
-        body_area.width.saturating_sub(2) as usize,
-    );
-    frame.render_widget(
-        Paragraph::new(sanitized(window)).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(app.page.label()),
-        ),
-        body_area,
-    );
+    let height = inner.height as usize;
+    let total = lead + painted.lines.len();
+    let offset = scroll_offset(lead + painted.focused_line, total, height);
+    let mut all_lines = title_lines;
+    all_lines.extend(painted.lines);
+    let window = visible_window(all_lines, offset as usize, height, inner.width as usize);
+    frame.render_widget(Paragraph::new(sanitized(window)).block(block), body_area);
 
     // The Media page's thumbnails. `offset` is the *same* value the `Paragraph`
     // above just scrolled by — which is the whole reason this is computed here
     // and not by a post-paint pass reading the app again.
-    let placements = placements_of(
-        painted.art,
-        (body_area.x + 1, body_area.y + 1),
-        height,
-        offset,
-        0,
-    );
+    let placements = placements_of(painted.art, (inner.x, inner.y), height, offset, lead);
     let hits = page_hit_regions(
         &painted.element_at_line,
         &painted.inline_bands,
-        (body_area.x + 1, body_area.y + 1),
-        body_area.width.saturating_sub(2),
+        (inner.x, inner.y),
+        inner.width,
         height,
         offset,
-        0,
+        lead,
     );
-    let page = PaintedPage::measure(
+    let mut page = PaintedPage::measure(
         elements,
         &painted.element_at_line,
         &painted.inline_bands,
         &painted.text_starts,
-        0,
+        lead,
         offset,
-        (body_area.width.saturating_sub(2), height),
+        (text_width, height),
     );
+    // What stays pinned above the scrolled band that is not a message: the
+    // border's title row and a blank banner row.
+    page.pinned_header_rows = (inner.y - body_area.y) + u16::from(!short && blank_banner);
     DrawnFrame {
         placements,
         hits,
         page,
+    }
+}
+
+/// The pane a page or screen paints in, and the header lines that lead its
+/// scrolled content: at its normal height the title sits in the top border;
+/// in a short terminal the top border goes and the title is the first
+/// scrolled line, so it leaves the view as the focus moves down
+/// (`ui/README.md` § Navigation model → *Floors — width and height*).
+fn page_block(short: bool, title: &str) -> (Block<'static>, Vec<Line<'static>>) {
+    if short {
+        (
+            Block::default().borders(Borders::LEFT | Borders::RIGHT | Borders::BOTTOM),
+            vec![Line::styled(
+                title.to_string(),
+                Style::default().add_modifier(Modifier::BOLD),
+            )],
+        )
+    } else {
+        (
+            Block::default()
+                .borders(Borders::ALL)
+                .title(title.to_string()),
+            Vec::new(),
+        )
     }
 }
 
@@ -1962,6 +2396,45 @@ mod tests {
     /// a nav button drops them and takes the trailing ▸ — the fix for a Settings
     /// rail on which `[ Copy ]` and `[ Account ]` were indistinguishable, which
     /// a live user reported as not knowing what was "navigational?".
+    /// `onboarding-provisioning.md` § 6: a `Running` step's checkbox paints an
+    /// animated glyph — two paints a frame apart differ — while a finished
+    /// step's paint holds still, and both keep `status_glyph` as the text the
+    /// registry reads.
+    #[test]
+    fn a_running_step_checkbox_animates_and_a_finished_one_holds_still() {
+        use fauna_provisioning::progress::{StepStatus, status_glyph};
+        let paint = |status, t| {
+            let el = crate::spinner::step_checkbox(status, t);
+            line_text(&element_lines(std::slice::from_ref(&el), None).lines[0])
+        };
+        let tick = crate::spinner::FRAME_MS;
+
+        let (a, b) = (
+            paint(StepStatus::Running, 0),
+            paint(StepStatus::Running, tick),
+        );
+        assert_ne!(a, b, "a running row's paint advances one tick later");
+        assert!(
+            !a.contains(&status_glyph(StepStatus::Running)),
+            "{a:?} paints the frame"
+        );
+
+        let (c, d) = (
+            paint(StepStatus::Succeeded, 0),
+            paint(StepStatus::Succeeded, tick),
+        );
+        assert_eq!(c, d, "a finished row's paint holds still");
+        assert!(c.contains(&status_glyph(StepStatus::Succeeded)));
+
+        for t in [0, tick] {
+            assert_eq!(
+                crate::spinner::step_checkbox(StepStatus::Running, t).text,
+                status_glyph(StepStatus::Running),
+                "the automation text never carries a frame"
+            );
+        }
+    }
+
     #[test]
     fn a_nav_button_paints_as_a_destination_and_a_plain_one_as_an_action() {
         let gesture = crate::element::Gesture::Settings(crate::settings::Action::OpenAccount);
@@ -2446,6 +2919,139 @@ mod tests {
                     .to_string()
             })
             .collect()
+    }
+
+    /// Draw `app` at `columns` × `rows`, the size its frame records first, as
+    /// the render loop does (`App::set_frame`, then the draw).
+    fn painted_at(app: &mut App, columns: u16, rows: u16) -> Vec<String> {
+        app.set_frame(crate::layout::FrameSize::new(columns, rows));
+        painted_rows(app, columns, rows)
+    }
+
+    /// Compact paints no sidebar: the bar's four entries sit on one row above
+    /// the footer, the page takes the full width, and a wider terminal paints
+    /// the sidebar's rows instead (`ui/README.md` § Navigation model).
+    #[test]
+    fn a_compact_terminal_paints_the_bar_above_the_footer_and_no_sidebar() {
+        use crate::app::tests::authed_app;
+        let mut app = authed_app();
+        let rows = painted_at(&mut app, 50, 30);
+        let bar = rows[28].trim();
+        assert!(
+            bar.starts_with("Conversations") && bar.ends_with("More"),
+            "the bar row above the footer: {rows:#?}"
+        );
+        assert!(
+            rows[29].contains("quit"),
+            "the footer on the last row: {rows:#?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.contains("Notifications")),
+            "no sidebar row paints in compact: {rows:#?}"
+        );
+        let rows = painted_at(&mut app, 80, 30);
+        assert!(
+            rows.iter().any(|r| r.contains("Notifications")),
+            "{rows:#?}"
+        );
+    }
+
+    /// A short compact terminal shares one row between the bar and the footer,
+    /// and the bar gives its share up while a text input holds the focus.
+    #[test]
+    fn a_short_compact_terminal_shares_one_row_and_yields_it_to_typing() {
+        use crate::app::tests::authed_app;
+        let mut app = authed_app();
+        let rows = painted_at(&mut app, 59, 20);
+        let last = &rows[19];
+        // The hints follow the bar on the same row (cut at the right edge in a
+        // terminal this narrow, as the footer always is).
+        assert!(
+            last.starts_with(" Conversations") && last.contains(PANE_KEYS),
+            "bar and footer on the one last row: {rows:#?}"
+        );
+        assert!(!rows[18].contains("Conversations"), "{rows:#?}");
+        // Search's query box under the ring.
+        app.set_page(crate::pages::Page::Search);
+        app.enter_page_zone();
+        let input = app
+            .page_elements()
+            .iter()
+            .filter(|e| e.focusable())
+            .position(|e| {
+                matches!(
+                    e.role,
+                    crate::element::Role::Input(_) | crate::element::Role::InputCommit { .. }
+                )
+            })
+            .expect("Search carries its query box");
+        app.focus = input;
+        let rows = painted_at(&mut app, 59, 20);
+        assert!(
+            !rows.iter().any(|r| r.contains("Contacts")),
+            "the bar gives its row up while typing in a short terminal: {rows:#?}"
+        );
+    }
+
+    /// Compact paints the status header above the page, so every global status
+    /// element it registers has pixels behind it: `connection-status` and
+    /// `sync-agent-status` on their own rows at an ordinary height, one shared
+    /// row in a short terminal, and the supervised line on its own row in both
+    /// (`ui/README.md` § Navigation model, the tui paragraph).
+    #[test]
+    fn a_compact_terminal_paints_the_status_header_above_the_page() {
+        use crate::app::tests::authed_app;
+        let mut app = authed_app();
+        app.family.supervised_by = Some("guardian".into());
+        for (columns, rows, folded) in [(50, 24, false), (50, 20, true)] {
+            let painted = painted_at(&mut app, columns, rows);
+            let mut registry = crate::automation::Registry::default();
+            register_listed(&app, &mut registry);
+            let connection = registry
+                .text_of(CONNECTION_STATUS_ID)
+                .expect("connection-status registers");
+            assert!(
+                painted[0].starts_with(connection),
+                "connection-status on the first row at {columns}x{rows}: {painted:#?}"
+            );
+            let mut next = 1;
+            if let Some(agent) = registry.text_of(SYNC_AGENT_STATUS_ID) {
+                let row = if folded { 0 } else { 1 };
+                assert!(
+                    painted[row].contains(agent),
+                    "sync-agent-status on row {row} at {columns}x{rows}: {painted:#?}"
+                );
+                next = if folded { 1 } else { 3 };
+            }
+            let supervised = registry
+                .text_of(SUPERVISED_INDICATOR_ID)
+                .expect("supervised-indicator registers");
+            assert_eq!(
+                painted[next].trim_end(),
+                supervised,
+                "the supervised line on its own row at {columns}x{rows}: {painted:#?}"
+            );
+            if folded {
+                assert!(registry.text_of(SYNC_AGENT_STATUS_VERSION_ID).is_none());
+                assert!(registry.text_of(SYNC_AGENT_STATUS_UPTIME_ID).is_none());
+            }
+        }
+    }
+
+    /// Under the floor the frame is the one too-small line, and nothing else.
+    #[test]
+    fn a_terminal_under_the_floor_paints_one_line_saying_so() {
+        use crate::app::tests::authed_app;
+        use fauna_core::presentation::layout;
+        let mut app = authed_app();
+        for (columns, rows) in [
+            (layout::FLOOR_COLUMNS - 1, 30),
+            (80, layout::FLOOR_ROWS - 1),
+        ] {
+            let painted = painted_at(&mut app, columns, rows);
+            assert!(painted[0].starts_with("Terminal too small"), "{painted:#?}");
+            assert!(painted[1..].iter().all(|r| r.is_empty()), "{painted:#?}");
+        }
     }
 
     /// The quit hint is present with the ring on a control, and ABSENT with the

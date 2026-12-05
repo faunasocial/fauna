@@ -124,12 +124,10 @@ public struct LinkedNestsView: View {
                 .onSubmit { submit() }
             HStack {
                 Button(L.nests.addSubmit) { submit() }
-                    .disabled(addInput.trimmingCharacters(in: .whitespaces).isEmpty)
                     .accessibilityIdentifier(Ids.nestsAddSubmitButton)
-                    .automationActivate(
-                        Ids.nestsAddSubmitButton,
-                        isEnabled: { !addInput.trimmingCharacters(in: .whitespaces).isEmpty }
-                    ) { submit() }
+                    .automationActivate(Ids.nestsAddSubmitButton) { submit() }
+                    // The shared draft answer (`nests.md` § Errors & edge cases).
+                    .faunaPossible(linkInputPossibility(raw: addInput))
                     // `LinkedNestsAction::Link` → `fauna.pair.add`. Arming is
                     // local: `nests-add-button` reveals this form and stays
                     // live, as do the input and the cancel beside it.
@@ -141,6 +139,7 @@ public struct LinkedNestsView: View {
                 .automationActivate(Ids.nestsAddCancelButton) { showingAddForm = false }
             }
             .controlSize(.small)
+            FaunaPossibilityReason(linkInputPossibility(raw: addInput))
         }
     }
 
@@ -176,8 +175,9 @@ public struct LinkedNestsView: View {
     }
 
     private func submit() {
+        // The press asks what the paint asked (rule 7).
+        if refusePress(linkInputPossibility(raw: addInput), errorMessage: &vm.errorMessage) { return }
         let raw = addInput.trimmingCharacters(in: .whitespaces)
-        guard !raw.isEmpty else { return }
         Task {
             await vm.submitLink(raw)
             // Close the form only when the link succeeded (no error came back),
@@ -201,9 +201,10 @@ struct CustodyRestoreBlockView: View {
     @State private var formOpen = false
     @State private var input = ""
 
-    private var canSubmit: Bool {
-        !input.trimmingCharacters(in: .whitespaces).isEmpty && vm.restoreNotice != .running
-    }
+    /// The shared answer (`custody_restore_submit_possibility`): blocked on a
+    /// blank address. A restore already running also holds the button.
+    private var submitAnswer: Possibility { custodyRestoreSubmitPossibility(address: input) }
+    private var canSubmit: Bool { submitAnswer.isPossible && vm.restoreNotice != .running }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -218,9 +219,11 @@ struct CustodyRestoreBlockView: View {
                     .onSubmit { submit() }
                 HStack {
                     Button(L.nests.custodyRestoreSubmit) { submit() }
-                        .disabled(!canSubmit)
+                        .disabled(vm.restoreNotice == .running)
                         .accessibilityIdentifier(Ids.nestsCustodyRestoreSubmitButton)
-                        .automationActivate(Ids.nestsCustodyRestoreSubmitButton, isEnabled: { canSubmit }) { submit() }
+                        .automationActivate(Ids.nestsCustodyRestoreSubmitButton) { submit() }
+                        .faunaPossible(submitAnswer)
+                    FaunaPossibilityReason(submitAnswer)
                     Button(L.nests.custodyRestoreCancel, role: .cancel) { cancel() }
                         .accessibilityIdentifier(Ids.nestsCustodyRestoreCancelButton)
                         .automationActivate(Ids.nestsCustodyRestoreCancelButton) { cancel() }
@@ -272,8 +275,14 @@ struct ForwardQueueBlockView: View {
     let status: ForwardQueueStatus
     let vm: LinkedNestsVM
 
-    /// The block exists only while something is queued.
-    static func isVisible(_ status: ForwardQueueStatus) -> Bool { status.queued > 0 }
+    /// The shared answer for Retry / Discard (`ForwardQueueStatus::actions_possibility`):
+    /// absent with nothing queued, which is also when the block is not drawn.
+    static func actionsAnswer(_ status: ForwardQueueStatus) -> Possibility {
+        forwardQueueActionsPossibility(queue: status)
+    }
+
+    /// The block exists only while something is queued — the shared answer's say.
+    static func isVisible(_ status: ForwardQueueStatus) -> Bool { actionsAnswer(status).isShown }
 
     /// The count line, with the stuck clause appended when any entry is stuck.
     static func summaryText(of status: ForwardQueueStatus) -> String {
@@ -308,6 +317,7 @@ struct ForwardQueueBlockView: View {
                     Task { await vm.dispatch(.retryForwards) }
                 }
                 .faunaGate("fauna.pair.forward_retry")
+                .faunaPossible(Self.actionsAnswer(status))
                 Button(L.nests.forwardDiscard, role: .destructive) {
                     Task { await vm.dispatch(.discardForwards) }
                 }
@@ -317,6 +327,7 @@ struct ForwardQueueBlockView: View {
                     Task { await vm.dispatch(.discardForwards) }
                 }
                 .faunaGate("fauna.pair.forward_discard")
+                .faunaPossible(Self.actionsAnswer(status))
             }
         }
         .padding(10)
@@ -330,7 +341,7 @@ struct ForwardQueueBlockView: View {
 /// capabilities, expiry, Unlink — all skipped for the home row, which is the
 /// user's own connected nest, not a pairing), then the trust facet
 /// (`NestTrustFacetView`). `nests.md` § Layout.
-private struct NestItemRow: View {
+struct NestItemRow: View {
     let row: LinkedNestRow
     /// Position in the rendered list — the `nests-item[i]` scope step.
     let index: Int
@@ -338,6 +349,12 @@ private struct NestItemRow: View {
     /// This nest holds the account's generation-key escrow (recorded escrow
     /// receipts, never the nest's own assertion) — paints the role badge.
     let holdsEscrow: Bool
+
+    /// The shared answer for `nests-item-unlink-button`
+    /// (`LinkedNestRow::unlink_possibility`): absent on the home row.
+    static func unlinkAnswer(_ row: LinkedNestRow) -> Possibility {
+        linkedNestUnlinkPossibility(row: row)
+    }
 
     var body: some View {
         // Shared short-id formatter (UniFFI `shortId` — matches the Rust
@@ -372,16 +389,19 @@ private struct NestItemRow: View {
                 automationText(Ids.nestsItemExpiry, expiry)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Button(L.nests.unlink, role: .destructive) {
-                    Task { await vm.dispatch(.unlink(nestId: row.nestId)) }
-                }
-                .controlSize(.small)
-                .accessibilityIdentifier(Ids.nestsItemUnlinkButton)
-                .automationActivate(Ids.nestsItemUnlinkButton) {
-                    Task { await vm.dispatch(.unlink(nestId: row.nestId)) }
-                }
-                .faunaGate("fauna.pair.revoke")
             }
+            // Painted from the shared answer (`LinkedNestRow::unlink_possibility`):
+            // absent on the home row, so no `isHome` check rides beside it.
+            Button(L.nests.unlink, role: .destructive) {
+                Task { await vm.dispatch(.unlink(nestId: row.nestId)) }
+            }
+            .controlSize(.small)
+            .accessibilityIdentifier(Ids.nestsItemUnlinkButton)
+            .automationActivate(Ids.nestsItemUnlinkButton) {
+                Task { await vm.dispatch(.unlink(nestId: row.nestId)) }
+            }
+            .faunaGate("fauna.pair.revoke")
+            .faunaPossible(Self.unlinkAnswer(row))
 
             NestTrustFacetView(row: row, vm: vm)
         }
@@ -508,7 +528,7 @@ private struct NestTrustFacetView: View {
                 // The per-nest blessing (`nest-trust-blessed-toggle`), home row
                 // only, like the rest of the facet; `state` mirrors the switch
                 // for a driver. `SetBlessed` is a `fauna.state.blessed-nests` write (offline-safe).
-                if row.isHome {
+                if linkedNestBlessedPossibility(row: row).isShown {
                     BlessedToggleView(row: row, vm: vm)
                 }
                 // Mint flow (scope-first picker, nests.md § Mint, ratified
@@ -516,7 +536,7 @@ private struct NestTrustFacetView: View {
                 // only when the shared option catalog is non-empty (an empty
                 // catalog means nothing derivable or no discoverable holder —
                 // never a picker that can only error).
-                if !row.mintOptions.isEmpty {
+                if linkedNestMintPossibility(row: row).isShown {
                     MintFlowView(row: row, vm: vm)
                 }
             case .history:
@@ -562,17 +582,12 @@ private struct TrustGrantItemView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             // REQUIRED honest-bound copy (nests.md § Honest bound) — never
-            // over-promise past the honest bound. A bounded (content-sealing-epochs)
-            // mail grant gets the stronger, crypto-bounded wording WITH the honest
-            // INFO-A caveat; every other kind/regime keeps the standing
-            // trust-until-revoke wording (flip-checklist line 6). Never re-derive
-            // the (class, kind, tier) check here — the shared predicate is the
-            // single source of truth (priority #2).
+            // over-promise. The regime (materialization, bounded mail,
+            // standing) is picked by the shared `grant_bound_note`, never
+            // re-derived here (priority #2).
             automationText(
                 Ids.nestTrustGrantBoundNote,
-                trustScopeIsBoundedMailGrant(scope: grant.scope)
-                    ? L.nests.boundNoteBoundedMail
-                    : L.nests.boundNoteStanding
+                renderLocalizedText(FaunaFFISwift.grantBoundNote(scope: grant.scope))
             )
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -588,17 +603,17 @@ private struct TrustGrantItemView: View {
                     .foregroundStyle(.orange)
             }
             HStack(spacing: 8) {
-                if grant.unattested {
-                    // No confirm: Keep is non-destructive and re-decidable.
-                    Button(L.nests.grantKeepButton) {
-                        Task { await vm.dispatch(.keepGrant(grantId: grant.grantId)) }
-                    }
-                    .controlSize(.small)
-                    .accessibilityIdentifier(Ids.nestTrustGrantKeepButton)
-                    .automationActivate(Ids.nestTrustGrantKeepButton) {
-                        Task { await vm.dispatch(.keepGrant(grantId: grant.grantId)) }
-                    }
+                // No confirm: Keep is non-destructive and re-decidable. Painted
+                // from `TrustGrantRow::keep_possibility` (absent unless unattested).
+                Button(L.nests.grantKeepButton) {
+                    Task { await vm.dispatch(.keepGrant(grantId: grant.grantId)) }
                 }
+                .controlSize(.small)
+                .accessibilityIdentifier(Ids.nestTrustGrantKeepButton)
+                .automationActivate(Ids.nestTrustGrantKeepButton) {
+                    Task { await vm.dispatch(.keepGrant(grantId: grant.grantId)) }
+                }
+                .faunaPossible(trustGrantKeepPossibility(grant: grant))
                 Button(L.nests.renew) {
                     Task { await vm.dispatch(.renew(grantId: grant.grantId)) }
                 }
@@ -764,7 +779,9 @@ private struct GenerationItemView: View {
             automationText(Ids.nestTrustGenerationStatus, statusText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            if !unreachable {
+            // Painted from `TrustGenerationRow::restore_possibility` (absent on
+            // an unreachable row).
+            Group {
                 Button(L.nests.generationRestore) {
                     Task { await vm.dispatch(restoreAction) }
                 }
@@ -775,6 +792,7 @@ private struct GenerationItemView: View {
                     Task { await vm.dispatch(restoreAction) }
                 }
                 .faunaGate("fauna.backup.generation.restore")
+                .faunaPossible(trustGenerationRestorePossibility(generation: generation))
             }
         }
         .accessibilityElement(children: .contain)
@@ -843,15 +861,41 @@ struct MintFlowView: View {
     /// label — unique per row (Mail/Calendar are singletons, PaywalledPosts is
     /// one per held tier), so it doubles as a stable selection key.
     @State private var selectedOptionLabel = ""
-    @State private var selectedHolderIndex = 0
-    /// "" = the row's default (`mintDefaultDuration`: standard on a blessed
-    /// nest, one-off otherwise) until the user picks; else the option's label.
+    /// The holder select's pick, `nil` until one is made — a use several
+    /// services can hold stays blocked until then (`nests.md` § Errors & edge
+    /// cases).
+    @State private var selectedHolderIndex: Int?
+    /// "" = the picked option's default (the shared
+    /// `mint_option_default_duration` over the row's `mintDefaultDuration`:
+    /// standard on a blessed nest, one-off otherwise) until the user picks a
+    /// duration; else that duration's label. A new scope pick resets it, so
+    /// every pick pre-selects its own option's default.
     @State private var selectedDurationLabel = ""
 
     private var durationOptions: [TrustGrantDuration] { mintDurationOptions() }
 
+    private var defaultDuration: TrustGrantDuration {
+        selectedOption.map {
+            FaunaFFISwift.mintOptionDefaultDuration(o: $0, rowDefault: row.mintDefaultDuration)
+        } ?? row.mintDefaultDuration
+    }
+
     private var selectedDuration: TrustGrantDuration {
-        Self.duration(picked: selectedDurationLabel, default: row.mintDefaultDuration)
+        Self.duration(picked: selectedDurationLabel, default: defaultDuration)
+    }
+
+    /// The picked option's mint-time note (the shared `mint_option_note` —
+    /// the materialization options' honesty copy, `capability-grants.md`
+    /// § Capability tiering → *The materialization grant*); nil (the note
+    /// absent) for an option that carries none. No per-kind branch here.
+    private var selectedOptionNote: String? {
+        selectedOption.flatMap(FaunaFFISwift.mintOptionNote(o:)).map(renderLocalizedText)
+    }
+
+    private func pickOption(_ label: String) {
+        selectedOptionLabel = label
+        selectedHolderIndex = nil
+        selectedDurationLabel = ""
     }
 
     /// The duration a mint sends: the option the user picked (by its rendered
@@ -872,7 +916,10 @@ struct MintFlowView: View {
                 .automationActivate(Ids.nestTrustGrantMintButton) { showForm = true }
 
             if showForm {
-                Picker(L.nests.mintScopePlaceholder, selection: $selectedOptionLabel) {
+                Picker(L.nests.mintScopePlaceholder, selection: Binding(
+                    get: { selectedOptionLabel },
+                    set: { pickOption($0) }
+                )) {
                     Text(L.nests.mintScopePlaceholder).tag("")
                     ForEach(row.mintOptions, id: \.self) { option in
                         Text(mintOptionLabel(option)).tag(mintOptionLabel(option))
@@ -890,21 +937,21 @@ struct MintFlowView: View {
                     Ids.nestTrustMintScopeSelect, value: { selectedOptionLabel },
                     options: { [L.nests.mintScopePlaceholder] + row.mintOptions.map(mintOptionLabel) }
                 ) { newValue in
-                    selectedOptionLabel = newValue
-                    selectedHolderIndex = 0
+                    pickOption(newValue)
                 }
 
                 if let option = selectedOption, option.holderCandidates.count > 1 {
                     Picker(L.nests.mintHolderPlaceholder, selection: $selectedHolderIndex) {
+                        Text(L.nests.mintHolderPlaceholder).tag(Int?.none)
                         ForEach(Array(option.holderCandidates.enumerated()), id: \.offset) { idx, candidate in
-                            Text(candidate).tag(idx)
+                            Text(candidate).tag(Int?.some(idx))
                         }
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
                     .accessibilityIdentifier(Ids.nestTrustMintHolderSelect)
                     .automationSelect(
-                        Ids.nestTrustMintHolderSelect, value: { String(selectedHolderIndex) }
+                        Ids.nestTrustMintHolderSelect, value: { selectedHolderIndex.map(String.init) ?? "" }
                     ) { newValue in
                         if let idx = Int(newValue) { selectedHolderIndex = idx }
                     }
@@ -931,17 +978,29 @@ struct MintFlowView: View {
                     selectedDurationLabel = newValue
                 }
 
+                // Read BEFORE the confirm: present exactly while the picked
+                // option carries a note (`nests.md` § Mint → *The
+                // materialization option*).
+                if let note = selectedOptionNote {
+                    automationText(Ids.nestTrustMintMaterializeNote, note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 Button(L.nests.mintConfirm) { confirmMint() }
                     .controlSize(.small)
-                    .disabled(selectedOption == nil)
                     .accessibilityIdentifier(Ids.nestTrustMintConfirmButton)
-                    .automationActivate(
-                        Ids.nestTrustMintConfirmButton, isEnabled: { selectedOption != nil }
-                    ) { confirmMint() }
+                    .automationActivate(Ids.nestTrustMintConfirmButton) { confirmMint() }
+                    // The shared draft answer: blocked until a use — and, for a
+                    // use several services can hold, its holder — is picked
+                    // (`nests.md` § Errors & edge cases).
+                    .faunaPossible(mintAnswer)
                     // Arming is local: `nest-trust-grant-mint-button` reveals
                     // this form and the two scope/holder pickers are buffer —
                     // only the confirm deposits the sealed grant.
                     .faunaGate("fauna.capabilities.mint")
+                FaunaPossibilityReason(mintAnswer)
             }
         }
         .padding(.top, 2)
@@ -950,19 +1009,35 @@ struct MintFlowView: View {
     /// Derived holder: the single candidate; ambiguity → the holder select's
     /// pick (visible iff >1 candidate). Resets the form on dispatch — the
     /// machine re-render supplies the fresh grant list.
+    /// The holder select's pick as the shared `mint_holder` reads it.
+    private var pickedHolder: String? {
+        guard let option = selectedOption, let idx = selectedHolderIndex,
+              option.holderCandidates.indices.contains(idx) else { return nil }
+        return option.holderCandidates[idx]
+    }
+
+    /// `nest-trust-mint-confirm-button`'s shared draft answer.
+    private var mintAnswer: Possibility {
+        mintDraftPossibility(option: selectedOption, pickedHolder: pickedHolder)
+    }
+
+    /// The press asks the shared answer, the holder resolved by the shared
+    /// `mint_holder` (the single candidate, else the select's pick); the form
+    /// closes only once the mint went through — a refused or failed mint keeps
+    /// it open with what was picked, the failure on `error-message`.
     private func confirmMint() {
-        guard let option = selectedOption else { return }
-        let holderBridgeId = option.holderCandidates.count > 1
-            ? option.holderCandidates[selectedHolderIndex]
-            : option.holderCandidates[0]
+        if refusePress(mintAnswer, errorMessage: &vm.errorMessage) { return }
+        guard let option = selectedOption,
+              let holderBridgeId = mintHolder(option: option, picked: pickedHolder) else { return }
         let duration = selectedDuration
         Task {
             await vm.dispatch(.mint(nestId: row.nestId, holderBridgeId: holderBridgeId, scope: option.scope, duration: duration))
+            guard vm.errorMessage == nil else { return }
+            showForm = false
+            selectedDurationLabel = ""
+            selectedOptionLabel = ""
+            selectedHolderIndex = nil
         }
-        showForm = false
-        selectedDurationLabel = ""
-        selectedOptionLabel = ""
-        selectedHolderIndex = 0
     }
 }
 
@@ -980,7 +1055,10 @@ struct CustodyNestItemRow: View {
 
     /// A pending ceremony has minted nothing to revoke: the control is disabled
     /// and the honest-bound note (which would over-promise there) is absent.
-    static func isRevocable(_ row: CustodyHolderRowView) -> Bool { !row.pending }
+    static func revokeAnswer(_ row: CustodyHolderRowView) -> Possibility {
+        custodyHolderRevokePossibility(row: row)
+    }
+    static func isRevocable(_ row: CustodyHolderRowView) -> Bool { revokeAnswer(row).isPossible }
 
     /// The row's `nests-item-label`: the shared short id of the host's hex.
     static func labelText(for row: CustodyHolderRowView) -> String {
@@ -1014,9 +1092,10 @@ struct CustodyNestItemRow: View {
                 Button(L.devices.custodyRevoke, role: .destructive) { revoke() }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
-                    .disabled(!Self.isRevocable(row))
                     .accessibilityIdentifier(Ids.nestTrustCustodyRevokeButton)
-                    .automationActivate(Ids.nestTrustCustodyRevokeButton, isEnabled: { Self.isRevocable(row) }) { revoke() }
+                    .automationActivate(Ids.nestTrustCustodyRevokeButton) { revoke() }
+                    .faunaPossible(Self.revokeAnswer(row))
+                FaunaPossibilityReason(Self.revokeAnswer(row))
                 // The warm explicit restore gesture (`nests.md` § Trust facet —
                 // restore from a custodian nest): the same command as the
                 // page-level form, the row's own address pre-filled.

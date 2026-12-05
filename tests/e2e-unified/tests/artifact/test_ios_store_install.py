@@ -60,12 +60,28 @@ the iPhone so TestFlight installs it afresh.
 
 from __future__ import annotations
 
+import datetime
 import os
+import sys
 from pathlib import Path
 
 import pytest
 
 from common import get_repo_root
+
+def _reader():
+    """The App Store reader on macOS (the tester round's counts and link, read
+    with the fleet's key), or None where this tree does not carry it: it is the
+    fleet's own tool, and where it is absent the run joins through no link and
+    the served reading skips as the environment."""
+    reader = Path(get_repo_root()) / "scripts/_asc_reader.py"
+    if not reader.exists():
+        return None
+    if str(reader.parent) not in sys.path:
+        sys.path.insert(0, str(reader.parent))
+    import importlib
+
+    return importlib.import_module(reader.stem)
 from helpers import ios_store_driver as store
 from helpers.ios_store_driver import run_test
 from helpers.app_surface import skip_environment
@@ -134,11 +150,51 @@ def _runner_env(account: StoreAccount | None = None) -> dict[str, str]:
     return env
 
 
+#: Overrides the link the module reads through the App Store Connect key: a
+#: TestFlight public link handed to the run by environment, never a tracked file.
+TESTER_LINK_ENV = "E2E_IOS_TESTER_LINK"
+
+
 @pytest.fixture(scope="module")
-def store_install(device, repo) -> dict:
-    """Obtain the app the way a tester does: open TestFlight, press Install,
-    wait for TestFlight to show it installed. Returns the device's reading of
-    the install.
+def tester_link() -> tuple[str | None, str]:
+    """The external group's public link the phone joins through
+    (``installers/ios.md`` § The channel, *The tester round*, act 3), as
+    ``(link, "")``, or ``(None, why)``. Read the way ``just ios-tester-link``
+    reads it, or taken from :data:`TESTER_LINK_ENV`. With no link the runner
+    opens TestFlight directly, so an account that joined earlier still installs."""
+    asc = _reader()
+    if asc is None:
+        return None, "this tree carries no App Store reader to read the link with"
+    given = os.environ.get(TESTER_LINK_ENV, "").strip()
+    if given:
+        return asc.tester_link(run=lambda: (0, given.encode()))
+    return asc.tester_link()
+
+
+def _round_reading(version: str | None = None, build: str | None = None) -> dict | None:
+    asc = _reader()
+    if asc is None:
+        return None
+    try:
+        return asc.round_reading(version, build)
+    except (asc.ReadError, OSError, ValueError):
+        return None
+
+
+@pytest.fixture(scope="module")
+def round_before(device) -> dict | None:
+    """The tester round's counts read BEFORE the install, while no build is
+    known: the internal group's tester count is what tells which group served
+    the install (:func:`test_the_install_was_served_by_the_external_group`).
+    None with no key on this machine; it never stops the install itself."""
+    return _round_reading()
+
+
+@pytest.fixture(scope="module")
+def store_install(device, repo, tester_link, round_before) -> dict:
+    """Obtain the app the way a tester does: join through the external group's
+    public link (when one exists), open TestFlight, press Install, wait for
+    TestFlight to show it installed. Returns the device's reading of the install.
 
     An app already on the device is refused: this run must see TestFlight make
     the install, or the first subject fact has no observation behind it.
@@ -149,14 +205,20 @@ def store_install(device, repo) -> dict:
         f"({before}) — this run cannot see TestFlight install it. Delete the app "
         f"from the iPhone and run again."
     )
-    outcome = run_test(repo, device, store.OBTAIN_TEST, _runner_env())
+    link, _why = tester_link
+    env = _runner_env()
+    if link:
+        env["FAUNA_STORE_TESTER_LINK"] = link
+    outcome = run_test(repo, device, store.OBTAIN_TEST, env, secrets=(link or "",))
     _environment_or_fail(outcome)
     after = store.install_classification(device)
     assert after["installed"], (
         f"TestFlight showed the app installed, but devicectl lists no "
         f"{store.FAUNA_BUNDLE_ID} on the device: {after}\n{outcome.log_tail}"
     )
-    return {**after, "obtained_by_testflight_this_run": True}
+    joined = next((m.removeprefix("joined=") for m in outcome.markers if m.startswith("joined=")), None)
+    return {**after, "obtained_by_testflight_this_run": True, "joined_through_link": joined,
+            "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")}
 
 
 def _assert_the_subject(install: dict) -> None:
@@ -174,6 +236,39 @@ def test_testflight_installs_the_store_signed_app(store_install):
     """The obtain half and the subject: TestFlight installed the app, and the
     device reads it as a store delivery, not a developer app."""
     _assert_the_subject(store_install)
+
+
+def test_the_install_was_served_by_the_external_group(store_install, tester_link, round_before):
+    """The tester round's served reading (``installers/ios.md`` § The channel,
+    *The tester round*, act 3): the phone joined through the public link, and
+    the internal testing group read zero testers before AND after the install,
+    so the install can only have come through the external group, after Beta
+    App Review. Only then is the run kept as the baseline the reader on this
+    machine reads a tester's install above (``scripts/_asc_reader.py``,
+    ``record_driver_run``); an internal group holding anyone refuses the record.
+    """
+    _assert_the_subject(store_install)
+    link, why = tester_link
+    if not link:
+        skip_environment(f"the run did not join through the public link: {why}")
+    if store_install.get("joined_through_link") is None:
+        pytest.fail("a link was passed, but the runner reported no `joined=` step", pytrace=False)
+    version, build = store_install.get("version"), store_install.get("bundle_version")
+    if not version or not build:
+        pytest.fail(f"the device reported no version or build for the install: {store_install}", pytrace=False)
+    asc = _reader()
+    if asc is None:
+        skip_environment("this tree carries no App Store reader to read the tester round's counts with")
+    after = _round_reading(str(version), str(build))
+    kind, reason = asc.driver_run_verdict(round_before, after)
+    if kind == "unreadable":
+        skip_environment(f"the served reading needs App Store Connect's counts: {reason}")
+    assert kind == "record", reason
+    kept = asc.record_driver_run(str(version), str(build), after, store_install["at"])
+    assert kept.get("internalTesters") == 0, (
+        f"a run of build {version}+{build} was already kept with the internal group holding "
+        f"{kept.get('internalTesters')} tester(s); the reader keeps the first run of a build"
+    )
 
 
 @pytest.mark.feature("get-the-app")

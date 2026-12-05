@@ -55,12 +55,12 @@ pub fn build(m: Arc<OnboardingMachine>, command: CommandCell) -> (gtk::Box, Rc<d
     let content = gtk::Box::new(Orientation::Vertical, 12);
     content.set_margin_top(32);
     content.set_margin_bottom(32);
-    content.set_margin_start(48);
-    content.set_margin_end(48);
-    content.set_width_request(420);
+    content.set_margin_start(super::widgets::PAGE_SIDE_MARGIN);
+    content.set_margin_end(super::widgets::PAGE_SIDE_MARGIN);
 
     let title = Label::new(Some(strings::SELFHOSTED_TITLE));
     title.add_css_class("title-1");
+    super::widgets::wrap_label(&title);
     title.add_css_class("fauna-accent");
     title.set_halign(gtk::Align::Start);
     content.append(&title);
@@ -82,6 +82,7 @@ pub fn build(m: Arc<OnboardingMachine>, command: CommandCell) -> (gtk::Box, Rc<d
     content.append(&command_label);
 
     let copy_btn = Button::with_label(common::COPY);
+    super::widgets::wrap_button_label(&copy_btn);
     copy_btn.add_css_class("flat");
     copy_btn.set_halign(gtk::Align::Start);
     copy_btn.set_sensitive(false);
@@ -106,6 +107,7 @@ pub fn build(m: Arc<OnboardingMachine>, command: CommandCell) -> (gtk::Box, Rc<d
     button_row.set_margin_top(12);
 
     let restore_cta = Button::with_label(strings::RESTORE_CTA);
+    super::widgets::wrap_button_label(&restore_cta);
     restore_cta.add_css_class("pill");
     restore_cta.set_hexpand(true);
     set_test_id(&restore_cta, ids::RECOVER_RESTORE_CTA);
@@ -126,6 +128,7 @@ pub fn build(m: Arc<OnboardingMachine>, command: CommandCell) -> (gtk::Box, Rc<d
     button_row.append(&restore_cta);
 
     let continue_btn = Button::with_label(strings::SELFHOSTED_CONTINUE);
+    super::widgets::wrap_button_label(&continue_btn);
     continue_btn.add_css_class("suggested-action");
     continue_btn.add_css_class("pill");
     continue_btn.set_hexpand(true);

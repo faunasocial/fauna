@@ -70,6 +70,13 @@ pub enum Page {
     /// (`App::gesture_work`'s `Gesture::Nav(Page::Exit)` arm): instead of
     /// applying a nav, it sets `should_quit` directly.
     Exit,
+    /// The More hub (`ui/README.md` § Navigation model → *Navigation shape per
+    /// class*; ui.yaml `more`): the compact window's fourth bar entry, whose
+    /// page is the list of every destination the bar does not carry
+    /// ([`crate::layout::MORE_PAGES`]). Never in [`Self::ALL`] and never a
+    /// sidebar row: it exists only while the layout class is compact, where
+    /// `more-tab` replaces the sidebar's long tail.
+    More,
 }
 
 impl Page {
@@ -119,7 +126,34 @@ impl Page {
             // …and the same for the gated Family row (`family::TITLE`).
             Page::Family => family::TITLE,
             Page::Exit => common::EXIT_FAUNA,
+            Page::More => common::MORE,
         }
+    }
+
+    /// The page whose [`Self::view_name`] is `name` — how a placement row's
+    /// ui.yaml page key is read back to a page.
+    pub fn from_view_name(name: &str) -> Option<Page> {
+        [
+            Page::Feed,
+            Page::Conversations,
+            Page::Contacts,
+            Page::Profile,
+            Page::Events,
+            Page::Media,
+            Page::Backups,
+            Page::Nostr,
+            Page::Bridges,
+            Page::Notifications,
+            Page::Moderation,
+            Page::Search,
+            Page::Settings,
+            Page::Admin,
+            Page::Family,
+            Page::Exit,
+            Page::More,
+        ]
+        .into_iter()
+        .find(|page| page.view_name() == name)
     }
 
     /// The page's view name in the e2e state protocol
@@ -142,6 +176,7 @@ impl Page {
             Page::Admin => "admin",
             Page::Family => "family",
             Page::Exit => "exit",
+            Page::More => "more",
         }
     }
 
@@ -164,6 +199,7 @@ impl Page {
             Page::Admin => "admin-tab",
             Page::Family => "family-tab",
             Page::Exit => "exit-tab",
+            Page::More => "more-tab",
         }
     }
 }

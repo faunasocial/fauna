@@ -339,8 +339,12 @@ with a **7-day** cancellable `execute_after`, marking its target rows prune-pend
 (idempotence + Layer 2); pending versions stay listable and restorable for the whole
 window; the executor then **soft-prunes** — targets leave the default `versions.list`
 projection but remain recoverable for **30 days** (`purge_after`) via
-`fauna.files.versions.undelete`, with `versions.list { include_pruned: true }` as the
-recovery browse (additive wire, within-major) — and, additive since 2026-10-13,
+`fauna.files.versions.undelete` — the set **owner's** verb alone (the prune ran under the
+owner's policy against the owner's storage, so a member, a writer included, gets the
+`not_found` a missing version yields, and every app offers the button only where
+`MediaMachine::recovery_possibility` answers possible) — with
+`versions.list { include_pruned: true }` as the recovery browse, open to every
+label-audience reader (additive wire, within-major) — and, additive since 2026-10-13,
 `include_superseded: true` serves the purged rows too, their signed statement intact:
 the snapshot restore's licence read, never a listing's (`backup-restore.md` § Security
 Properties → Integrity owns it; `db::VersionScope` carries both flags nest-side); only

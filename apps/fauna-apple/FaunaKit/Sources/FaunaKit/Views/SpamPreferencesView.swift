@@ -29,6 +29,7 @@ public struct SpamPreferencesView: View {
                     Text(L.status.spam.spamThreshold)
                     Slider(value: $vm.spamThreshold, in: 0...1, step: 0.1)
                         .accessibilityIdentifier(Ids.spamThreshold)
+                        .settingsSearchTarget(Ids.spamThreshold)
                         // Slider: read the current value; `select`/`type` parse a
                         // numeric string and set the same bound value a drag would
                         // (clear → "" keeps the current value).
@@ -48,6 +49,7 @@ public struct SpamPreferencesView: View {
                     Text(L.status.spam.phishingThreshold)
                     Slider(value: $vm.phishingThreshold, in: 0...1, step: 0.1)
                         .accessibilityIdentifier(Ids.phishingThreshold)
+                        .settingsSearchTarget(Ids.phishingThreshold)
                         // Slider: read + numeric set (see spam-threshold).
                         .automationSelect(Ids.phishingThreshold,
                                           value: { String(format: "%.1f", vm.phishingThreshold) }) {
@@ -65,10 +67,14 @@ public struct SpamPreferencesView: View {
                     .disabled(vm.spamPrefsLoading)
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier(Ids.saveSpamPrefs)
-                    .automationActivate(Ids.saveSpamPrefs,
-                                        isEnabled: { !vm.spamPrefsLoading }) {
+                    .automationActivate(Ids.saveSpamPrefs) {
                         saveSpam()
                     }
+                    // Offered only while a threshold differs from what the nest
+                    // confirmed (settings.md); outside `automation*` so the
+                    // registry reads the same enabled-ness and reason.
+                    .faunaPossible(vm.saveSpamPrefsAnswer)
+                    FaunaPossibilityReason(vm.saveSpamPrefsAnswer)
                     if vm.spamPrefsSaved {
                         Text(L.common.saved)
                             .foregroundStyle(.green)

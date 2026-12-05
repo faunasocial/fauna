@@ -57,6 +57,22 @@ target lands inside `libs/`, which every `wasm-<name>` build gate keys on by mti
 rewriting an unchanged file would silently mark all of them stale
 (build-system.md § How the gate works).
 
+The placement table (2026-11-21)
+--------------------------------
+
+The Rust target also writes `libs/fauna-ui-ids/src/placement.rs`, the placement table
+(`docs/goal/ui/README.md` § Offer only what is possible → *The presentation answer*):
+one row per (page or onboarding stage, element id) that carries any of the fields —
+a `placement` entry on its node, or a `possibility` / `shown_when` on its registry
+row. How a node's `placement` map resolves for an element (its id, then the component
+it came through, then `"*"`, the node's own map before its page's) is the presentation
+lint's `Node.resolve`, imported from `scripts/lint-ui-presentation.py` like the
+declared set above, so the table and the gate that holds the fields cannot disagree.
+A sub-page's rows are keyed by its page, the key an app reads the table under; two
+nodes of one page placing an id differently is a hard error. A per-class tier map
+writes each named class and `default` for the rest. `possibility: always` writes no
+predicate (`None`): only a named predicate is carried.
+
 Gated features (2026-08-17)
 ---------------------------
 
@@ -209,6 +225,13 @@ GATED_EMISSION: dict[str, dict[str, str]] = {
     # references. ⚠ linux still spells its ids as literals, so its column is not yet
     # evidence about this crate; see dynamic-features.md § Which element IDs belong
     # to a gated feature, rust row.
+    # ⚠ The constants only. The generated PLACEMENTS table (placement.rs) is a
+    # `static` slice the shared presentation answer walks whole, so every id in it
+    # ships in any artifact that links it (apple's store-safe FaunaMacOS, via
+    # fauna-ffi's presentation face). Its rows for a registry member are therefore
+    # emitted behind `#[cfg(feature = "<member>")]` — fauna-ui-ids' own features,
+    # default-ON, forwarded from each consumer's registry feature of the same name
+    # (`emit_placement`).
     "rust": {},
     # Never shipped in any artifact — it is the e2e harness's own copy.
     "python": {},
@@ -351,7 +374,7 @@ def _split(ids: list[str], gated: dict[str, list[str]], target: str) -> tuple[li
     return [i for i in ids if i not in excised], groups
 
 
-def emit_rust(ids: list[str], gated: dict[str, list[str]]) -> list[tuple[str, str]]:
+def emit_rust(ids: list[str], gated: dict[str, list[str]], doc: dict) -> list[tuple[str, str]]:
     plain, _ = _split(ids, gated, "rust")
     out = [
         f"// {BANNER}",
@@ -367,11 +390,162 @@ def emit_rust(ids: list[str], gated: dict[str, list[str]]) -> list[tuple[str, st
         "/// Number of element ids ui.yaml declares.",
         f"pub const COUNT: usize = {len(plain)};",
         "",
+        "// The placement table (docs/goal/ui/README.md § Offer only what is possible →",
+        "// *The presentation answer*), generated from ui.yaml's placement, possibility",
+        "// and shown_when fields into `placement.rs`.",
+        "mod placement;",
+        "pub use placement::{PLACEMENTS, placement};",
+        "",
     ]
     for element_id in plain:
         out.append(f'pub const {scream(element_id)}: &str = "{element_id}";')
     out.append("")
-    return [(TARGET_PATHS["rust"], "\n".join(out))]
+    return [
+        (TARGET_PATHS["rust"], "\n".join(out)),
+        (PLACEMENT_PATH, emit_placement(placement_rows(doc), gated)),
+    ]
+
+
+# ── the placement table ──────────────────────────────────────────────────────
+
+PLACEMENT_PATH = "libs/fauna-ui-ids/src/placement.rs"
+LAYOUT_CLASS_ORDER = ("compact", "medium", "expanded", "large")
+PRESENTATION_LINT = ROOT / "scripts" / "lint-ui-presentation.py"
+_TIER = {"first": "Tier::First", "back": "Tier::Back", "settings": "Tier::Settings"}
+_TIER_SHORT = {"first": "F", "back": "B", "settings": "S"}
+
+
+def _presentation_lint():
+    spec = importlib.util.spec_from_file_location("lint_ui_presentation", PRESENTATION_LINT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _tier_by_class(tier, where: str) -> tuple[str, ...]:
+    """The tier in each layout class, from an unqualified tier or a per-class map."""
+    if isinstance(tier, str):
+        tiers = (tier,) * 4
+    elif isinstance(tier, dict):
+        tiers = tuple(tier.get(cls, tier.get("default")) for cls in LAYOUT_CLASS_ORDER)
+    else:
+        raise SystemExit(f"ui-ids-generate: {where}: tier {tier!r} is neither a tier nor a per-class map")
+    for cls, value in zip(LAYOUT_CLASS_ORDER, tiers):
+        if value not in _TIER:
+            raise SystemExit(
+                f"ui-ids-generate: {where}: no tier for the `{cls}` class ({value!r}) — a "
+                f"per-class map names each class or a `default`, each one of {sorted(_TIER)}."
+            )
+    return tiers
+
+
+def placement_rows(doc: dict) -> list[tuple]:
+    """`(page, id, tiers, surface, shown_when, possibility)` for each (page, element
+    id) carrying any of the fields, sorted by (page, id) — the table's rows."""
+    lint = _presentation_lint()
+    registry = doc.get("elements") or {}
+    components = doc.get("components") or {}
+    rows: dict[tuple[str, str], tuple] = {}
+    where_of: dict[tuple[str, str], str] = {}
+    for section in ("pages", "onboarding"):
+        for name, spec in (doc.get(section) or {}).items():
+            if not isinstance(spec, dict):
+                continue
+            for node in lint.Node(name, spec, components).walk():
+                for element, component in node.ids:
+                    raw = registry.get(element)
+                    raw = raw if isinstance(raw, dict) else {}
+                    entry = node.resolve(element, component)
+                    possibility = raw.get("possibility")
+                    if possibility == lint.ALWAYS:
+                        possibility = None
+                    shown_when = raw.get("shown_when")
+                    if entry is None and possibility is None and shown_when is None:
+                        continue
+                    entry = entry if isinstance(entry, dict) else {}
+                    tiers = _tier_by_class(entry.get("tier", "first"), f"{node.name}: `{element}`")
+                    row = (name, element, tiers, entry.get("surface", "page"), shown_when, possibility)
+                    key = (name, element)
+                    if key in rows and rows[key] != row:
+                        raise SystemExit(
+                            f"ui-ids-generate: `{element}` is placed differently on "
+                            f"{where_of[key]} and {node.name}, but the table holds one row per "
+                            f"(page, element id): give the two nodes one placement."
+                        )
+                    rows.setdefault(key, row)
+                    where_of.setdefault(key, node.name)
+    return [rows[k] for k in sorted(rows)]
+
+
+def _rust_name(value: str | None, where: str) -> str:
+    if value is None:
+        return "None"
+    if not re.fullmatch(r"[A-Za-z0-9_:\-]+", value):
+        raise SystemExit(f"ui-ids-generate: {where}: placement value {value!r} is not a plain name")
+    return f'Some("{value}")'
+
+
+def emit_placement(rows: list[tuple], gated: dict[str, list[str]]) -> str:
+    member_of = {i: key for key, members in gated.items() for i in members}
+    out = [
+        f"// {BANNER}",
+        "//!",
+        "//! The placement table (`docs/goal/ui/README.md` § Offer only what is possible →",
+        "//! *The presentation answer*): one static row per (page, element id) that carries",
+        "//! a ui.yaml `placement` entry, `possibility` or `shown_when`, ordered by",
+        "//! (page, id). A tier or a surface is never written in an app.",
+        "//!",
+        "//! A row whose id belongs to a gated-feature registry member sits behind that",
+        "//! member's cargo feature: the table is a static the presentation answer walks",
+        "//! whole, so an ungated row would ship its id in a store-safe artifact",
+        "//! (scripts/ui-ids-generate.py § GATED_EMISSION, the rust row).",
+        "",
+        "use fauna_core::presentation::{Placement, Tier, TierByClass};",
+        "",
+        "const F: TierByClass = TierByClass::all(Tier::First);",
+        "const B: TierByClass = TierByClass::all(Tier::Back);",
+        "const S: TierByClass = TierByClass::all(Tier::Settings);",
+        "",
+        "const fn row(",
+        "    page: &'static str,",
+        "    id: &'static str,",
+        "    tier: TierByClass,",
+        "    surface: &'static str,",
+        "    shown_when: Option<&'static str>,",
+        "    possibility: Option<&'static str>,",
+        ") -> Placement {",
+        "    Placement { page, id, tier, surface, shown_when, possibility }",
+        "}",
+        "",
+        "/// Every placement row, ordered by (page, id).",
+        "pub static PLACEMENTS: &[Placement] = &[",
+    ]
+    for page, element, tiers, surface, shown_when, possibility in rows:
+        where = f"{page}: `{element}`"
+        if len(set(tiers)) == 1:
+            tier = _TIER_SHORT[tiers[0]]
+        else:
+            tier = "TierByClass { " + ", ".join(
+                f"{cls}: {_TIER[t]}" for cls, t in zip(LAYOUT_CLASS_ORDER, tiers)
+            ) + " }"
+        _rust_name(surface, where)  # the same plain-name check; a surface is never absent
+        if element in member_of:
+            out.append(f'    #[cfg(feature = "{member_of[element]}")]')
+        out.append(
+            f'    row("{page}", "{element}", {tier}, "{surface}", '
+            f"{_rust_name(shown_when, where)}, {_rust_name(possibility, where)}),"
+        )
+    out += [
+        "];",
+        "",
+        "/// The placement row for `id` on `page`, or `None` when it has none (then it",
+        "/// is placed first on its own page — `Presentation::of`'s default).",
+        "pub fn placement(page: &str, id: &str) -> Option<&'static Placement> {",
+        "    fauna_core::presentation::find(PLACEMENTS, page, id)",
+        "}",
+        "",
+    ]
+    return "\n".join(out)
 
 
 def emit_ts(ids: list[str], gated: dict[str, list[str]]) -> list[tuple[str, str]]:
@@ -563,7 +737,8 @@ def main() -> int:
 
     all_ok = True
     for target, emit in TARGETS.items():
-        for path, content in emit(ids, gated):
+        made = emit(ids, gated, doc) if target == "rust" else emit(ids, gated)
+        for path, content in made:
             out = ROOT / path
             if args.check:
                 if not out.exists():

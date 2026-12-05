@@ -15,13 +15,21 @@ The nest is given a public name of its own on purpose. Without one the URL
 would be absent for a second reason (no name to serve under — outcome 3, which
 the image tier witnesses with a relay that really runs), and the test could
 pass on the wrong one.
+
+``standalone_only``: the nest image always runs its relay
+(``docker/s6/fauna-iroh-relay``), so under ``--nest docker`` or ``--nest live``
+a relay IS beside the nest, and a nest with a public name advertises it as soon
+as the relay's channel is up — what the image tier's
+``platform/docker/test_iroh_relay.py::test_nest_info_advertises_relay_capability_and_url``
+asserts. Run against the image, this test passed only when its read beat the
+relay's channel: a race, not the property it names.
 """
 
 import pytest
 
 from clients.ws_rpc_anon_client import WsRpcAnonClient
 
-pytestmark = pytest.mark.tier_3
+pytestmark = [pytest.mark.tier_3, pytest.mark.standalone_only]
 
 #: A public DNS name (`fauna_core::resolve::is_public_dns_name`), so the only
 #: thing between this nest and a relay advertisement is the missing relay.

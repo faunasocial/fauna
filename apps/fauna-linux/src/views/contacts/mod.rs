@@ -92,6 +92,9 @@ pub fn build_contacts_view(
 
     // Inner stack: the existing people split | the address book view.
     let inner = gtk::Stack::new();
+    // The showing segment asks only its own size, never the other's.
+    inner.set_hhomogeneous(false);
+    inner.set_vhomogeneous(false);
     inner.set_vexpand(true);
     inner.set_hexpand(true);
     inner.add_named(&split, Some("people"));

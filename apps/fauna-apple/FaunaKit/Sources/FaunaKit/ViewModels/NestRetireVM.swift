@@ -210,14 +210,36 @@ public final class NestRetireVM {
     }
 
     public func confirm() { runOp { await $0.confirm() } }
-    public func retry() { runOp { await $0.retry() } }
-    public func forceServer() { runOp { await $0.forceServer() } }
+
+    // The shared answers (`docs/goal/ui/README.md` § Offer only what is
+    // possible, rule 6): the view paints from them and the gestures below ask
+    // them first, so neither re-derives "a step failed" or "the offer stands".
+    // No machine yet → nothing to offer.
+
+    /// `retire-retry-button`: absent unless the run stopped on a failed step.
+    public var retryPossibility: Possibility { machine?.retryPossibility() ?? .absent }
+    /// `retire-force-server-button`: absent unless running with the offer standing.
+    public var forceServerPossibility: Possibility { machine?.forceServerPossibility() ?? .absent }
+    /// `retire-back-button`: absent while a run is in flight with no failed step.
+    public var backPossibility: Possibility { machine?.backPossibility() ?? .absent }
+
+    public func retry() {
+        guard retryPossibility.isPossible else { return }
+        runOp { await $0.retry() }
+    }
+
+    public func forceServer() {
+        guard forceServerPossibility.isPossible else { return }
+        runOp { await $0.forceServer() }
+    }
 
     /// Back, as tui settled it: from credentials — and from a run stopped on a
     /// failure (disarming it) — leave the page; from list / confirm one state
-    /// back; never while a step is in flight. Returns whether the page is left.
+    /// back; never while a step is in flight (the shared answer refuses it).
+    /// Returns whether the page is left.
     public func back() -> Bool {
         guard let m = machine else { return true }
+        guard backPossibility.isPossible else { return false }
         switch m.snapshot().phase {
         case .credentials, .running, .done:
             return true

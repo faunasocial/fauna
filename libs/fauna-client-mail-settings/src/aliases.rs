@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use fauna_core::localized::LocalizedText;
+use fauna_core::possibility::Possibility;
 use fauna_mail::aliases::{
     ALIAS_KIND_DISPOSABLE, ALIAS_KIND_EXACT, ALIAS_KIND_FORWARDER, ALIAS_KIND_WILDCARD_PREFIX,
     DEFAULT_RESERVED_LOCAL_PARTS, validate_exact_local_part, validate_wildcard_prefix,
@@ -462,6 +463,89 @@ impl MailAliasesSnapshot {
             audit: None,
         }
     }
+
+    /// Whether a new alias can be created **now** — add, import and the
+    /// disposable mint all create on [`Self::default_domain`], so this one
+    /// answer paints all three and the machine's create asks it too
+    /// (`docs/goal/ui/README.md` § Offer only what is possible, rules 2 and 6;
+    /// `mail-aliases.md`). No canonical exact alias → blocked with
+    /// `mail_aliases.no_default_domain`. Mail being off is the page's entry
+    /// gate (`MailSettingsSnapshot::mail_usable`), not this one; an app with
+    /// no snapshot yet asks `Possibility::once_read(false)`.
+    pub fn create_possibility(&self) -> Possibility {
+        if self.default_domain.is_some() {
+            Possibility::Possible
+        } else {
+            Possibility::blocked(LocalizedText::key("mail_aliases.no_default_domain"))
+        }
+    }
+
+    /// `mail-aliases-add-sheet-submit-button` over the sheet's draft: a create
+    /// waits on [`Self::create_possibility`] (an edit changes a row that
+    /// already has its domain, so it skips that gate); then an exact or
+    /// wildcard pattern — create or edit — must be typed, else blocked with
+    /// `mail_aliases.pattern_required`. A disposable create mints its address,
+    /// so it needs no pattern. `kind` is the sheet's kind (an edit passes the
+    /// row's; anything but `Disposable` on an edit needs its pattern). The
+    /// submit asks it first; an in-flight submit stays the app's own state
+    /// (`docs/goal/ui/README.md` § Offer only what is possible, rule 6).
+    pub fn submit_possibility(&self, editing: bool, kind: AliasKind, pattern: &str) -> Possibility {
+        if !editing {
+            let create = self.create_possibility();
+            if !create.is_possible() {
+                return create;
+            }
+            if kind == AliasKind::Disposable {
+                return Possibility::Possible;
+            }
+        }
+        if pattern.trim().is_empty() {
+            return Possibility::blocked(LocalizedText::key("mail_aliases.pattern_required"));
+        }
+        Possibility::Possible
+    }
+}
+
+/// [`MailAliasesSnapshot::create_possibility`] over FFI (a UniFFI record
+/// carries no methods).
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn mail_aliases_create_possibility(snapshot: MailAliasesSnapshot) -> Possibility {
+    snapshot.create_possibility()
+}
+
+/// [`MailAliasesSnapshot::submit_possibility`] over FFI.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn mail_aliases_submit_possibility(
+    snapshot: MailAliasesSnapshot,
+    editing: bool,
+    kind: AliasKind,
+    pattern: String,
+) -> Possibility {
+    snapshot.submit_possibility(editing, kind, &pattern)
+}
+
+impl AliasView {
+    /// A row's mutating controls — the active toggle, edit, revoke and delete
+    /// (`mail-aliases-list-item-disabled-toggle`, `-edit-button`,
+    /// `-revoke-button`, `-overflow-menu`): the canonical address is the
+    /// account's own and is never changed from this page, so on its row they
+    /// are [`Possibility::Absent`] (the primary-address marker stands in their
+    /// place); every other row offers them. Each of the four actions asks it
+    /// first (`docs/goal/ui/README.md` § Offer only what is possible, rules 2
+    /// and 6; `mail-aliases.md`).
+    pub fn row_controls_possibility(&self) -> Possibility {
+        if self.is_canonical {
+            Possibility::Absent
+        } else {
+            Possibility::Possible
+        }
+    }
+}
+
+/// [`AliasView::row_controls_possibility`] over FFI.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn mail_alias_row_controls_possibility(view: AliasView) -> Possibility {
+    view.row_controls_possibility()
 }
 
 /// Actions the per-app UI dispatches.
@@ -1304,6 +1388,7 @@ mod tests {
         assert_eq!(snap.aliases[1].address, "bob-*@example.net");
         // Default domain comes from the (only) exact alias.
         assert_eq!(snap.default_domain.as_deref(), Some("example.net"));
+        assert_eq!(snap.create_possibility(), Possibility::Possible);
         assert_eq!(snap.status, AliasesStatus::Idle);
         assert!(snap.error.is_none());
     }
@@ -1344,6 +1429,72 @@ mod tests {
         let ordinary = row(0x02, "example.net", "exact", "bob.smith");
         assert!(AliasView::from(canonical).is_canonical);
         assert!(!AliasView::from(ordinary).is_canonical);
+    }
+
+    /// The canonical row offers none of the four mutating controls; every
+    /// other row offers them.
+    #[test]
+    fn row_controls_are_absent_on_the_canonical_row_only() {
+        let mut canonical = row(0x01, "example.net", "exact", "bob");
+        canonical.is_canonical = true;
+        let ordinary = row(0x02, "example.net", "exact", "bob.smith");
+        assert_eq!(
+            mail_alias_row_controls_possibility(AliasView::from(canonical)),
+            Possibility::Absent
+        );
+        assert!(
+            AliasView::from(ordinary)
+                .row_controls_possibility()
+                .is_possible()
+        );
+    }
+
+    /// An edit submit is possible with no default domain; a create waits on it.
+    #[test]
+    fn submit_possibility_bypasses_the_domain_gate_only_when_editing() {
+        let mut snap = MailAliasesSnapshot::empty();
+        assert!(
+            snap.submit_possibility(true, AliasKind::Exact, "shop")
+                .is_possible()
+        );
+        assert_eq!(
+            mail_aliases_submit_possibility(snap.clone(), false, AliasKind::Exact, "shop".into()),
+            Possibility::blocked(LocalizedText::key("mail_aliases.no_default_domain"))
+        );
+        snap.default_domain = Some("example.net".into());
+        assert!(
+            snap.submit_possibility(false, AliasKind::Exact, "shop")
+                .is_possible()
+        );
+    }
+
+    /// An exact or wildcard submit — create or edit — needs a pattern; a
+    /// disposable create mints its address, so it needs none.
+    #[test]
+    fn submit_possibility_needs_a_pattern_unless_minting_a_disposable() {
+        let mut snap = MailAliasesSnapshot::empty();
+        snap.default_domain = Some("example.net".into());
+        let required = Possibility::blocked(LocalizedText::key("mail_aliases.pattern_required"));
+        for kind in [AliasKind::Exact, AliasKind::Wildcard] {
+            for editing in [false, true] {
+                assert_eq!(snap.submit_possibility(editing, kind, ""), required);
+                assert_eq!(snap.submit_possibility(editing, kind, "  "), required);
+                assert!(
+                    snap.submit_possibility(editing, kind, "news-")
+                        .is_possible()
+                );
+            }
+        }
+        assert!(
+            snap.submit_possibility(false, AliasKind::Disposable, "")
+                .is_possible()
+        );
+        // The domain gate answers first on a create.
+        snap.default_domain = None;
+        assert_eq!(
+            snap.submit_possibility(false, AliasKind::Exact, ""),
+            Possibility::blocked(LocalizedText::key("mail_aliases.no_default_domain"))
+        );
     }
 
     #[tokio::test]
@@ -1442,6 +1593,10 @@ mod tests {
         let m = machine_with(vec![]);
         m.hydrate().await.unwrap();
         assert!(m.snapshot().default_domain.is_none());
+        assert_eq!(
+            mail_aliases_create_possibility(m.snapshot()),
+            Possibility::blocked(LocalizedText::key("mail_aliases.no_default_domain"))
+        );
         let err = m
             .dispatch(MailAliasesAction::Create {
                 kind: AliasKind::Exact,

@@ -199,6 +199,21 @@ pub struct LinkReply {
     pub extra: BTreeMap<String, Value>,
 }
 
+impl LinkReply {
+    /// The provider's authorize page to hand to the OS opener when the link
+    /// started an OAuth flow — and only an `https://` one. The URL comes from
+    /// the nest, so it is untrusted: an app that opened any scheme would let a
+    /// compromised nest send the person anywhere (the anti-phishing-redirect
+    /// class that web's `isSafeNavUrl` and
+    /// `fauna_core::subscription::is_safe_payment_url` guard). One definition
+    /// for every app that opens it.
+    pub fn safe_redirect_url(&self) -> Option<&str> {
+        self.redirect_url
+            .as_deref()
+            .filter(|url| url.starts_with("https://"))
+    }
+}
+
 // ── fauna.bridges.link_challenge ────────────────────────────────────
 
 /// Ask the provider for a proof-of-possession challenge the app must have an
@@ -518,6 +533,27 @@ mod tests {
     use super::*;
     use crate::codec::{decode_strict as decode, encode_canonical};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn only_an_https_redirect_is_offered_to_the_opener() {
+        let reply = |url: Option<&str>| LinkReply {
+            linked: false,
+            identity: None,
+            redirect_url: url.map(str::to_string),
+            extra: BTreeMap::new(),
+        };
+        assert_eq!(
+            reply(Some("https://auth.example/oauth/authorize?x=1")).safe_redirect_url(),
+            Some("https://auth.example/oauth/authorize?x=1")
+        );
+        assert_eq!(
+            reply(Some("http://auth.example/")).safe_redirect_url(),
+            None
+        );
+        assert_eq!(reply(Some("javascript:alert(1)")).safe_redirect_url(), None);
+        assert_eq!(reply(Some("file:///etc/passwd")).safe_redirect_url(), None);
+        assert_eq!(reply(None).safe_redirect_url(), None);
+    }
 
     fn sample_reply() -> ListBridgesReply {
         ListBridgesReply {

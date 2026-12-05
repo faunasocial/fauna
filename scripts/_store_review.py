@@ -49,6 +49,69 @@ FIELDS = ("store", "version", "build", "track", "flavour", "state", "since", "re
 
 NOTE_MAX = 400
 
+# ── The named readings (store-review.md § The store legs, *A reading has a name*) ──
+# One registry, name to fixed text: a store reader writes a reading into a
+# cell's note as `<text> (<YYYY-MM-DD>).`, once; a task's proof may name it
+# (`store:<store> <version|any> <state> <reading>` — task-kinds.md § Kinds →
+# *A proof may read the store record*). Only a reader's own in-process write
+# introduces one (`apply(..., readings=…)`); `just store-review` has no flag
+# for it and refuses a `--note` that introduces one (hold (ii)).
+READINGS = {
+    "served": "The external group served the fleet's device",
+    "installed": "An install from outside the fleet's own device",
+    "opened": "The app was opened on a device outside the fleet's own",
+}
+_READING_STAMP = r" \((\d{4}-\d{2}-\d{2})\)\."
+
+
+def reading_sentence(name: str, day: str) -> str:
+    """The dated sentence a reader writes for the reading `name` on `day`."""
+    return f"{READINGS[name]} ({day})."
+
+
+def _reading_hits(note: str):
+    """`(name, sentence or None, date or None)` per occurrence of a reading's
+    fixed text in `note`; the sentence is None where the text stands outside
+    its dated form."""
+    for name, text in READINGS.items():
+        start = 0
+        while (i := note.find(text, start)) >= 0:
+            m = re.match(re.escape(text) + _READING_STAMP, note[i:])
+            yield name, (m.group(0) if m else None), (m.group(1) if m else None)
+            start = i + len(text)
+
+
+def note_readings(note: str) -> dict[str, str]:
+    """`{name: date}` of every registered reading `note` holds as its dated
+    sentence (the first stamp of each)."""
+    out: dict[str, str] = {}
+    for name, sentence, day in _reading_hits(note or ""):
+        if sentence is not None:
+            out.setdefault(name, day)
+    return out
+
+
+def reading_sentences(note: str) -> tuple[str, ...]:
+    """Every registered reading's dated sentence in `note`, in order."""
+    return tuple(s for _n, s, _d in _reading_hits(note or "") if s is not None)
+
+
+def reading_faults(note: str, stored: str, introduced: tuple[str, ...] = ()) -> list[str]:
+    """Why `note` may not be written over a cell whose note is `stored`: a
+    registered reading's text outside its dated sentence, or a dated sentence
+    the stored note does not hold and no reader introduced (`introduced`, a
+    reader's in-process argument)."""
+    out = []
+    for name, sentence, _day in _reading_hits(note or ""):
+        if sentence is None:
+            out.append(f"the note holds the `{name}` reading's text outside its dated sentence")
+        elif sentence not in (stored or "") and sentence not in introduced:
+            out.append(
+                f"the note introduces the `{name}` reading ({sentence!r}); a reading's sentence "
+                "is the store reader's alone — a `--note` may only carry forward one the cell "
+                "already holds (store-review.md § The store legs, *A reading has a name*)")
+    return out
+
 _VERSION = re.compile(r"^\d+\.\d+\.\d+$")
 _ADDRESS = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -169,6 +232,7 @@ def apply(
     flavour: str | None = None,
     note: str | None = None,
     today: _dt.date | None = None,
+    readings: tuple[str, ...] = (),
 ) -> tuple[list[dict], str]:
     """Return (new submissions, "created" | "updated"), or raise RecordError.
 
@@ -177,6 +241,11 @@ def apply(
     track, when the build moves to another of that store's tracks); the build
     identity and flavour of a version never change — a different build is the
     next version (product-version.md § Reships).
+
+    `readings` is a store reader's in-process argument: the dated reading
+    sentences (`READINGS`) its answer introduces into the note. Any other
+    reading sentence the note holds must already be in the cell's stored note
+    (hold (ii) of task-kinds.md § Kinds → *A proof may read the store record*).
     """
     today = today or _dt.date.today()
     if read > today:
@@ -185,6 +254,11 @@ def apply(
         raise RecordError(f"since {since} is in the future")
     out = [dict(s) for s in submissions]
     existing = next((s for s in out if s["store"] == store and s["version"] == version), None)
+    if note is not None:
+        stored = existing.get("note") if existing is not None else ""
+        faults = reading_faults(note, stored if isinstance(stored, str) else "", tuple(readings))
+        if faults:
+            raise RecordError("; ".join(faults))
     if existing is None:
         missing = [n for n, v in (("--track", track), ("--build", build), ("--flavour", flavour), ("--note", note)) if v is None]
         if missing:

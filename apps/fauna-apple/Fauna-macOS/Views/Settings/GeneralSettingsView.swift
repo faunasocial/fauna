@@ -36,6 +36,7 @@ struct GeneralSettingsView: View {
                         set: { setAutostart($0) }
                        ))
                     .accessibilityIdentifier(Ids.settingsAutostartToggle)
+                    .settingsSearchTarget(Ids.settingsAutostartToggle)
                     // Toggle: activate flips through the same writeback a tap uses;
                     // value backs the toggle `state` read ("on"/"off"), one Entry.
                     .automationActivate(Ids.settingsAutostartToggle,
@@ -64,8 +65,11 @@ struct GeneralSettingsView: View {
                 }
 
                 TermsLinkButton(id: Ids.settingsTermsLink)
+                    .settingsSearchTarget(Ids.settingsTermsLink)
 
                 Button(updates.buttonLabel) { updates.check() }
+                    // Inside `.disabled`, so the target's enabled read sees it.
+                    .settingsSearchTarget(Ids.settingsCheckUpdatesButton)
                     .disabled(updates.isChecking)
                     .accessibilityIdentifier(Ids.settingsCheckUpdatesButton)
                     .automationActivate(Ids.settingsCheckUpdatesButton,

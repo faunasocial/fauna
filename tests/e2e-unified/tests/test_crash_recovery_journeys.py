@@ -265,8 +265,9 @@ def test_kill_client_mid_mail_enable_box_recovers(killable_app, crash_nest):
     _relaunch_trusting_nest(app.driver, crash_nest)
     inject_admin_session(app, crash_nest["url"], _admin_secret_hex(crash_nest))
     app.mail_settings.navigate()
-    app.driver.wait_for("mail-settings-enabled-toggle", timeout=15.0)
-    app.driver.click("mail-settings-enabled-toggle")
+    # Live, not merely painted: the toggle is blocked still loading until the
+    # page's first read lands (mail-settings.md § Controls wait for their reads).
+    app.mail_settings._press_enable_toggle()
     app.driver.wait_for("mail-add-credential-name-input", timeout=10.0)
     app.driver.clear_and_type("mail-add-credential-name-input", "Default")
 
@@ -2071,6 +2072,12 @@ def _removals_resumed_at_launch(driver) -> int:
     # the same factory resume; its kill is the FlaUI bridge's hard
     # `DELETE /session` (`WindowsDriver.kill_uncleanly`) and its app log is
     # append-shared across relaunches, which the `>= 1` count below tolerates.
+    # android takes the same `fauna-ffi` factory resume; its kill is
+    # `run-as <package> kill -9` of the launch's own pid
+    # (`AndroidDriver.kill_uncleanly`), the relaunch starts a new
+    # instrumentation bridge over the same filesDir, and the launch line is read
+    # from the on-device `fauna.log.*` files `app_stderr_text` fetches — every
+    # file from the start, which the same `>= 1` count tolerates.
     [
         pytest.param("tui", marks=pytest.mark.tui),
         pytest.param("web", marks=pytest.mark.web),
@@ -2078,6 +2085,7 @@ def _removals_resumed_at_launch(driver) -> int:
         pytest.param("macos", marks=pytest.mark.macos),
         pytest.param("ios", marks=pytest.mark.ios),
         pytest.param("windows", marks=pytest.mark.windows),
+        pytest.param("android", marks=pytest.mark.android),
     ],
     indirect=True,
 )

@@ -516,6 +516,8 @@ public struct RecoveryKitSection: View {
             Button(L.settings.recoveryKit.create) {
                 Task { await vm.createOrReplaceKit(usingHeldPhrase: false) }
             }
+            // Inside `.disabled`, so the target's enabled read sees it.
+            .settingsSearchTarget(Ids.recoveryKitCreateButton)
             .disabled(!status.allowsCreate || vm.busy)
             .accessibilityIdentifier(Ids.recoveryKitCreateButton)
             .automationActivate(Ids.recoveryKitCreateButton,
@@ -609,19 +611,19 @@ public struct RecoveryKitSection: View {
                         onSucceeded: onSucceeded)
                 }
             }
-            .disabled(!vm.stolenArmed)
             .accessibilityIdentifier(Ids.identityStolenButton)
-            .automationActivate(Ids.identityStolenButton,
-                                isEnabled: { vm.stolenArmed }) {
+            .automationActivate(Ids.identityStolenButton) {
                 Task {
                     await vm.succeedWithHeldKit(
                         predecessorActorIdHex: sessionActorIdHex,
                         onSucceeded: onSucceeded)
                 }
             }
+            .faunaPossible(vm.stolenAnswer)
             // The COMMIT gates, not the buffer — the two fields beside it stay
             // typeable with no nest, exactly as account deletion's do.
             .faunaGate("fauna.recovery.succession.submit")
+            FaunaPossibilityReason(vm.stolenAnswer)
         }
     }
 
@@ -630,8 +632,8 @@ public struct RecoveryKitSection: View {
     /// § *Fleet-scope reclamation*, clause (3)(j)):
     /// the line, its type-to-confirm field and its button — all three ONLY
     /// while the runtime's dead read answers non-empty, the veto's shape. The
-    /// line's copy is the shared projection's; the button arms on the confirm
-    /// word alone, and `RecoveryKitVM.letGo()` re-checks it when it fires.
+    /// line's copy is the shared projection's; the button paints from the
+    /// shared `letGoAnswer`, and `RecoveryKitVM.letGo()` asks it again when it fires.
     @ViewBuilder private var letGoAction: some View {
         if let line = vm.letGoStatus {
             automationText(Ids.recoveryKitUnreadableStatus, renderLocalizedText(line))
@@ -642,7 +644,7 @@ public struct RecoveryKitSection: View {
                       text: $vm.letGoConfirmInput)
                 .textFieldStyle(.roundedBorder)
                 #if os(iOS)
-                // The gate compares against an upper-case literal, so the
+                // The shared gate wants the upper-case word exactly, so the
                 // keyboard opens in capitals and autocorrect must not rewrite
                 // what is typed.
                 .textInputAutocapitalization(.characters)
@@ -654,12 +656,15 @@ public struct RecoveryKitSection: View {
             Button(L.settings.recoveryKit.letGo, role: .destructive) {
                 Task { await vm.letGo() }
             }
-            .disabled(!vm.letGoArmed)
             .accessibilityIdentifier(Ids.recoveryKitLetGoButton)
-            .automationActivate(Ids.recoveryKitLetGoButton,
-                                isEnabled: { vm.letGoArmed }) {
+            .automationActivate(Ids.recoveryKitLetGoButton) {
                 Task { await vm.letGo() }
             }
+            // Outside the automation registration, so the registry reads the
+            // same enabled-ness the paint shows (`faunaPossible`'s contract).
+            .disabled(vm.busy)
+            .faunaPossible(vm.letGoAnswer)
+            FaunaPossibilityReason(vm.letGoAnswer)
             // No offline gate: the act ends in the retire door, which the
             // shared table declares OfflineSafe, so nothing here desensitizes.
         }

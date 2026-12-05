@@ -1,0 +1,5 @@
+=== dependency ===
+This version fixes a security issue ({advisory_ids}) and contains only the changes needed for that fix.
+
+=== own-code ===
+This version fixes a security issue in {component} and contains only the changes needed for that fix.

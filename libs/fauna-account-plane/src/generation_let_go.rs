@@ -104,6 +104,30 @@ pub fn unreadable_status(
     })
 }
 
+/// `recovery-kit-let-go-button`'s answer (`docs/goal/ui/README.md`
+/// § Offer only what is possible, rules 2, 4 and 6): absent while nothing is
+/// dead (the line, its field and its button render only while
+/// [`unreadable_status`] answers `Some`), blocked with the prompt that names
+/// [`LET_GO_CONFIRM_WORD`] until the confirm field holds exactly that word,
+/// else possible. Every app paints the button from it and its let-go action
+/// asks it again before [`let_go`] runs (which re-reads each generation dead
+/// in its turn).
+pub fn let_go_possibility(
+    dead: &[DeadGeneration],
+    confirm_word: &str,
+) -> fauna_core::possibility::Possibility {
+    use fauna_core::possibility::Possibility;
+    if dead.is_empty() {
+        return Possibility::Absent;
+    }
+    if confirm_word != LET_GO_CONFIRM_WORD {
+        return Possibility::blocked(fauna_core::localized::LocalizedText::key(
+            "settings.recovery_kit.let_go_confirm_placeholder",
+        ));
+    }
+    Possibility::Possible
+}
+
 /// What one [`let_go`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LetGoReport {
@@ -431,5 +455,27 @@ mod tests {
         let undated = unreadable_status(&[dead(3, None, 11)], fmt).expect("dead");
         assert_eq!(undated.key, KEY_UNREADABLE_STATUS_UNDATED);
         assert_eq!(undated.args["rows"], "11");
+    }
+
+    /// Absent with nothing dead, whatever was typed; blocked on anything but
+    /// the exact word; possible only on it.
+    #[test]
+    fn the_let_go_arms_on_a_dead_generation_and_the_exact_word() {
+        use fauna_core::possibility::Possibility;
+        assert_eq!(
+            let_go_possibility(&[], LET_GO_CONFIRM_WORD),
+            Possibility::Absent
+        );
+        let some = [dead(1, None, 2)];
+        assert!(let_go_possibility(&some, LET_GO_CONFIRM_WORD).is_possible());
+        for typed in ["", "let go", "LET GO ", "LETGO"] {
+            assert_eq!(
+                let_go_possibility(&some, typed)
+                    .reason()
+                    .map(|r| r.key.as_str()),
+                Some("settings.recovery_kit.let_go_confirm_placeholder"),
+                "{typed:?} must not arm the let-go"
+            );
+        }
     }
 }

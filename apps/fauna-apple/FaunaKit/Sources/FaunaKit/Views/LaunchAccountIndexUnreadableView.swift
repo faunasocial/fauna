@@ -47,21 +47,27 @@ public struct LaunchAccountIndexUnreadableView: View {
 
     public var body: some View {
         VStack(spacing: 16) {
-            switch (refusal, confirming) {
-            case (.newerBuild, _):
+            // Which verdict's text reads is the refusal's (what the page says);
+            // whether a reset is OFFERED is the shared answer's (absent on a
+            // newer build's index), and the reveal-then-confirm step picks
+            // which of the two buttons shows.
+            let startOver = accountIndexStartOverPossibility(refusal: refusal)
+            if !startOver.isShown {
                 warning(L.onboarding.launch.indexNewerBuild)
-            case (.malformed, false):
+            } else if !confirming {
                 warning(L.onboarding.launch.indexMalformed)
                 Button(L.onboarding.launch.indexMalformedReset) { onStartOver() }
                     .accessibilityIdentifier(Ids.accountIndexResetButton)
                     .automationActivate(Ids.accountIndexResetButton) { onStartOver() }
-            case (.malformed, true):
+                    .faunaPossible(startOver)
+            } else {
                 warning(L.onboarding.launch.indexMalformedResetResidual)
                 Button(L.onboarding.launch.indexMalformedResetConfirm, role: .destructive) {
                     onConfirmStartOver()
                 }
                 .accessibilityIdentifier(Ids.accountIndexResetConfirmButton)
                 .automationActivate(Ids.accountIndexResetConfirmButton) { onConfirmStartOver() }
+                .faunaPossible(startOver)
                 ErrorBanner(message: error ?? "")
             }
         }

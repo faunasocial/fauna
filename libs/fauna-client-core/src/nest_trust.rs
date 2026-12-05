@@ -1086,6 +1086,97 @@ where
     }
 }
 
+/// Why [`verify_held_pin_possession`] refused the connection. Every variant
+/// means the connection is dropped before any request rides it.
+#[cfg(feature = "auth-ceremony")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldPinError {
+    /// A transport fault: nothing was proven either way; the caller may retry.
+    Transport { reason: String },
+    /// The nest's 4426 close ended the read: the app is too old for the nest
+    /// (`version-compatibility.md` § Dimension 4). A verdict about the app.
+    AppOutdated { reason: String },
+    /// The identity verdict (`transport-trust.md` § Pre-claim surfacing,
+    /// rule 1): the box proved an identity other than the pinned one and no
+    /// rotation chain bridges the two (`seen` is that identity, `fork` the
+    /// chain's fork evidence), or it proved none while a pin exists (`seen`
+    /// is `None`: a withheld binding, one that fails verification, or a
+    /// refusal of the handshake kind).
+    Identity {
+        pinned: [u8; 32],
+        seen: Option<[u8; 32]>,
+        fork: bool,
+        reason: String,
+    },
+}
+
+/// Hold the box on this **pre-identity** connection to the pin this install
+/// already keeps for `host` — the web wizard's pre-claim check when no
+/// first-contact root is held (`transport-trust.md` § Pre-claim surfacing,
+/// *Web*).
+///
+/// **It never mints a pin.** With no pin for `host` it returns `Ok(())`
+/// without sending anything: the first provable pin stays the login
+/// ceremony's ([`run_pinned_silent_challenge`]) and the claim's. With a pin
+/// it reads the box's possession-proven identity ([`read_login_binding`],
+/// one `fauna.auth.nest_handshake` round trip) and compares; a differing
+/// identity gets the same rotation-chain bridge the web login runs
+/// ([`try_rotation_repin`], over this same connection), so a committed
+/// deployment-seed rotation moves the pin and passes, and everything else is
+/// the verdict. A pin only ever adds this check — it never relaxes one.
+///
+/// Target-agnostic on purpose although only the wasm connector calls it:
+/// the rule is then executable by this crate's native tests.
+#[cfg(feature = "auth-ceremony")]
+pub async fn verify_held_pin_possession<R>(
+    client: &R,
+    host: &str,
+    pins: &dyn NestIdentityPinStore,
+) -> Result<(), HeldPinError>
+where
+    R: fauna_protocol::RpcRequester,
+    R::Error: fauna_protocol::RpcErrorClass,
+{
+    let Some(pinned) = pins.get(host) else {
+        return Ok(());
+    };
+    let withheld = |reason: String| HeldPinError::Identity {
+        pinned,
+        seen: None,
+        fork: false,
+        reason,
+    };
+    let seen = match read_login_binding(client, None).await {
+        Ok(id) => id,
+        Err(LoginBindingError::Transport(e)) => {
+            let reason = e.to_string();
+            return Err(
+                if fauna_protocol::RpcErrorClass::is_subprotocol_mismatch(&e) {
+                    HeldPinError::AppOutdated { reason }
+                } else {
+                    HeldPinError::Transport { reason }
+                },
+            );
+        }
+        // Downgrade protection: a box that refuses the kind, answers without
+        // a binding or serves one that does not verify must not get past a
+        // pin by proving nothing ([`WebIdentityError::Withdrawn`]'s rule).
+        Err(e) => return Err(withheld(e.to_string())),
+    };
+    if seen == pinned {
+        return Ok(());
+    }
+    match try_rotation_repin(client, host, pins, pinned, seen).await {
+        RotationRepin::Repinned { .. } => Ok(()),
+        fetched => Err(HeldPinError::Identity {
+            pinned,
+            seen: Some(seen),
+            fork: matches!(fetched, RotationRepin::Fork),
+            reason: WebIdentityError::Changed { pinned, seen }.to_string(),
+        }),
+    }
+}
+
 /// The **pinned** flavour of the shared silent-challenge ceremony — the web
 /// TOFU-pin model (`docs/goal/architecture/security.md` § Transport trust) folded into `fauna_protocol::auth::run_silent_challenge`:
 /// the nest's identity is read off the connection through
@@ -2434,6 +2525,149 @@ mod rotation_tests {
             };
             Ok(serde_json::from_value(serde_json::to_value(reply).unwrap()).unwrap())
         }
+    }
+
+    // ---- verify_held_pin_possession: the web wizard's pre-claim pin check ----
+
+    /// A requester that must never be asked anything.
+    #[cfg(feature = "auth-ceremony")]
+    struct SilentNest;
+
+    #[cfg(feature = "auth-ceremony")]
+    impl fauna_protocol::RpcRequester for SilentNest {
+        type Error = HandshakeErr;
+        async fn request<Req, Reply>(
+            &self,
+            kind: &'static str,
+            _payload: Req,
+        ) -> Result<Reply, Self::Error>
+        where
+            Req: serde::Serialize,
+            Reply: serde::de::DeserializeOwned,
+        {
+            panic!("no pin is held, so nothing may be sent (got {kind})");
+        }
+    }
+
+    #[cfg(feature = "auth-ceremony")]
+    #[tokio::test]
+    async fn held_pin_check_sends_nothing_and_mints_nothing_without_a_pin() {
+        let host = "https://unpinned.example";
+        let pins = MemoryPinStore::new();
+        assert_eq!(
+            verify_held_pin_possession(&SilentNest, host, &pins).await,
+            Ok(())
+        );
+        assert_eq!(pins.get(host), None, "the pre-claim check never pins");
+    }
+
+    #[cfg(feature = "auth-ceremony")]
+    #[tokio::test]
+    async fn held_pin_check_passes_the_box_that_proves_the_pinned_identity() {
+        let nest = key(1);
+        let host = "https://pinned.example";
+        let pins = MemoryPinStore::new();
+        pins.set(host, id(&nest));
+        let client = HandshakeNest::serving(nest);
+        assert_eq!(
+            verify_held_pin_possession(&client, host, &pins).await,
+            Ok(())
+        );
+    }
+
+    #[cfg(feature = "auth-ceremony")]
+    #[tokio::test]
+    async fn held_pin_check_is_the_verdict_when_the_box_proves_nothing() {
+        let nest = key(1);
+        let host = "https://withheld.example";
+        let pins = MemoryPinStore::new();
+        pins.set(host, id(&nest));
+
+        let mut omits = HandshakeNest::serving(nest.clone());
+        omits.omit_binding = true;
+        let mut rejects = HandshakeNest::serving(nest.clone());
+        rejects.reject = true;
+        // Claims the pinned identity, cannot sign for it.
+        let mut forges = HandshakeNest::serving(key(2));
+        forges.claims = Some(id(&nest));
+        for client in [omits, rejects, forges] {
+            let got = verify_held_pin_possession(&client, host, &pins).await;
+            assert!(
+                matches!(
+                    got,
+                    Err(HeldPinError::Identity {
+                        seen: None,
+                        fork: false,
+                        ..
+                    })
+                ),
+                "a box proving nothing must not get past a pin, got {got:?}"
+            );
+        }
+        assert_eq!(pins.get(host), Some(id(&nest)), "the pin never moves");
+    }
+
+    #[cfg(feature = "auth-ceremony")]
+    #[tokio::test]
+    async fn held_pin_check_reports_a_4426_close_as_the_app_outdated() {
+        let nest = key(1);
+        let host = "https://newer.example";
+        let pins = MemoryPinStore::new();
+        pins.set(host, id(&nest));
+        let mut client = HandshakeNest::serving(nest);
+        client.close_4426 = true;
+        assert_eq!(
+            verify_held_pin_possession(&client, host, &pins).await,
+            Err(HeldPinError::AppOutdated {
+                reason: "this app is out of date".into()
+            })
+        );
+    }
+
+    #[cfg(feature = "auth-ceremony")]
+    #[tokio::test]
+    async fn held_pin_check_bridges_a_rotation_and_refuses_any_other_change() {
+        let (old, new) = (key(11), key(12));
+        let rotated = |chain| RotatedCeremonyNest {
+            chain,
+            new: new.clone(),
+            spki: [0x42u8; 32],
+            challenge_nonce: [0x24u8; 32],
+        };
+
+        // A committed rotation: the pin moves to the head and the check passes.
+        let host = "https://rotated-wizard.example";
+        let pins = MemoryPinStore::new();
+        pins.set(host, id(&old));
+        let nest = rotated(vec![hop(&old, &new, 1)]);
+        assert_eq!(verify_held_pin_possession(&nest, host, &pins).await, Ok(()));
+        assert_eq!(pins.get(host), Some(id(&new)));
+        assert_eq!(pins.rotation_seq(host), Some(1));
+
+        // No chain: the verdict, naming both identities; the pin stays.
+        let host = "https://changed-wizard.example";
+        pins.set(host, id(&old));
+        let got = verify_held_pin_possession(&rotated(vec![]), host, &pins).await;
+        assert!(
+            matches!(
+                &got,
+                Err(HeldPinError::Identity { pinned, seen: Some(seen), fork: false, .. })
+                    if *pinned == id(&old) && *seen == id(&new)
+            ),
+            "a changed identity with no bridge is the verdict, got {got:?}"
+        );
+        assert_eq!(pins.get(host), Some(id(&old)));
+
+        // Fork evidence rides the verdict.
+        let host = "https://forked-wizard.example";
+        pins.set_rotation_accepted(host, id(&old), 1);
+        let nest = rotated(vec![hop(&key(10), &key(13), 1), hop(&old, &new, 2)]);
+        let got = verify_held_pin_possession(&nest, host, &pins).await;
+        assert!(
+            matches!(got, Err(HeldPinError::Identity { fork: true, .. })),
+            "fork evidence must ride the verdict, got {got:?}"
+        );
+        assert_eq!(pins.get(host), Some(id(&old)), "fork never moves the pin");
     }
 
     #[cfg(feature = "auth-ceremony")]

@@ -1,21 +1,9 @@
-// The mail-import wizard's snapshot-driven controls, kept out of the component
-// so a Deno test can pin them (`MailImportSection.svelte` is the only caller;
-// tui's twins are `progress_step_elements`, `forget_source_element` and
-// `settings::apply_mail_import_snapshot`).
-
-/** A failed import is a record, not a run (`docs/goal/behavior/mailbox-migration.md`
- *  § A failed import is a record the wizard shows until the user moves on): the
- *  Progress step offers none of Pause / Resume / Restart / Cancel and one
- *  control, Dismiss — `mail-import-dismiss-button`. */
-export function isFailedImport(sessionState: string | null | undefined): boolean {
-  return sessionState === 'Errored';
-}
-
-/** The restart offer (§ Resume protocol step 4): shown only while the machine
- *  holds a source mailbox the old provider rebuilt. */
-export function restartOffered(rebuilt: string[] | null | undefined): boolean {
-  return (rebuilt?.length ?? 0) > 0;
-}
+// The mail-import wizard's snapshot-driven Source drafts, kept out of the
+// component so a Deno test can pin them (`MailImportSection.svelte` is the only
+// caller; tui's twin is `settings::apply_mail_import_snapshot`). The wizard's
+// controls (Pause / Resume / Restart / Cancel, Dismiss, Forget) paint from the
+// shared snapshot answers, not from anything here
+// (`mail-possibility-contract.test.ts`).
 
 export interface RememberedSourceSnapshot {
   source_remembered: boolean;

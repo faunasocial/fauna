@@ -146,6 +146,116 @@ pub fn mint_option_label(o: JsValue) -> Result<JsValue, JsValue> {
     to_js(&fauna_client_pair::mint_option_label(&o))
 }
 
+/// `nests-add-submit-button`: `fauna_client_pair::link_input_possibility`
+/// (`docs/goal/ui/nests.md` § Errors & edge cases) — blocked with the field's
+/// reason on a blank draft. The `Possibility` JSON the SPA's
+/// `paintPossibility` reads.
+#[wasm_bindgen(js_name = linkInputPossibility)]
+pub fn link_input_possibility(raw: &str) -> Result<JsValue, JsValue> {
+    to_js(&fauna_client_pair::link_input_possibility(raw))
+}
+
+/// `nests-forward-retry-button` and `nests-forward-discard-button`:
+/// `fauna_client_pair::forward_queue_actions_possibility` over the snapshot's
+/// `forward_queue` (`null` when none is reported — absent, nothing queued).
+#[wasm_bindgen(js_name = forwardQueueActionsPossibility)]
+pub fn forward_queue_actions_possibility(queue: JsValue) -> Result<JsValue, JsValue> {
+    let queue: Option<fauna_client_pair::ForwardQueueStatus> =
+        if queue.is_null() || queue.is_undefined() {
+            None
+        } else {
+            Some(from_js(queue)?)
+        };
+    to_js(&fauna_client_pair::forward_queue_actions_possibility(queue))
+}
+
+/// `nests-custody-restore-submit-button`:
+/// `fauna_client_pair::custody_restore_submit_possibility` — blocked on a
+/// blank address.
+#[wasm_bindgen(js_name = custodyRestoreSubmitPossibility)]
+pub fn custody_restore_submit_possibility(address: &str) -> Result<JsValue, JsValue> {
+    to_js(&fauna_client_pair::custody_restore_submit_possibility(
+        address,
+    ))
+}
+
+/// `nests-item-unlink-button`: `LinkedNestRow::unlink_possibility` — absent
+/// on the home row. `row` is a snapshot `home`/`pairings` entry.
+#[wasm_bindgen(js_name = linkedNestUnlinkPossibility)]
+pub fn linked_nest_unlink_possibility(row: JsValue) -> Result<JsValue, JsValue> {
+    let row: fauna_client_pair::LinkedNestRow = from_js(row)?;
+    to_js(&row.unlink_possibility())
+}
+
+/// `nest-trust-blessed-toggle`: `LinkedNestRow::blessed_possibility` —
+/// absent on a pairing row.
+#[wasm_bindgen(js_name = linkedNestBlessedPossibility)]
+pub fn linked_nest_blessed_possibility(row: JsValue) -> Result<JsValue, JsValue> {
+    let row: fauna_client_pair::LinkedNestRow = from_js(row)?;
+    to_js(&row.blessed_possibility())
+}
+
+/// `nest-trust-grant-mint-button`: `LinkedNestRow::mint_possibility` —
+/// absent with an empty mint catalog.
+#[wasm_bindgen(js_name = linkedNestMintPossibility)]
+pub fn linked_nest_mint_possibility(row: JsValue) -> Result<JsValue, JsValue> {
+    let row: fauna_client_pair::LinkedNestRow = from_js(row)?;
+    to_js(&row.mint_possibility())
+}
+
+/// `nest-trust-grant-keep-button`: `TrustGrantRow::keep_possibility` —
+/// absent unless the grant is unattested.
+#[wasm_bindgen(js_name = trustGrantKeepPossibility)]
+pub fn trust_grant_keep_possibility(grant: JsValue) -> Result<JsValue, JsValue> {
+    let grant: fauna_client_pair::TrustGrantRow = from_js(grant)?;
+    to_js(&grant.keep_possibility())
+}
+
+/// `nest-trust-generation-restore`: `TrustGenerationRow::restore_possibility`
+/// — absent on an unreachable row.
+#[wasm_bindgen(js_name = trustGenerationRestorePossibility)]
+pub fn trust_generation_restore_possibility(generation: JsValue) -> Result<JsValue, JsValue> {
+    let generation: fauna_client_pair::TrustGenerationRow = from_js(generation)?;
+    to_js(&generation.restore_possibility())
+}
+
+/// `nest-trust-custody-revoke-button` and `custody-holder-revoke-button`:
+/// `CustodyHolderRowView::revoke_possibility` — blocked while the ceremony is
+/// pending (`devices.custody_revoke_pending`).
+#[wasm_bindgen(js_name = custodyHolderRevokePossibility)]
+pub fn custody_holder_revoke_possibility(row: JsValue) -> Result<JsValue, JsValue> {
+    let row: fauna_client_capabilities::custody_view::CustodyHolderRowView = from_js(row)?;
+    to_js(&row.revoke_possibility())
+}
+
+/// `fauna_client_pair::mint_holder` — the holder a mint of `o` targets: its
+/// only candidate, else the one `picked` among several (`null` until a
+/// still-listed one is picked). `o` is a `LinkedNestRow.mint_options` entry.
+#[wasm_bindgen(js_name = mintHolder)]
+pub fn mint_holder(o: JsValue, picked: Option<String>) -> Result<Option<String>, JsValue> {
+    let o: fauna_client_pair::TrustMintOption = from_js(o)?;
+    Ok(fauna_client_pair::mint_holder(
+        &o,
+        picked.filter(|p| !p.is_empty()),
+    ))
+}
+
+/// `nest-trust-mint-confirm-button`: `fauna_client_pair::mint_draft_possibility`
+/// over the picked option (`null` before a use is picked) and the holder
+/// select's pick (`null`/`""` before one).
+#[wasm_bindgen(js_name = mintDraftPossibility)]
+pub fn mint_draft_possibility(o: JsValue, picked: Option<String>) -> Result<JsValue, JsValue> {
+    let o: Option<fauna_client_pair::TrustMintOption> = if o.is_null() || o.is_undefined() {
+        None
+    } else {
+        Some(from_js(o)?)
+    };
+    to_js(&fauna_client_pair::mint_draft_possibility(
+        o,
+        picked.filter(|p| !p.is_empty()),
+    ))
+}
+
 /// `fauna_client_pair::mint_option_note` — the note the mint flow shows
 /// before the confirm for this option (the materialization option's honesty
 /// copy), or `null` when it carries none.
@@ -378,7 +488,15 @@ impl WasmLinkedNestsMachine {
                     Some(backup_connect),
                     crate::account_runtime::period_key_store(),
                 )
-                .with_folder_names(folder_names),
+                .with_folder_names(folder_names)
+                // The pairing-mark door: `fauna.state.pairing-mark` over the
+                // same handle, so a link or an unlink in this tab repaints a
+                // sibling's open Nests page.
+                .with_pairing_marks(std::sync::Arc::new(
+                    fauna_account_seams::pairing_marks::PlanePairingMarks::new(
+                        crate::account_runtime::handle,
+                    ),
+                )),
             ),
         })
     }

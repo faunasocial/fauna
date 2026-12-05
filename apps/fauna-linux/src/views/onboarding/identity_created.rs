@@ -23,12 +23,12 @@ pub fn build(m: Arc<OnboardingMachine>, append: bool) -> (gtk::Box, Rc<dyn Fn()>
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
     content.set_margin_top(32);
     content.set_margin_bottom(32);
-    content.set_margin_start(48);
-    content.set_margin_end(48);
-    content.set_width_request(400);
+    content.set_margin_start(super::widgets::PAGE_SIDE_MARGIN);
+    content.set_margin_end(super::widgets::PAGE_SIDE_MARGIN);
 
     let title = gtk::Label::new(Some(strings::TITLE));
     title.add_css_class("title-2");
+    super::widgets::wrap_label(&title);
     title.set_halign(gtk::Align::Start);
     content.append(&title);
 
@@ -56,6 +56,7 @@ pub fn build(m: Arc<OnboardingMachine>, append: bool) -> (gtk::Box, Rc<dyn Fn()>
     {
         let label_ref = secret_label.clone();
         let copy_btn = gtk::Button::with_label(crate::i18n::strings::p2p::COPY_TO_CLIPBOARD);
+        super::widgets::wrap_button_label(&copy_btn);
         copy_btn.add_css_class("flat");
         copy_btn.set_halign(gtk::Align::Start);
         crate::testid::set_test_id(&copy_btn, ids::SECRET_KEY_COPY_BTN);
@@ -89,6 +90,7 @@ pub fn build(m: Arc<OnboardingMachine>, append: bool) -> (gtk::Box, Rc<dyn Fn()>
     action_row.set_margin_top(12);
 
     let back_btn = gtk::Button::with_label(crate::i18n::strings::common::BACK);
+    super::widgets::wrap_button_label(&back_btn);
     crate::testid::set_test_id(&back_btn, ids::IDENTITY_CREATED_BACK_BUTTON);
     {
         let m = m.clone();
@@ -99,6 +101,7 @@ pub fn build(m: Arc<OnboardingMachine>, append: bool) -> (gtk::Box, Rc<dyn Fn()>
     action_row.append(&back_btn);
 
     let continue_btn = gtk::Button::with_label(strings::CONTINUE);
+    super::widgets::wrap_button_label(&continue_btn);
     continue_btn.add_css_class("suggested-action");
     crate::testid::set_test_id(&continue_btn, ids::IDENTITY_CONTINUE_BUTTON);
     {

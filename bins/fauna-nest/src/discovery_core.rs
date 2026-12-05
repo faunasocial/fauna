@@ -103,6 +103,9 @@ pub struct NestInfo {
     /// [`newest_release`]; see
     /// [`fauna_protocol::discovery::NestInfoReply::newest_release`].
     pub newest_release: Option<String>,
+    /// The newest release holding each app's file — [`newest_release_for`];
+    /// see [`fauna_protocol::discovery::NestInfoReply::newest_release_for`].
+    pub newest_release_for: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// The newest published release this nest knows of, for `nest.info`
@@ -123,6 +126,24 @@ pub fn newest_release(state: &AppState) -> Option<String> {
         .borrow()
         .as_ref()
         .and_then(|status| status.newest_release().map(str::to_owned))
+}
+
+/// The newest release holding each app's file, for `nest.info`
+/// (`installers/README.md` § Knowing a newer version is out → *Only a
+/// release that holds this app's file*): read off the same watch channel as
+/// [`newest_release`], `None` while the check has no answer. A harness seed
+/// of [`newest_release`] answers `None` here, so an app reading a seeded
+/// nest compares the seeded version alone, as against an older nest.
+pub fn newest_release_for(state: &AppState) -> Option<std::collections::BTreeMap<String, String>> {
+    #[cfg(feature = "test-hooks")]
+    if crate::release_test_hook::is_seeded() {
+        return None;
+    }
+    state
+        .update_status
+        .borrow()
+        .as_ref()
+        .and_then(|status| status.newest_release_for().cloned())
 }
 
 /// The build/version capability set this nest advertises on
@@ -232,6 +253,12 @@ pub fn capabilities_for(payments: bool, relay: bool, p2p_share: bool, zaps: bool
         // call failed" and skip cleanly rather than rotate into unreadability
         // (see the token's doc-comment).
         fauna_protocol::discovery::capability::SUBSCRIPTION_PERIOD_ROTATE.to_string(),
+        // Always-on: every nest reader of a manifest's chunk list walks a
+        // paged root's pages (`crate::manifest_walk`) — garbage collection
+        // first, so a root never reads as chunkless and deletes a file — and
+        // the page door is built. Engines write paged manifests only to a nest
+        // advertising this (see the token's doc-comment).
+        fauna_protocol::discovery::capability::PAGED_MANIFESTS.to_string(),
     ];
     // RELAY (P2P relay path): advertised iff the relay backend can actually serve.
     // Since the WireGuard stack's deletion (2026-08-23) that means iroh alone:
@@ -495,6 +522,7 @@ pub async fn nest_info_core(state: &AppState) -> NestInfo {
         registration,
         iroh_relay_url,
         newest_release: newest_release(state),
+        newest_release_for: newest_release_for(state),
     }
 }
 
@@ -1221,6 +1249,7 @@ mod tests {
                 capability::FILE_SYNC,
                 capability::SPAM_MODEL_SEALED_AT_REST,
                 capability::PEER_SYNC,
+                capability::PAGED_MANIFESTS,
             ] {
                 assert!(
                     capability::supports(&caps, always),
@@ -1381,16 +1410,20 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(None);
         state.update_status = rx;
         // Behind the newest release, and at it: the same answer either way.
+        let newest_for: std::collections::BTreeMap<String, String> =
+            [("tui-linux".to_owned(), "9.9.8".to_owned())].into();
         tx.send_replace(Some(fauna_update::UpdateStatus::Available {
             version: "9.9.9".into(),
             release_url: "https://example.com/v9.9.9".into(),
+            newest_for: newest_for.clone(),
         }));
-        assert_eq!(
-            nest_info_core(&state).await.newest_release.as_deref(),
-            Some("9.9.9")
-        );
+        let info = nest_info_core(&state).await;
+        assert_eq!(info.newest_release.as_deref(), Some("9.9.9"));
+        // Each app's newest release holding its file rides beside it.
+        assert_eq!(info.newest_release_for.as_ref(), Some(&newest_for));
         tx.send_replace(Some(fauna_update::UpdateStatus::UpToDate {
             newest: Some("9.9.9".into()),
+            newest_for: Default::default(),
         }));
         let info = nest_info_core(&state).await;
         assert_eq!(info.newest_release.as_deref(), Some("9.9.9"));
@@ -1400,7 +1433,10 @@ mod tests {
             "the field is the release's version, never this build's"
         );
         // The repository has published nothing: still nothing to tell.
-        tx.send_replace(Some(fauna_update::UpdateStatus::UpToDate { newest: None }));
+        tx.send_replace(Some(fauna_update::UpdateStatus::UpToDate {
+            newest: None,
+            newest_for: Default::default(),
+        }));
         assert_eq!(nest_info_core(&state).await.newest_release, None);
     }
 

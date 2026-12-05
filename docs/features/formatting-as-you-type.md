@@ -43,7 +43,7 @@ Stamped 2026-09-26 at 175da50d99.
 
 | Outcome | Surface | Witness | Newest outcome |
 |---|---|---|---|
-| 1 | app | `tests/e2e-unified/tests/test_compose_live_styling.py::test_compose_styles_markdown_as_you_type` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): skipped |
+| 1 | app | `tests/e2e-unified/tests/test_compose_live_styling.py::test_compose_styles_markdown_as_you_type` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): skipped, tui (macos): skipped |
 | 2 | app | `tests/e2e-unified/tests/test_conversations_marker_toggle.py::test_compose_hides_inline_markers_by_default_and_toggle_reveals` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): skipped |
-| 3 | app | `tests/e2e-unified/tests/test_compose_live_styling.py::test_moving_the_caret_into_formatted_text_brings_its_marks_back` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): skipped |
+| 3 | app | `tests/e2e-unified/tests/test_compose_live_styling.py::test_moving_the_caret_into_formatted_text_brings_its_marks_back` | web (linux): passed, linux (linux): passed, windows (windows): passed, macos (macos): passed, ios (macos): passed, tui (linux): skipped, tui (macos): skipped |
 <!-- features-render:end -->

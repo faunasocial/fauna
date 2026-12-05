@@ -47,7 +47,8 @@ use fauna_ui_ids as ids;
 use std::sync::Arc;
 
 use fauna_client_mail_settings::{
-    MailListMembersMachine, MailListMembersSnapshot, MemberStatus, MemberView, member_status_label,
+    MailListMembersMachine, MailListMembersSnapshot, MemberView, member_resubscribe_possibility,
+    member_status_label, member_unsubscribe_possibility,
 };
 use fauna_i18n::strings::mail_lists as t;
 
@@ -90,6 +91,24 @@ pub struct MailListMembersState {
 }
 
 impl MailListMembersState {
+    /// Whether the row control for `address` is offered — the shared
+    /// `member_unsubscribe_possibility` (or, `unsubscribe` false,
+    /// `member_resubscribe_possibility`) over its status; a member no longer
+    /// in the snapshot offers neither. The two row actions ask it first.
+    pub(super) fn member_control_offered(&self, address: &str, unsubscribe: bool) -> bool {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.members.iter().find(|m| m.address == address))
+            .is_some_and(|m| {
+                if unsubscribe {
+                    member_unsubscribe_possibility(m.status)
+                } else {
+                    member_resubscribe_possibility(m.status)
+                }
+                .is_possible()
+            })
+    }
+
     /// Point the page at `list_id_hex` and build its machine. A no-op when the
     /// selection is already current, so a repeat nav does not churn the machine
     /// (and does not drop the snapshot it already painted).
@@ -229,11 +248,14 @@ pub(super) fn mail_list_members_elements(state: &SettingsState) -> Vec<Element> 
             )
             .labelled(t::ADD_MEMBER_PLACEHOLDER),
         );
-        els.push(Element::gesture_button(
-            ids::MAIL_LIST_MEMBERS_ADD_SHEET_SUBMIT_BUTTON,
-            t::ADD_MEMBER_SUBMIT,
-            true,
-            Gesture::Settings(Action::MailListMembersAddSubmit),
+        els.push(super::mail::gated_button(
+            Element::gesture_button(
+                ids::MAIL_LIST_MEMBERS_ADD_SHEET_SUBMIT_BUTTON,
+                t::ADD_MEMBER_SUBMIT,
+                true,
+                Gesture::Settings(Action::MailListMembersAddSubmit),
+            ),
+            fauna_client_mail_settings::member_add_possibility(m.address_input.clone()),
         ));
         els.push(Element::gesture_button(
             ids::MAIL_LIST_MEMBERS_ADD_SHEET_CANCEL_BUTTON,
@@ -253,11 +275,14 @@ pub(super) fn mail_list_members_elements(state: &SettingsState) -> Vec<Element> 
             )
             .labelled(t::IMPORT_PLACEHOLDER),
         );
-        els.push(Element::gesture_button(
-            ids::MAIL_LIST_MEMBERS_IMPORT_SHEET_SUBMIT_BUTTON,
-            t::IMPORT_SUBMIT,
-            true,
-            Gesture::Settings(Action::MailListMembersImportSubmit),
+        els.push(super::mail::gated_button(
+            Element::gesture_button(
+                ids::MAIL_LIST_MEMBERS_IMPORT_SHEET_SUBMIT_BUTTON,
+                t::IMPORT_SUBMIT,
+                true,
+                Gesture::Settings(Action::MailListMembersImportSubmit),
+            ),
+            fauna_client_mail_settings::member_import_possibility(m.import_input.clone()),
         ));
         els.push(Element::gesture_button(
             ids::MAIL_LIST_MEMBERS_IMPORT_SHEET_CANCEL_BUTTON,
@@ -309,7 +334,6 @@ pub(super) fn mail_list_members_elements(state: &SettingsState) -> Vec<Element> 
 /// list, which is only correct while both families paint once per row. Each
 /// control's *dispatch* carries the member's address, never an index.
 fn member_row_elements(view: &MemberView) -> Vec<Element> {
-    let subscribed = view.status == MemberStatus::Subscribed;
     let status = crate::wizard::localized(&member_status_label(view.status));
     vec![
         Element::label(ids::MAIL_LIST_MEMBERS_LIST_ITEM, view.address.clone()),
@@ -325,17 +349,25 @@ fn member_row_elements(view: &MemberView) -> Vec<Element> {
                 .unwrap_or_default(),
         ),
         Element::label(ids::MAIL_LIST_MEMBERS_LIST_ITEM_STATUS, status),
-        Element::gesture_button(
-            ids::MAIL_LIST_MEMBERS_LIST_ITEM_UNSUBSCRIBE_BUTTON,
-            t::UNSUBSCRIBE,
-            subscribed,
-            Gesture::Settings(Action::MailListMembersUnsubscribe(view.address.clone())),
+        // The shared `member_unsubscribe_possibility` /
+        // `member_resubscribe_possibility` over the row's status.
+        super::mail::gated_button(
+            Element::gesture_button(
+                ids::MAIL_LIST_MEMBERS_LIST_ITEM_UNSUBSCRIBE_BUTTON,
+                t::UNSUBSCRIBE,
+                true,
+                Gesture::Settings(Action::MailListMembersUnsubscribe(view.address.clone())),
+            ),
+            member_unsubscribe_possibility(view.status),
         ),
-        Element::gesture_button(
-            ids::MAIL_LIST_MEMBERS_LIST_ITEM_RESUBSCRIBE_BUTTON,
-            t::RESUBSCRIBE,
-            !subscribed,
-            Gesture::Settings(Action::MailListMembersResubscribe(view.address.clone())),
+        super::mail::gated_button(
+            Element::gesture_button(
+                ids::MAIL_LIST_MEMBERS_LIST_ITEM_RESUBSCRIBE_BUTTON,
+                t::RESUBSCRIBE,
+                true,
+                Gesture::Settings(Action::MailListMembersResubscribe(view.address.clone())),
+            ),
+            member_resubscribe_possibility(view.status),
         ),
     ]
 }
@@ -343,6 +375,7 @@ fn member_row_elements(view: &MemberView) -> Vec<Element> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fauna_client_mail_settings::MemberStatus;
 
     fn member(address: &str, status: MemberStatus) -> MemberView {
         MemberView {

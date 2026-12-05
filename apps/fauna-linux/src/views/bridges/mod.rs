@@ -132,6 +132,10 @@ pub fn build_bridges_view(
                 );
             }
             *open_detail.borrow_mut() = Some((bridge_id.clone(), handles));
+            // The open bridge is the page's selection; a press on it pushes
+            // its detail in a collapsed split, the one already open included.
+            crate::layout_class::note_selection(&sp, Some(&bridge_id));
+            crate::layout_class::show_detail(&sp);
             c.fetch_bridge_follows(&bridge_id);
             if supports_follow_requests {
                 c.fetch_bridge_follow_requests(&bridge_id);

@@ -65,11 +65,11 @@ pub fn group_name_signing_bytes(
     authorization: &[u8],
 ) -> Result<Vec<u8>, Error> {
     let core_bytes = canonical_encode(core)?;
-    let mut out = Vec::with_capacity(GROUP_NAME_SIG_CONTEXT.len() + 64);
-    out.extend_from_slice(GROUP_NAME_SIG_CONTEXT);
-    out.extend_from_slice(blake3::hash(&core_bytes).as_bytes());
-    out.extend_from_slice(blake3::hash(authorization).as_bytes());
-    Ok(out)
+    Ok(crate::group_record_sig::signing_bytes(
+        GROUP_NAME_SIG_CONTEXT,
+        &core_bytes,
+        authorization,
+    ))
 }
 
 impl GroupNameRecord {
@@ -138,10 +138,85 @@ pub fn verify_group_name(
         &record.authorization,
         core.stamped_at_ms,
     )?;
-    let signed =
-        group_name_signing_bytes(core, &record.authorization).map_err(|e| e.to_string())?;
+    // Over the core bytes as they arrived, never a re-encode of the parsed
+    // core (decision 10): a field this build does not name stays signed.
+    let received = crate::group_record_sig::received_core(value)?;
+    let signed = crate::group_record_sig::signing_bytes(
+        GROUP_NAME_SIG_CONTEXT,
+        received,
+        &record.authorization,
+    );
     if !crate::identity::verify_detached(&device, &signed, &record.signature) {
         return Err("set name signature does not verify".into());
     }
     Ok(HonouredGroupName { device, record })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{Capability, DeviceAuthorization, Timestamp};
+    use crate::encoding::{EmbedAsBytes, sign_envelope};
+    use crate::group_record_sig::test_support::with_unknown_core_field;
+    use crate::identity::ActorKeypair;
+
+    const SCOPE: [u8; 32] = [0x5d; 32];
+
+    /// Decision 10: a newer authority device's name whose core carries a
+    /// field this build does not name verifies over the received core span
+    /// and is honoured by the fields it knows; the field changed after
+    /// signing is refused at the signature.
+    #[test]
+    fn a_core_field_this_build_does_not_name_verifies_over_the_received_bytes() {
+        let alice = ActorKeypair::from_secret([0x01; 32]);
+        let authority = GroupAuthority::build(&SCOPE, &alice.actor_id(), &[], []);
+        let device = SigningKey::from_bytes(&[0xA1; 32]);
+        let cert = DeviceAuthorization {
+            actor_id: alice.actor_id(),
+            device_key: device.verifying_key().to_bytes(),
+            capabilities: vec![Capability::RenewBearer],
+            created_at: Timestamp(1_000),
+            expires_at: None,
+        };
+        let (bytes, env) = sign_envelope(&alice, &cert).unwrap();
+        let carriage = canonical_encode(&EmbedAsBytes::from_signed(bytes, env)).unwrap();
+        let record = GroupNameRecord::sign(
+            GroupNameCore {
+                scope_id: SCOPE,
+                name: "Family photos".into(),
+                stamped_at_ms: 1_700_000_000_000,
+            },
+            &device,
+            carriage,
+        )
+        .unwrap();
+        let value = canonical_encode(&record).unwrap();
+        assert_eq!(
+            verify_group_name(&SCOPE, &value, &authority)
+                .unwrap()
+                .record,
+            record
+        );
+        let newer = with_unknown_core_field(
+            &value,
+            GROUP_NAME_SIG_CONTEXT,
+            Some(&device),
+            "zz_later_field",
+            fauna_cbor::Value::String("later".into()),
+        );
+        let honoured = verify_group_name(&SCOPE, &newer, &authority)
+            .expect("a newer author's name verifies over the core it arrived as");
+        assert_eq!(honoured.name(), "Family photos");
+        let relayed = with_unknown_core_field(
+            &newer,
+            GROUP_NAME_SIG_CONTEXT,
+            None,
+            "zz_later_field",
+            fauna_cbor::Value::String("lateR".into()),
+        );
+        assert_eq!(
+            verify_group_name(&SCOPE, &relayed, &authority).unwrap_err(),
+            "set name signature does not verify"
+        );
+    }
 }

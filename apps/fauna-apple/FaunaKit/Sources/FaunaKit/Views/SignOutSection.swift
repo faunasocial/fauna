@@ -65,6 +65,7 @@ public struct SignOutSection: View {
                     confirming = true
                 }
                 .accessibilityIdentifier(Ids.signOutButton)
+                .settingsSearchTarget(Ids.signOutButton)
                 .automationActivate(Ids.signOutButton) { confirming = true }
 
                 if confirming {

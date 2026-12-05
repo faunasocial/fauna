@@ -10,7 +10,6 @@
   --accent-strong: #245337;
   --accent-soft: #dcead9;
   --sky: #cfe6f2;
-  --sky-deep: #7fb5d5;
   --bark: #6b4f3a;
   --sun: #f4c95d;
   --border: #e0d8c3;
@@ -18,15 +17,6 @@
   --meadow-hill-1: #7fb069;
   --meadow-hill-2: #5d9152;
   --meadow-hill-3: #3e7c4f;
-  /* The walled garden behind the talk-slide meadow (scene/Wall.astro). */
-  --wall: #a3a6a8;
-  --wall-mortar: #969a9d;
-  --wall-edge: #75787b;
-  --wall-inside: #62666a;
-  /* The clearing scene (scene/OutsideTheWalls.astro): pond water and clouds. */
-  --pond: #6fa8cc;
-  --pond-sheen: #b6d8ec;
-  --cloud: #ffffff;
   --font: 'Nunito Variable', 'Nunito', ui-rounded, 'Hiragino Maru Gothic ProN',
     Quicksand, Comfortaa, -apple-system, 'Segoe UI', Roboto, sans-serif;
   --font-mono: ui-monospace, 'SF Mono', 'Fira Code', monospace;
@@ -36,13 +26,8 @@
   color-scheme: light dark;
 }
 
-/* `daylight` on <html> (Base.astro's prop) pins the page to the light
-   palette — the talk slides are presented on a projector in a lit room, so
-   they must look the same whatever the presenting laptop prefers. */
-:root.daylight { color-scheme: light; }
-
 @media (prefers-color-scheme: dark) {
-  :root:not(.daylight) {
+  :root {
     --bg: #20251e;
     --bg-surface: #2a3027;
     --bg-alt: #262c23;
@@ -53,7 +38,6 @@
     --accent-strong: #a8d6b2;
     --accent-soft: #33402f;
     --sky: #2e3a44;
-    --sky-deep: #4a6a82;
     --bark: #a07d5e;
     --sun: #d9b356;
     --border: #3d443a;
@@ -61,13 +45,6 @@
     --meadow-hill-1: #4a6b41;
     --meadow-hill-2: #3c5936;
     --meadow-hill-3: #2e4a2f;
-    --wall: #6e7275;
-    --wall-mortar: #636769;
-    --wall-edge: #4f5356;
-    --wall-inside: #3c4043;
-    --pond: #3f5d70;
-    --pond-sheen: #6d8fa3;
-    --cloud: #93a9b8;
   }
 }
 

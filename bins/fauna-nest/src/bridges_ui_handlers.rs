@@ -571,9 +571,43 @@ fn link_handler() -> RpcHandler {
                 .link(&state, &actor_hex, &req.mode, req.params)
                 .await
                 .map_err(bridge_error_to_rpc)?;
+            // A reply that only names the provider's authorize page stored
+            // nothing: that link's nudge is the callback's.
+            if resp.linked {
+                notify_link_changed(&state, &actor_id);
+            }
             encode_reply(&resp)
         })
     })
+}
+
+/// The link nudge (`bridges.md` § Linking a Bluesky account (OAuth) → *A
+/// committed link change is pushed*): after a link or an unlink commits,
+/// every connected socket of the actor hears `fauna.bridges.push.link_changed`
+/// so the app that started the link — and a page open on another of the
+/// user's devices — re-reads `fauna.bridges.list`. Hint-less and best-effort:
+/// the reconnect and `ResyncRequired` sweeps and the page's own re-read on a
+/// visit are the backstops. Sent after the write commits, never before: an app
+/// that re-reads early would find the old state and no second nudge.
+pub(crate) fn notify_link_changed(state: &AppState, actor_id: &[u8; 32]) {
+    state.ws.notify_push(
+        actor_id,
+        fauna_protocol::PushEvent::BridgeLinkChanged(
+            fauna_protocol::push_events::BridgeLinkChangedPayload::default(),
+        ),
+    );
+}
+
+/// [`notify_link_changed`] for a caller that holds the actor as the hex string
+/// a provider's OAuth state carries (the HTTP callback, which has no
+/// authenticated actor of its own). A string that is not 32 bytes of hex names
+/// no actor, so nobody is told.
+#[cfg(feature = "bluesky")]
+pub(crate) fn notify_link_changed_hex(state: &AppState, actor_hex: &str) {
+    let mut actor_id = [0u8; 32];
+    if hex::decode_to_slice(actor_hex, &mut actor_id).is_ok() {
+        notify_link_changed(state, &actor_id);
+    }
 }
 
 // ── fauna.bridges.link_challenge ───────────────────────────────
@@ -634,6 +668,7 @@ fn unlink_handler() -> RpcHandler {
                 .unlink(&state, &actor_hex)
                 .await
                 .map_err(bridge_error_to_rpc)?;
+            notify_link_changed(&state, &actor_id);
             encode_reply(&UnlinkReply {
                 ok: true,
                 extra: Default::default(),

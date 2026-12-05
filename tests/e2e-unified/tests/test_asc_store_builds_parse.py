@@ -85,6 +85,37 @@ def test_builds_parse_with_processing_and_testflight_state():
     assert groups["External"]["internal"] is False and groups["External"]["builds"] == []
 
 
+def test_the_tester_round_counts_are_read_and_nothing_naming_a_tester_is_kept():
+    out = _ok(FIXTURE)
+    builds = {b["id"]: b for b in out["builds"]}
+    one = builds[BUILD_1]
+    assert (one["installCount"], one["sessionCount"], one["inviteCount"]) == (2, 5, 1), "summed over every data point"
+    assert builds[BUILD_2]["usageUnreadable"] == NOT_READABLE, "a 403 on a build's usage is a note"
+    assert "installCount" not in builds[BUILD_2]
+    groups = {g["name"]: g for g in out["betaGroups"]}
+    assert groups["Internal"]["testerCount"] == 2, "the tester-id list's total, not the page's length"
+    assert "publicLinkEnabled" not in groups["Internal"]
+    ext = groups["External"]
+    assert (ext["publicLinkEnabled"], ext["publicLinkLimit"]) == (True, 100)
+    assert (ext["linkAccepted"], ext["linkViews"]) == (3, 9)
+    assert "testerCount" not in ext
+    text = json.dumps(out)
+    assert "tester-redacted" not in text, "a tester id is dropped unread"
+    assert "publicLink\"" not in text and "https://" not in text, "the link itself is never printed"
+
+
+def test_unreadable_tester_and_link_reads_are_notes(tmp_path):
+    replies = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    replies["/v1/betaGroups/grp-int/relationships/betaTesters"] = {"_status": 403, "_body": "forbidden"}
+    replies["/v1/betaGroups/grp-ext/metrics/publicLinkUsages"] = {"_status": 403, "_body": "forbidden"}
+    fixture = tmp_path / "replies.json"
+    fixture.write_text(json.dumps(replies), encoding="utf-8")
+    groups = {g["name"]: g for g in _ok(fixture)["betaGroups"]}
+    assert groups["Internal"]["testersUnreadable"] == NOT_READABLE
+    assert groups["External"]["linkUsageUnreadable"] == NOT_READABLE
+    assert groups["External"]["publicLinkEnabled"] is True, "the group's own attributes still read"
+
+
 def test_unreadable_groups_are_a_note(tmp_path):
     replies = json.loads(FIXTURE.read_text(encoding="utf-8"))
     replies["/v1/betaGroups"] = {"_status": 403, "_body": "forbidden"}

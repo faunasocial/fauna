@@ -1,7 +1,9 @@
 """The store legs' shared command line (docs/goal/architecture/installers/store-review.md § The store legs).
 
   store-legs.py text <store> <name> <version>   print the text a leg sends, or refuse (exit 1)
-  store-legs.py furthest <store>                print `testing` or `public`
+  store-legs.py furthest <store> [--settings <toml>]  print `testing` or `public`, or refuse (exit 1)
+  store-legs.py texts <store> <furthest> <version> <dir>
+                                                write every text the leg needs to <dir>/<name>.txt, or none (exit 1)
   store-legs.py add <artifact> <legs|->         validate each leg (a JSON object per line) and append it to store-legs.json
 
 A refusal prints one `store-legs: <what> FAILED — <why>` line on stderr and
@@ -29,8 +31,15 @@ def main(argv: list[str]) -> int:
         if cmd == "text" and len(rest) == 3:
             sys.stdout.write(sl.read_text(*rest) + "\n")
             return 0
+        if cmd == "texts" and len(rest) == 4:
+            names = sl.write_texts(rest[0], rest[1], rest[2], Path(rest[3]))
+            print(f"store-legs: texts OK — {rest[0]} {rest[1]}: {', '.join(names)}")
+            return 0
         if cmd == "furthest" and len(rest) == 1:
             print(sl.furthest(rest[0]))
+            return 0
+        if cmd == "furthest" and len(rest) == 3 and rest[1] == "--settings":
+            print(sl.furthest(rest[0], Path(rest[2])))
             return 0
         if cmd == "add" and len(rest) == 2:
             raw = sys.stdin.read() if rest[1] == "-" else Path(rest[1]).read_text(encoding="utf-8")

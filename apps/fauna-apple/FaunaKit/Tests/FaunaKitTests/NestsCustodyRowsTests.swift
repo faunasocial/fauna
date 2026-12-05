@@ -46,8 +46,23 @@ import Testing
     }
 
     @Test func aPendingCeremonyDisablesTheRevoke() {
-        #expect(CustodyNestItemRow.isRevocable(row(nestUrl: "wss://n")))
-        #expect(!CustodyNestItemRow.isRevocable(row(nestUrl: "wss://n", pending: true)))
+        // Painted from the shared answer: possible, then blocked with its reason.
+        #expect(CustodyNestItemRow.revokeAnswer(row(nestUrl: "wss://n")).isPossible)
+        let blocked = CustodyNestItemRow.revokeAnswer(row(nestUrl: "wss://n", pending: true))
+        #expect(blocked.isShown && !blocked.isPossible)
+        #expect(blocked.reasonText != nil)
+    }
+
+    @Test func theUnlinkIsAbsentOnTheHomeRowAndPossibleOnAPairing() {
+        func nest(isHome: Bool) -> LinkedNestRow {
+            LinkedNestRow(
+                nestId: "ab", capabilities: [], expiresAt: nil, createdAt: 0, label: nil,
+                nestUrl: nil, isHome: isHome, trustGrants: [], trustHistory: [], lens: .now,
+                availableHolders: [], mintOptions: [], mintDefaultDuration: .standard,
+                trustBackups: [], trustGenerations: [])
+        }
+        #expect(!NestItemRow.unlinkAnswer(nest(isHome: true)).isShown)
+        #expect(NestItemRow.unlinkAnswer(nest(isHome: false)).isPossible)
     }
 
     @Test func theBadgeMarksOnlyTheMatchingNest() {

@@ -232,10 +232,25 @@ pub fn sync_selection_to_page(list_box: &gtk::ListBox, page: &str) {
 }
 
 /// Show the Admin sidebar row. Call this when admin status is confirmed.
+/// Production paints the row through [`paint_admin_sidebar_row`]; this is the
+/// walk tests' shorthand for "the admin entry is open".
+#[cfg(test)]
 pub fn show_admin_sidebar_row(list_box: &gtk::ListBox) {
+    paint_admin_sidebar_row(list_box, true);
+}
+
+/// Paint the Admin sidebar row (`admin-tab`) from the shared admin-entry
+/// answer (`fauna_client_account::admin_entry_possibility`): absent for a
+/// non-admin, never a disabled row (`docs/goal/ui/README.md` § Offer only
+/// what is possible, rule 2; `admin.md` § Errors & edge cases).
+pub fn paint_admin_sidebar_row(list_box: &gtk::ListBox, is_admin: bool) {
     let admin_index = SidebarItem::ALL.len() as i32; // index 11 (after the 11 standard items)
     if let Some(row) = list_box.row_at_index(admin_index) {
-        row.set_visible(true);
+        crate::possible::paint(
+            &row,
+            None,
+            fauna_client_account::admin_entry_possibility(is_admin),
+        );
     }
 }
 
@@ -260,6 +275,81 @@ pub fn family_sidebar_row_shown(list_box: &gtk::ListBox) -> bool {
     list_box
         .row_at_index(family_index)
         .is_some_and(|row| row.is_visible())
+}
+
+/// The gated entries as the compact Settings root carries them (ui.yaml
+/// `navigation.gated_tabs`; `docs/goal/ui/README.md` § Navigation model): in
+/// compact the main sidebar is hidden, so `admin-tab` and `family-tab` sit
+/// inside Settings, Admin then Family as on the sidebar.
+///
+/// Each entry follows its sidebar row's gate rather than carrying one of its
+/// own: its `visible` and `sensitive` are bound to the row that
+/// [`paint_admin_sidebar_row`] / [`show_family_sidebar_row`] paint, so the two
+/// can never disagree. The returned box is shown only while the class is
+/// compact (`layout_class::Shell::apply`), when the sidebar row is not — so
+/// each id shows once at every class. Activating an entry calls `on_select`,
+/// the sidebar's own row selection, the one nav door every page takes.
+pub fn build_compact_gated_entries(
+    sidebar: &gtk::ListBox,
+    on_select: impl Fn(SidebarItem) + 'static,
+) -> gtk::Box {
+    let items = [SidebarItem::Admin, SidebarItem::Family];
+    let list = gtk::ListBox::new();
+    list.set_selection_mode(gtk::SelectionMode::None);
+    list.add_css_class("navigation-sidebar");
+    for (offset, item) in items.iter().enumerate() {
+        let row = build_sidebar_row(*item);
+        row.set_activatable(true);
+        if let Some(gate) = sidebar.row_at_index((SidebarItem::ALL.len() + offset) as i32) {
+            for property in ["visible", "sensitive"] {
+                gate.bind_property(property, &row, property)
+                    .sync_create()
+                    .build();
+            }
+        }
+        list.append(&row);
+    }
+    list.connect_row_activated(move |_, row| {
+        if let Some(item) = items.get(row.index() as usize) {
+            on_select(*item);
+        }
+    });
+    let entries = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    entries.append(&list);
+    entries.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    entries.set_visible(false);
+    entries
+}
+
+/// Paint the main nav as a narrow icon rail (`rail`, the `medium` layout
+/// class — `ui/README.md` § Navigation model: icons, the label on hover or
+/// focus) or as the labelled sidebar. The row keeps its `{page}-tab` id and
+/// its label widget either way; only the label's paint moves to the tooltip.
+pub fn set_rail(list_box: &gtk::ListBox, rail: bool) {
+    let mut index = 0;
+    while let Some(row) = list_box.row_at_index(index) {
+        index += 1;
+        let Some(hbox) = row.child().and_downcast::<gtk::Box>() else {
+            continue;
+        };
+        let Some(label) = hbox.last_child().and_downcast::<gtk::Label>() else {
+            continue;
+        };
+        label.set_visible(!rail);
+        if let Some(icon) = hbox.first_child() {
+            icon.set_margin_end(if rail { 0 } else { 12 });
+        }
+        // Centred in the rail, the row's own padding is all the margin it
+        // needs: the labelled margins would push it past the rail's width.
+        hbox.set_margin_start(if rail { 0 } else { 12 });
+        hbox.set_margin_end(if rail { 0 } else { 12 });
+        hbox.set_halign(if rail {
+            gtk::Align::Center
+        } else {
+            gtk::Align::Fill
+        });
+        row.set_tooltip_text(rail.then(|| label.text()).as_deref());
+    }
 }
 
 /// Build a single sidebar row: icon + label in a horizontal box.

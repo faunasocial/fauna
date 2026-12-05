@@ -88,6 +88,7 @@ public struct MailListMembersView: View {
             }
             Button(L.mailLists.addMemberButton) { showingAddSheet = true }
                 .accessibilityIdentifier(Ids.mailListMembersAddButton)
+                .settingsSearchTarget(Ids.mailListMembersAddButton)
                 .automationActivate(Ids.mailListMembersAddButton) { showingAddSheet = true }
             Button(L.mailLists.importButton) { openImportSheet() }
                 .accessibilityIdentifier(Ids.mailListMembersImportButton)
@@ -163,27 +164,21 @@ public struct MailListMembersView: View {
                 Button(L.mailLists.unsubscribe) {
                     unsubscribe(member)
                 }
-                .disabled(member.status != .subscribed)
                 .accessibilityIdentifier(Ids.mailListMembersListItemUnsubscribeButton)
-                .automationActivate(
-                    Ids.mailListMembersListItemUnsubscribeButton,
-                    isEnabled: { member.status == .subscribed }
-                ) { unsubscribe(member) }
+                .automationActivate(Ids.mailListMembersListItemUnsubscribeButton) { unsubscribe(member) }
                 // Unlike the aliases toggle, the two directions are two separate
-                // controls here, each with its own status predicate — so each
-                // declares its own kind and no discriminant is needed. The gate
-                // folds into the call site's predicate, never replacing it.
+                // controls here, each with its own shared answer
+                // (`member_unsubscribe_possibility` / `member_resubscribe_possibility`)
+                // — so each declares its own kind and no discriminant is needed.
                 .faunaGate("fauna.bridges.unsubscribe_list_member")
+                .faunaPossible(memberUnsubscribePossibility(status: member.status))
                 Button(L.mailLists.resubscribe) {
                     resubscribe(member)
                 }
-                .disabled(member.status != .unsubscribed)
                 .accessibilityIdentifier(Ids.mailListMembersListItemResubscribeButton)
-                .automationActivate(
-                    Ids.mailListMembersListItemResubscribeButton,
-                    isEnabled: { member.status == .unsubscribed }
-                ) { resubscribe(member) }
+                .automationActivate(Ids.mailListMembersListItemResubscribeButton) { resubscribe(member) }
                 .faunaGate("fauna.bridges.resubscribe_list_member")
+                .faunaPossible(memberResubscribePossibility(status: member.status))
             }
             .controlSize(.small)
         }
@@ -192,10 +187,15 @@ public struct MailListMembersView: View {
     }
 
     private func unsubscribe(_ member: MemberView) {
+        // Rule 7: the press asks the shared answer the paint asked.
+        if refusePress(memberUnsubscribePossibility(status: member.status),
+                       errorMessage: &vm.errorMessage) { return }
         Task { await vm.dispatch(.unsubscribe(address: member.address)) }
     }
 
     private func resubscribe(_ member: MemberView) {
+        if refusePress(memberResubscribePossibility(status: member.status),
+                       errorMessage: &vm.errorMessage) { return }
         Task { await vm.dispatch(.resubscribe(address: member.address)) }
     }
 
@@ -236,13 +236,12 @@ struct MailListMemberAddSheet: View {
                 Button(submitting ? "…" : L.mailLists.addMemberSubmit) {
                     Task { await submit() }
                 }
-                .disabled(submitting || address.trimmingCharacters(in: .whitespaces).isEmpty)
                 .accessibilityIdentifier(Ids.mailListMembersAddSheetSubmitButton)
-                .automationActivate(
-                    Ids.mailListMembersAddSheetSubmitButton,
-                    isEnabled: { !submitting && !address.trimmingCharacters(in: .whitespaces).isEmpty }
-                ) { Task { await submit() } }
+                .automationActivate(Ids.mailListMembersAddSheetSubmitButton) { Task { await submit() } }
                 .faunaGate("fauna.bridges.add_list_member")
+                .faunaPossible(submitAnswer)
+                .disabled(submitting)
+                FaunaPossibilityReason(submitAnswer)
                 Button(L.mailLists.addMemberCancel, role: .cancel) { dismiss() }
                     .accessibilityIdentifier(Ids.mailListMembersAddSheetCancelButton)
                     .automationActivate(Ids.mailListMembersAddSheetCancelButton) { dismiss() }
@@ -251,7 +250,13 @@ struct MailListMemberAddSheet: View {
         .formStyle(.grouped)
     }
 
+    /// The shared `member_add_possibility` (`mail-settings.md` § Errors &
+    /// edge cases, *The in-page predicates*): blocked with nothing typed.
+    private var submitAnswer: Possibility { memberAddPossibility(address: address) }
+
     private func submit() async {
+        // The press asks what the paint asked (rule 7): never a silent return.
+        if refusePress(submitAnswer, errorMessage: &error) { return }
         submitting = true
         defer { submitting = false }
         await vm.dispatch(.addMember(address: address.trimmingCharacters(in: .whitespaces)))
@@ -289,13 +294,12 @@ struct MailListMemberImportSheet: View {
                 Button(submitting ? "…" : L.mailLists.importSubmit) {
                     Task { await submit() }
                 }
-                .disabled(submitting || addresses.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .accessibilityIdentifier(Ids.mailListMembersImportSheetSubmitButton)
-                .automationActivate(
-                    Ids.mailListMembersImportSheetSubmitButton,
-                    isEnabled: { !submitting && !addresses.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                ) { Task { await submit() } }
+                .automationActivate(Ids.mailListMembersImportSheetSubmitButton) { Task { await submit() } }
                 .faunaGate("fauna.bridges.batch_import_list_members")
+                .faunaPossible(submitAnswer)
+                .disabled(submitting)
+                FaunaPossibilityReason(submitAnswer)
                 Button(L.mailLists.importCancel, role: .cancel) { dismiss() }
                     .accessibilityIdentifier(Ids.mailListMembersImportSheetCancelButton)
                     .automationActivate(Ids.mailListMembersImportSheetCancelButton) { dismiss() }
@@ -304,7 +308,13 @@ struct MailListMemberImportSheet: View {
         .formStyle(.grouped)
     }
 
+    /// The shared `member_import_possibility`: blocked until a non-blank
+    /// line is pasted.
+    private var submitAnswer: Possibility { memberImportPossibility(paste: addresses) }
+
     private func submit() async {
+        // The press asks what the paint asked (rule 7): never a silent return.
+        if refusePress(submitAnswer, errorMessage: &error) { return }
         submitting = true
         defer { submitting = false }
         await vm.dispatch(.batchImport(addresses: addresses))

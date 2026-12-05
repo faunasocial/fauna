@@ -54,18 +54,29 @@ def test_the_walk_vocabulary_carries_a_real_sweep_of_the_real_app(logged_in_app)
     report = ui_walk.WalkReport()
     walker = ui_walk.WalkDriver(app, report)
 
-    for page in ui_walk.canonical_pages():
-        try:
-            app.driver.set_state({"nav": {"stack": [{"view": page}]}})
-        except Exception as exc:
-            # Navigation is fixture setup, not the subject. A page this app does
-            # not mount is a parity question for that app's own area, and failing
-            # the sweep on it would make the walk a nav-coverage test wearing a
-            # walk's name.
-            report.not_applicable[f"nav:{page}"] = 1
-            print(f"[walk] skipped page {page!r}: {type(exc).__name__}: {exc}")
-            continue
-        walker.sweep_page(page)
+    # The walk runs at every layout class the driver can size its window into
+    # (`e2e-systematic-ui-walks.md` § Layout classes), the frame invariants
+    # judged at each; a driver whose class is fixed walks once, at it.
+    classes = ui_walk.walk_classes(app.driver)
+    try:
+        for layout_class in classes:
+            if layout_class is not None:
+                app.driver.set_window_size(layout_class)
+            for page in ui_walk.canonical_pages():
+                try:
+                    app.driver.set_state({"nav": {"stack": [{"view": page}]}})
+                except Exception as exc:
+                    # Navigation is fixture setup, not the subject. A page this
+                    # app does not mount is a parity question for that app's own
+                    # area, and failing the sweep on it would make the walk a
+                    # nav-coverage test wearing a walk's name.
+                    report.not_applicable[f"nav:{page}"] = 1
+                    print(f"[walk] skipped page {page!r}: {type(exc).__name__}: {exc}")
+                    continue
+                walker.sweep_page(page if layout_class is None else f"{page}@{layout_class}")
+    finally:
+        if classes != [None]:
+            app.driver.set_window_size("expanded")
 
     # (1) The invariant catalogue held on every frame the walk produced.
     assert not report.violations, (

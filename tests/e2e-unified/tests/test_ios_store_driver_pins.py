@@ -89,6 +89,7 @@ def driver_absent_ids() -> set[str]:
 
 
 CONTENT_VIEW = ROOT / "apps/fauna-apple/Fauna-iOS/App/ContentView.swift"
+MORE_HUB = ROOT / "apps/fauna-apple/FaunaKit/Sources/FaunaKit/Views/MoreHub.swift"
 SETTINGS_PAGE = ROOT / "apps/fauna-apple/FaunaKit/Sources/FaunaKit/Core/SettingsPage.swift"
 UI_IDS = ROOT / "apps/fauna-apple/FaunaKit/Sources/FaunaKit/Generated/UiIds.swift"
 
@@ -119,7 +120,8 @@ def composed_release_sites() -> set[str]:
     each recognised only where its composing modifier is on a release line:
 
     - the More list's rows, ``.accessibilityIdentifier("\\(item.id)-tab")`` over
-      ``MoreView.items`` (``profile-tab``, ``settings-tab``, …);
+      FaunaKit's ``MoreHubItem.catalogue`` in ``MoreHubList``, which ios's
+      ``MoreView`` paints (``profile-tab``, ``settings-tab``, …);
     - the Settings rail rows, ``accessibilityIdentifier(page.navRowId)``, whose
       ``navRowId`` composes ``Ids.settingsNavRow``;
     - ``automationText(Ids.<x>, …)`` (``gated-post-badge`` and the like), the
@@ -131,22 +133,20 @@ def composed_release_sites() -> set[str]:
         for text in _view_sources():
             found |= release_identifier_sites(
                 re.sub(r"\bautomationText\(\s*Ids\.(\w+)", r".accessibilityIdentifier(Ids.\1)(", text))
-    more = CONTENT_VIEW.read_text()
-    if release_identifier_sites(more.replace('.accessibilityIdentifier("\\(item.id)-tab")',
-                                             ".accessibilityIdentifier(Ids.__moreRow)")) >= {"__moreRow"}:
-        body = more[more.index("struct MoreView"):]
-        # `items` is the sum of the arrays it names (built in halves around the
-        # kids build's absent Bridges row): read the rows of every definition of
-        # each — the store flavor is not the kids build, so its `#else` arm counts.
-        parts = re.search(r"private static let items: \[MoreItem\] = ([\w +]+)\n", body)
-        assert parts, "MoreView.items no longer reads `private static let items: [MoreItem] = …`"
-        for name in re.findall(r"\w+", parts.group(1)):
-            defs = [m.start() for m in re.finditer(
-                rf"private static let {name}: \[MoreItem\] = \[", body)]
-            assert defs, f"MoreView.items names {name}, which is not defined"
-            for start in defs:
-                rows = body[start:body.index("]\n", start)]
-                found |= {_camel(f"{i}-tab") for i in re.findall(r'\.init\(id: "([\w-]+)"', rows)}
+    # The More list's rows: FaunaKit's shared `MoreHubList` over
+    # `MoreHubItem.catalogue` (ios's `MoreView` hands it the catalogue, the
+    # store flavor not being the kids build, so its Bridges row counts).
+    hub = MORE_HUB.read_text()
+    view = CONTENT_VIEW.read_text()
+    assert "MoreHubList(items:" in view[view.index("struct MoreView"):], (
+        "ios's MoreView no longer paints FaunaKit's MoreHubList — teach this scan its rows")
+    if release_identifier_sites(hub.replace('.accessibilityIdentifier("\\(item.id)-tab")',
+                                            ".accessibilityIdentifier(Ids.__moreRow)")) >= {"__moreRow"}:
+        start = hub.index("public static func catalogue(")
+        body = hub[start:hub.index("\n    }\n", start)]
+        rows = re.findall(r'\.init\(id: "([\w-]+)"', body)
+        assert rows, "MoreHubItem.catalogue no longer spells its rows `.init(id: \"…\"`"
+        found |= {_camel(f"{i}-tab") for i in rows}
     page = SETTINGS_PAGE.read_text()
     if ('"\\(Ids.settingsNavRow)[' in page
             and re.search(r"^\s*accessibilityIdentifier\(page\.navRowId\)", page, re.M)):
@@ -260,3 +260,115 @@ def test_the_settings_rows_the_driver_opens_are_rail_keys():
     page = SETTINGS_PAGE.read_text()
     unknown = sorted(k for k in keys if f'"{k}"' not in page)
     assert not unknown, f"the store driver opens Settings rows {unknown}, which SettingsPage.swift never names"
+
+
+# ── the Local Network alert ───────────────────────────────────────────────
+#
+# ``test_ios_local_network_alert.py`` reads the alert on a real iPhone. What can
+# be held without a phone: the runner reads the alert from SpringBoard and taps
+# Allow, its marker lines are what the host parses, and the host's verdict maps
+# each outcome the way the test's docstring says.
+
+from helpers import ios_store_driver as store  # noqa: E402
+
+#: The verdict compares the alert's texts with whatever string it is handed, so
+#: these pins hand it a stand-in: the approved wording lives in the public-texts
+#: inventory, which the public tree does not carry (an import-time read of it
+#: stopped this module collecting there), and its match with the plists is
+#: ``test_apple_identifier_pins.py``'s to hold.
+APPROVED = "Fauna finds your other devices on this network to keep them in sync."
+
+
+def _method(name: str) -> str:
+    text = DRIVER.read_text()
+    start = text.index(f"func {name}()")
+    return text[start:text.index("\n    }\n", start)]
+
+
+def test_the_driver_reads_the_alert_from_springboard_and_taps_allow():
+    text = DRIVER.read_text()
+    assert 'springboardBundleID = "com.apple.springboard"' in text
+    body = _method("testLocalNetworkAlert")
+    assert "addUIInterruptionMonitor" in body, "an alert raised mid-sign-in must be read, not auto-answered"
+    assert "springboard.alerts" in body
+    assert "state=no_alert" in body, "no alert must be reported as its own state, never a pass"
+    assert 'alert.buttons["Allow"]' in text
+    for marker in ("local_network_alert title=", "local_network_alert text=", "local_network_alert answered=allow"):
+        assert marker in text, marker
+    assert store.LOCAL_NETWORK_ALERT_TEST.endswith("/testLocalNetworkAlert")
+    assert store.MUTED_WORD_TEST.endswith("/testMutedWordListed")
+    assert "func testMutedWordListed()" in text
+
+
+def test_the_obtain_joins_through_the_public_link_and_never_prints_it():
+    """installers/ios.md § The channel, *The tester round*, act 3: the phone's
+    account joins through the public link. The runner opens the link the host
+    passed, accepts the invitation and reports which, and the link reaches no
+    print and no failure message (store-review.md: it enters no log)."""
+    text = DRIVER.read_text()
+    assert 'trimmed("FAUNA_STORE_TESTER_LINK")' in text
+    obtain = _method("testObtainFromTestFlight")
+    assert obtain.index("joinThroughLink(testFlight)") < obtain.index('"Install"'), \
+        "the join comes before Install"
+    start = text.index("private func joinThroughLink(")
+    join = text[start:text.index("\n    }\n", start)]
+    assert "XCUIDevice.shared.system.open(url)" in join
+    assert '"Accept"' in join and "joined=accepted" in join and "joined=already" in join
+    for leak in ("\\(text)", "\\(url)"):
+        assert leak not in join, f"the join step must never interpolate the link ({leak})"
+    assert "\\(Input.testerLink)" not in text, "the runner must never interpolate the link"
+
+
+def _outcome(result="Passed", messages=(), lines=()):
+    log = "\n".join(f"2026-11-22 14:00:00.000 Runner[1:2] STORE-DRIVER {line}" for line in lines)
+    return store.RunnerOutcome(test=store.LOCAL_NETWORK_ALERT_TEST, result=result,
+                               messages=list(messages), log_tail=log, markers=store.markers_in(log))
+
+
+_TITLE = "title=“Fauna” Would Like to Find and Connect to Devices on Your Local Network"
+
+
+def test_the_alert_with_the_approved_string_passes():
+    o = _outcome(lines=[f"local_network_alert {_TITLE}", f"local_network_alert text={APPROVED}",
+                        "local_network_alert answered=allow"])
+    assert store.alert_reading(o)["texts"] == [APPROVED]
+    assert store.judge_alert(o, APPROVED, sibling_in_reach=True, version="0.1.7").kind == "pass"
+
+
+def test_another_text_fails_on_a_build_that_carries_the_string():
+    o = _outcome(lines=[f"local_network_alert {_TITLE}", "local_network_alert text=Some other reason.",
+                        "local_network_alert answered=allow"])
+    v = store.judge_alert(o, APPROVED, sibling_in_reach=True, version="0.1.7")
+    assert v.kind == "fail" and "Some other reason." in v.reason
+
+
+def test_another_text_on_an_older_build_is_the_environment_naming_the_build():
+    o = _outcome(lines=[f"local_network_alert {_TITLE}", "local_network_alert answered=allow"])
+    v = store.judge_alert(o, APPROVED, sibling_in_reach=True, version="0.1.6")
+    assert v.kind == "environment" and "0.1.6" in v.reason
+
+
+def test_the_string_without_allow_tapped_fails():
+    o = _outcome(lines=[f"local_network_alert text={APPROVED}"])
+    assert store.judge_alert(o, APPROVED, sibling_in_reach=True, version="0.1.7").kind == "fail"
+
+
+def test_no_alert_is_the_environment_only_without_a_sibling():
+    o = _outcome(result="Skipped", messages=["state=no_alert no Local Network alert within 180 s"])
+    assert store.judge_alert(o, APPROVED, sibling_in_reach=False, version="0.1.7").kind == "environment"
+    assert store.judge_alert(o, APPROVED, sibling_in_reach=True, version="0.1.7").kind == "fail"
+
+
+def test_a_runner_environment_state_is_the_environment_and_a_failure_fails():
+    signed_out = _outcome(result="Skipped", messages=["state=signed_out TestFlight is signed out"])
+    assert store.judge_alert(signed_out, APPROVED, sibling_in_reach=True, version=None).kind == "environment"
+    failed = _outcome(result="Failed", messages=["the installed app never came to the foreground"])
+    assert store.judge_alert(failed, APPROVED, sibling_in_reach=True, version=None).kind == "fail"
+
+
+def test_the_build_check_reads_the_product_version():
+    assert store.build_carries_string("0.1.6") is False
+    assert store.build_carries_string("0.1.7") is True
+    assert store.build_carries_string("0.1.10") is True
+    assert store.build_carries_string(None) is None
+    assert store.build_carries_string("") is None

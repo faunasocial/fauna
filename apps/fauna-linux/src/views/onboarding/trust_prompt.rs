@@ -45,14 +45,15 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
         .build();
     root.set_margin_top(32);
     root.set_margin_bottom(32);
-    root.set_margin_start(48);
-    root.set_margin_end(48);
+    root.set_margin_start(super::widgets::PAGE_SIDE_MARGIN);
+    root.set_margin_end(super::widgets::PAGE_SIDE_MARGIN);
 
     // -- Title -- untagged on purpose (see the module doc: the page's approved
     // ID set has no `page-heading`, and an extra ID would be a ui.yaml
     // deviation needing fresh user approval).
     let title = Label::new(Some(strings::TITLE));
     title.add_css_class("title-2");
+    super::widgets::wrap_label(&title);
     title.set_halign(gtk::Align::Start);
     root.append(&title);
 
@@ -74,11 +75,13 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     buttons.set_halign(gtk::Align::Start);
 
     let grant_btn = Button::with_label(strings::GRANT_BUTTON);
+    super::widgets::wrap_button_label(&grant_btn);
     grant_btn.add_css_class("suggested-action");
     set_test_id(&grant_btn, ids::TRUST_BOX_GRANT_BUTTON);
     buttons.append(&grant_btn);
 
     let skip_btn = Button::with_label(strings::SKIP_BUTTON);
+    super::widgets::wrap_button_label(&skip_btn);
     set_test_id(&skip_btn, ids::TRUST_BOX_SKIP_BUTTON);
     buttons.append(&skip_btn);
 

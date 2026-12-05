@@ -55,6 +55,11 @@ fun ApiClient.paymentsWebhookUrl(kind: String): String = ""
 @Suppress("UNUSED_PARAMETER")
 fun paymentsReturnUrl(siteOrigin: String, kind: String): String = ""
 
+/** Excised — the copy button is not rendered in this flavor; never possible. */
+@Suppress("UNUSED_PARAMETER")
+fun paymentsReturnUrlCopyPossibility(siteOrigin: String?): uniffi.fauna_core.Possibility =
+    uniffi.fauna_core.Possibility.Absent
+
 /** Excised — no web-site origin is read for the §4 return-URL display in this flavor. */
 @Singleton
 class PaymentsSiteOrigin @Inject constructor() {

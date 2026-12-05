@@ -1,0 +1,100 @@
+# The target users: the kinds of people Fauna's first views and release checks
+# are made for. Schema and rules: docs/goal/behavior/main-use-cases.md
+# § Target users. A use-case page names these ids in its `users` map
+# (docs/use-cases/<id>.md).
+#
+# The list, each phase, each weight and each gate are the owner's answers of
+# 2026-11-22; edit a line to change one. A weight is a judgement (0 to 5 so
+# far): how much this person's needs shape what a first view shows. `gate`:
+# this person's required use cases must pass before a release. `knows`: the
+# entries of product-terms.yaml this person can be assumed to know already;
+# each is a first judgement.
+users:
+  store-reviewer:
+    description: >-
+      A person at an app store who signs in with a prepared account and checks
+      the app against the store's policy. They spend minutes, follow the review
+      notes with the app open, and match labels, not concepts.
+    phase: launch
+    weight: 0
+    gate: true
+    knows: []
+
+  nest-admin:
+    description: >-
+      The technically able person who sets up a nest for themselves and a few
+      others, then keeps it running from the app. They came for their own
+      server answering on their own domain, with mail working.
+    phase: launch
+    weight: 3
+    gate: true
+    knows: [DNS, TLS, ACME, MX, SPF, DKIM, DMARC, IMAP, SMTP, alias]
+
+  invited-member:
+    description: >-
+      Someone an admin asked to join: a partner, a relative, a colleague. They
+      did not choose the product, read no guide, and came for a message from
+      the person who invited them and then an address of their own.
+    phase: launch
+    weight: 5
+    gate: true
+    knows: []
+
+  atproto-enthusiast:
+    description: >-
+      Someone with a Bluesky account who cares where it lives: their own domain
+      as their handle, their data on their own server, one app for it. They
+      came for their existing feed and messages, and many also hold a
+      fediverse or nostr account.
+    phase: launch
+    weight: 4
+    gate: true
+    knows: [atproto, AT Protocol, PDS, DID, labeler, relay, federation, federated, DNS]
+
+  small-business-owner:
+    description: >-
+      The owner of a firm of 2 to 20 people who wants mail on the firm's
+      domain, shared folders and a calendar without a fee per seat. Usually
+      not technical; they came to send and receive mail at the firm's address.
+    phase: launch
+    weight: 3
+    gate: true
+    knows: [alias]
+
+  provider-leaver:
+    description: >-
+      A person moving years of mail, files, photos, calendar and contacts off
+      one large provider. They judge the product by whether everything
+      arrives and nothing is lost.
+    phase: launch
+    weight: 3
+    gate: true
+    knows: [alias, IMAP]
+
+  parent:
+    description: >-
+      A parent who sets up supervised accounts for their children. They came
+      to decide who can reach a child and what the child sees.
+    phase: first-year
+    weight: 2
+    gate: false
+    knows: []
+
+  community-organiser:
+    description: >-
+      Someone who runs a club, an association or an interest group and wants a
+      private place for it. They came for a room with their members in it, a
+      mailing list and shared files.
+    phase: later
+    weight: 1
+    gate: false
+    knows: []
+
+  paid-publisher:
+    description: >-
+      A writer or maker who sells posts, takes tips or offers paid membership
+      from their own site. They came for a first paying subscriber.
+    phase: later
+    weight: 1
+    gate: false
+    knows: [tier]

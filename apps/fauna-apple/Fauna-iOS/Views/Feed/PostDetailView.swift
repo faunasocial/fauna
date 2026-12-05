@@ -37,6 +37,7 @@ struct PostDetailView: View {
         }
         .navigationTitle("Post")
         .navigationBarTitleDisplayMode(.inline)
+        .faunaShortWindowHeader()
         .accessibilityIdentifier(Ids.feedPostDetailDialog)
         .automationValue(Ids.feedPostDetailDialog, text: { "" }, pressKey: { key in
             // ui.yaml gives `post_detail` no dismiss element; the way back is the
@@ -178,6 +179,10 @@ struct PostDetailView: View {
                 // Body — the shared document walk (render-model.md § D6); replaces flat `post.body`.
                 DocumentBodyView(document: livePost.document)
                     .font(.body)
+                    // The post's text is selectable here, on the detail, not on the
+                    // feed list's card whose click opens it (ui/README.md § Text the
+                    // person reads can be copied, rule 3).
+                    .textSelection(.enabled)
                     .accessibilityIdentifier(Ids.feedPostDetailBody)
                     .automationValue(Ids.feedPostDetailBody, text: { renderDocumentToPlaintext(document: livePost.document) })
 

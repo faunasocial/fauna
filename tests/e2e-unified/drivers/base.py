@@ -2,6 +2,12 @@ import json
 from abc import ABC, abstractmethod
 from pathlib import Path
 
+from . import gesture_record
+
+# The four layout classes, narrowest first, in the spelling the apps publish
+# (`docs/goal/ui/README.md` § Navigation model; `LayoutClass::as_str`).
+LAYOUT_CLASSES = ("compact", "medium", "expanded", "large")
+
 
 def detached_agent_log_text(agent_data_dir: str | None) -> str:
     """The real `fauna-sync-agent`'s OWN daily-rolling log under
@@ -109,16 +115,99 @@ class ViewportUndecided(AssertionError):
     catches it (``ConversationsActions.message_in_view``)."""
 
 
+def _wrap_recorded(cls, names=None) -> None:
+    """Wrap the gesture and read methods ``cls`` itself defines
+    (`drivers/gesture_record.py`), each once."""
+    wrappers = [(n, gesture_record.recorded) for n in gesture_record.GESTURE_METHODS]
+    wrappers += [(n, gesture_record.read_recorded) for n in gesture_record.READ_METHODS]
+    for name, wrap in wrappers:
+        if names is not None and name not in names:
+            continue
+        fn = cls.__dict__.get(name)
+        if (callable(fn) and not getattr(fn, "__gesture_recorded__", False)
+                and not getattr(fn, "__isabstractmethod__", False)):
+            setattr(cls, name, wrap(name, fn))
+
+
 class PlatformDriver(ABC):
     """Abstract base for all platform-specific UI automation drivers.
 
     Each method operates on logical element IDs from ui.yaml.
     Drivers translate these to native selectors.
+
+    Every gesture and read method a subclass defines is wrapped so the driver
+    records the element id it acted on with the ids visible at that moment, and
+    what each read learned (`drivers/gesture_record.py`; a journey test
+    compares that record with its use case's moments, and every test's record
+    goes to the ledger).
     """
 
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        _wrap_recorded(cls)
+
+    def visible_ids(self) -> set[str] | None:
+        """The ids of the elements the app shows now — the frame record's frame
+        (`drivers/gesture_record.py`, main-use-cases.md § The journeys, point 2).
+
+        ``None`` is "this app cannot say" — the frame is then unobserved, never
+        empty. An indexed element is listed under its base id. A driver that
+        overrides it answers from ONE read of the app, with no gesture and no
+        wait: it runs before every gesture of every test."""
+        return None
+
+    def frame_ids(self) -> tuple[set[str], set[str]] | None:
+        """The frame record's frame as (visible ids, present ids): every id the
+        app shows in view, and every id it shows at all, in view or not, so a
+        conditional element that is absent (not wanted now) can be told from
+        one that is present but out of view (a defect) — main-use-cases.md
+        § `needs` is derived. ``None`` is unobserved, as for
+        :meth:`visible_ids`. A driver that can say only what is visible answers
+        present = visible, which is what this default does; a bridge whose
+        registry lists out-of-view ids answers both from its one read."""
+        visible = self.visible_ids()
+        return None if visible is None else (set(visible), set(visible))
+
     def is_mobile(self) -> bool:
-        """True for Android and iOS. Use this instead of checking driver type."""
+        """True for Android and iOS — what the PLATFORM decides (its back
+        gesture, its install shape). What the narrow LAYOUT decides (the More
+        hub, where the gated tabs sit, the Settings back path) branches on
+        :meth:`layout_class` instead (convention 3). Never check driver type."""
         return False
+
+    def layout_class(self) -> str:
+        """The app's current layout class — one of :data:`LAYOUT_CLASSES` —
+        read from its state protocol's ``layout_class`` (`docs/goal/ui/README.md`
+        § Navigation model: every app publishes the class it decided). Branch on
+        it for anything the narrow layout decides (convention 3).
+
+        An app whose observer is not built yet publishes no class; its layout
+        then follows the app, not the window, and the answer is the class that
+        fixed layout is — ``"medium"``, the class every such app hands its
+        presentation answer today (the README's *Implementation status today*).
+        ios and android answer their own fixed class for a build that
+        publishes none (their drivers)."""
+        published = self.get_state("layout_class")
+        if published is None:
+            return "medium"
+        if published not in LAYOUT_CLASSES:
+            raise AssertionError(
+                f"the app published layout_class {published!r}, "
+                f"not one of {LAYOUT_CLASSES}"
+            )
+        return published
+
+    def set_window_size(self, layout_class: str, *, short: bool = False,
+                        timeout: float = 15.0) -> None:
+        """Size the app's window into ``layout_class`` (and *short*, under the
+        short line, when ``short``) and wait until the app reports that class —
+        how a driver-level walk crosses the classes (`e2e-systematic-ui-walks.md`
+        § Layout classes). The base answer is a declared absence: an app whose
+        driver cannot size its window says so, never a silent no-op."""
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot size its window "
+            f"(asked for {layout_class!r}); its layout class is fixed"
+        )
 
     def is_web(self) -> bool:
         """True for the Playwright web driver."""
@@ -430,6 +519,26 @@ class PlatformDriver(ABC):
         """Click/tap the element."""
         ...
 
+    def open_overflow(self) -> None:
+        """Open the current page's overflow, the person's one gesture to reach
+        an element placed one step back (``ui/README.md`` § Offer only what is
+        possible → *The three containers*; ui.yaml ``page-overflow-toggle``).
+
+        Concrete for every app and idempotent: when the page paints no
+        ``page-overflow-toggle`` (no back-tier element, or an app whose
+        overflow container is not built yet) or its ``state`` is already
+        ``open``, it does nothing. An action calls it before it touches an
+        element its page places in the overflow; the overflow closes on every
+        arrival at the page, so the action calls it again after any
+        navigation. Never a silent fallback inside ``click``: the action names
+        the gesture, as a person would make it (convention 8).
+        """
+        if self.count("page-overflow-toggle") == 0:
+            return
+        if self.get_attr("page-overflow-toggle", "state") == "open":
+            return
+        self.click("page-overflow-toggle")
+
     def double_click(self, element_id: str, index: int = 0, *, scope: str | None = None) -> None:
         """Double-click the element.
 
@@ -645,7 +754,8 @@ class PlatformDriver(ABC):
             ``"idle"`` / ``"resolving"`` / ``"resolved"`` / ``"error"``.
           * ``"checked"`` (any checkbox / toggle) — ``"true"`` / ``"false"``:
             tui publishes it per checkbox, linux reads the live toggle, web
-            answers off the element's ``data-checked``, windows reads the
+            answers off the element's ``data-checked``, else a native
+            checkbox's live ``checked`` property (else ``aria-checked``), windows reads the
             control's TogglePattern unless the app publishes HelpText, apple
             maps a toggle's registered ``"on"``/``"off"`` value.
           * ``"selected"`` (``dm-message-timestamp``) — ``"true"`` / ``"false"``,
@@ -744,6 +854,37 @@ class PlatformDriver(ABC):
             for i in range(self.count(element_id, scope=scope))
         ]
 
+    def painted_reason(
+        self, element_id: str, index: int = 0, *, scope: str | None = None
+    ) -> str | None:
+        """The reason painted beside a blocked element, in the words the person
+        reads — or ``None`` when the element is live or paints none.
+
+        For a disabled control it is the *why* within eyeshot that
+        `docs/goal/ui/README.md` § Offer only what is possible, rule 2, owes;
+        for a list section's heading it is the line saying the list is still
+        loading or failed to load. A possibility journey asserts the reason's
+        words (the ``S.`` string) through this read, never the frame
+        (`feature-catalog.md` § The coverage contract, the possibility-outcome
+        bullet).
+
+        Served as the element's ``reason`` attribute. Built on tui (the
+        possibility seam, `App::apply_possibility`, publishes the reason it
+        paints) and on macos and ios (FaunaKit's registry publishes the reason
+        `.faunaPossible` paints, and a list heading its own read's reason),
+        and on linux, web and android (each app's possibility painter, and the
+        Bridges headings their list read's reason), and on windows for every
+        control its one painter ``ApplyPossibility`` paints (the control's UIA
+        FullDescription, which the flaui-bridge answers as ``reason``); a
+        journey gates on the ``painted-reason`` surface (``surfaces.toml``)
+        first.
+
+        An empty attribute is no reason: linux's painter publishes ``''`` on a
+        live control or a read list heading where web and tui leave the
+        attribute absent, and both read ``None`` here.
+        """
+        return self.get_attr(element_id, "reason", index, scope=scope) or None
+
     def get_attrs(
         self, element_id: str, attribute: str, *, scope: str | None = None
     ) -> list[str | None]:
@@ -761,9 +902,52 @@ class PlatformDriver(ABC):
             for i in range(self.count(element_id, scope=scope))
         ]
 
+    def blocked_reason(
+        self, element_id: str, index: int = 0, *, scope: str | None = None
+    ) -> str | None:
+        """The reason painted for a blocked control — the words the person reads
+        beside it — or ``None`` when the app paints none
+        (``docs/goal/ui/README.md`` § Offer only what is possible, rule 2: a
+        control the person can unblock is disabled *with its reason within
+        eyeshot*).
+
+        A journey reads it to witness that reason, never a literal: it compares
+        the answer with the ``S.`` string of the predicate's reason key.
+
+        Per-platform mapping — each app publishes what it actually PAINTS, so a
+        reason the app computed but never showed answers ``None``:
+          * tui: the ``reason`` element attr the possibility seam publishes once
+            the reason is painted (the element's own label, or a line of the
+            page — ``App::apply_possibility_seam``).
+          * linux: the ``reason`` test attr ``possible::paint`` sets beside the
+            tooltip or the page's reason line it writes.
+          * web: the control's ``title`` — ``formGate``'s reason, painted as the
+            control's tooltip (``lib/form-gate.ts``).
+          * macos, ios: the ``reason`` attr FaunaKit's registry publishes for
+            every control under ``.faunaPossible`` — the reason that modifier
+            paints as the control's ``.help``/``.accessibilityHint`` and its
+            sibling caption (``FaunaKit/Core/Possibility.swift``).
+          * android: the ``reason`` attr ``Modifier.paintedReason`` publishes on
+            the gated control's ``stateDescription`` (packed beside a ``state``
+            of its own through ``AutomationAttributePack``), read back by the
+            bridge's ``GET /element/attr`` — compile- and unit-verified only
+            (``AutomationSemanticsTest``); no android e2e run exists yet.
+          * windows: the control's UIA FullDescription, which the app's one
+            painter ``ApplyPossibility`` writes beside the tooltip and reason
+            line it paints, answered as ``reason`` by the flaui-bridge — but the
+            admin pages' gates and most form gates are not painted through it
+            yet, so a journey gates on the ``blocked-reason-read`` surface
+            (``surfaces.toml``) first.
+        """
+        value = self.get_attr(element_id, "reason", index, scope=scope)
+        return value or None
+
     @abstractmethod
-    def set_input_files(self, element_id: str, files: str | list[str]) -> None:
-        """Attach file(s) to a file input element."""
+    def set_input_files(self, element_id: str, files: str | list[str], *,
+                        scope: str | None = None) -> None:
+        """Attach file(s) to a file input element (inside ``scope`` where the
+        app paints several; the state-protocol apps stage one shared compose
+        attachment and ignore it)."""
         ...
 
     def registry_snapshot(self) -> list[dict] | None:
@@ -781,6 +965,11 @@ class PlatformDriver(ABC):
         verbatim), ``enabled``, ``declares_enabled`` (an ``enabled`` that was
         *declared* versus one that merely *defaulted*), ``actuable`` (the driver
         can click it), ``editable`` (the driver can type into it) and ``scope``.
+        A record MAY also carry ``attrs`` — the element's automation attributes
+        (``state``, ``checked``, …) as a string-to-string map, what
+        :meth:`get_attr` reads one key of — so a whole-frame comparison sees a
+        state change that leaves the text alone (a toggle flipped, a choice
+        made current). An app that omits it is read as publishing none.
 
         ⚠ ``None`` and ``[]`` are OPPOSITE answers and callers must not collapse
         them: ``None`` is "this app publishes no such surface" — an ``n/a``, and
@@ -790,6 +979,19 @@ class PlatformDriver(ABC):
         never read (the failure mode `frame_invariants._ABSENT` exists for).
         """
         return None
+
+    def registry_frame(self) -> tuple[list[dict] | None, int]:
+        """:meth:`registry_snapshot` plus the reads the app still owes the frame.
+
+        The second value is the app's count of one-shot reads in flight when the
+        frame was read (``reads_owed`` on ``GET /registry``) — a page whose first
+        paint is still on its way (a calendar list, a quota, a feed's first
+        page) reads above zero, and a zero says the frame holds every read that
+        had finished. An app that publishes no count answers 0: its frame is
+        read as loaded, exactly as before the count existed. Read in ONE request
+        with the frame, so the two can never describe different moments.
+        """
+        return self.registry_snapshot(), 0
 
     def diagnose(self, element_id: str, *, attrs: tuple[str, ...] = (),
                  scope: str | None = None) -> str:
@@ -979,6 +1181,63 @@ class PlatformDriver(ABC):
         """
         return None
 
+    def is_text_selectable(
+        self, element_id: str, index: int = 0, *, scope: str | None = None
+    ) -> bool | None:
+        """Whether the element's text can be selected with the platform's own
+        gesture (`docs/goal/ui/README.md` § Text the person reads can be copied).
+
+        One read on every app, answered by each app's own selection mechanism —
+        never by a flag the app sets for the test:
+          * web makes the selection a person makes, a real mouse drag across the
+            element, and answers whether the page's selection then holds some
+            of the element's text (`WebBridgeDriver` override). The selection is
+            LEFT standing, so `selected_text` reads it afterwards.
+          * linux selects with the gtk label's own Select All (its context
+            menu's ``selection.select-all``, after the focus a click gives) on
+            the element's label, or the first label under it carrying text, and
+            answers whether that selection holds the element's text
+            (`HttpBridgeDriver` with ``_serves_select_text``; a drag cannot be
+            made in-process). A label `read_text.rs` left unselectable selects
+            nothing. The selection is left standing, as web's is.
+          * macos selects with Select All on the element's own SwiftUI text
+            view and answers whether that selection holds the element's text
+            (`MacosInProcessDriver` override; a pointer drag selects nothing
+            while the app is not the active app). The selection is left
+            standing, as web's is.
+          * ios makes the person's gesture: a long-press synthesised in the
+            app's own process, answering True when it selected part of the
+            element's text in place or raised the platform's Copy action (the
+            edit menu, recognised by UIKit's own Copy label; the bridge takes
+            the menu down before replying) (`HttpBridgeDriver` with
+            ``_serves_select_text``). An in-place selection is left standing.
+          * android makes the person's gesture: its bridge long-presses the
+            element (`ElementOps.selectText`) and answers whether the selection
+            it made holds the element's text, read with the selection's own
+            Ctrl+C copy — or True with a ``why`` when the text-selection
+            toolbar came up with its Copy action but the copy wrote nothing
+            (`HttpBridgeDriver` with ``_serves_select_text``). The selection is
+            left standing, as web's is.
+          * an app whose agent does not answer the ``selectable`` attr returns
+            ``None``: no reading here yet, which a test reads as unbuilt
+            (convention 7), never as False.
+        """
+        value = self.get_attr(element_id, "selectable", index, scope=scope)
+        if value is None:
+            return None
+        return str(value).strip().lower() == "true"
+
+    def selected_text(self) -> str | None:
+        """The text the page's current selection holds (``""`` when nothing is
+        selected); ``None`` where this driver cannot read a selection. Web reads
+        ``window.getSelection()``, macos the first responder's own Services
+        write, linux the selection the showing gtk label holds, ios the
+        first-responder text input's selection (``""`` where the platform gave
+        the whole-text edit menu), android the standing selection's own Ctrl+C
+        copy; the other native apps answer ``None`` until
+        their agents serve one."""
+        return None
+
     def get_clipboard_text(self) -> str | None:
         """Read the OS clipboard's text content.
 
@@ -1023,6 +1282,23 @@ class PlatformDriver(ABC):
             "causal anchor. Implement it on the app's test agent (see "
             "`fauna_e2e_agent::BARRIER`) rather than substituting a sleep."
         )
+
+    def focused_element(self) -> str | None:
+        """The element id holding the keyboard focus, or ``None``.
+
+        A read, never a gesture: Settings search's "opening a result puts the
+        focus on the setting" (``docs/goal/ui/settings.md`` § Layout & flow
+        item 0) is asserted through it. The default reads the app's additive
+        ``focused_element`` state field (tui publishes it); web overrides it
+        with ``document.activeElement``'s test id. An app joining a journey
+        that asserts focus either publishes the field or overrides this read.
+        """
+        get_state = getattr(self, "get_state", None)
+        if get_state is None:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not implement focused_element()"
+            )
+        return (get_state() or {}).get("focused_element")
 
     def focus_move(self, direction: str = "next", times: int = 1) -> None:
         """Advance the keyboard focus `times` positions (`"next"` / `"prev"`).
@@ -1126,3 +1402,9 @@ class PlatformDriver(ABC):
         "notifications": "notifications-tab",
         "status": "settings-tab",  # status consolidated into settings
     }
+
+
+# The base class's own concrete reads (`get_texts`'s loop over `get_text`, a
+# default `get_attr`) are one read each, as an override would be. Its concrete
+# gestures stay unwrapped: a default `double_click` is the two clicks it makes.
+_wrap_recorded(PlatformDriver, names=gesture_record.READ_METHODS)

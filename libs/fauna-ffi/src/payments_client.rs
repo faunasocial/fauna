@@ -173,6 +173,16 @@ pub fn payments_return_url(site_url: String, kind: String) -> String {
     fauna_client_payments::return_url(&site_url, &kind)
 }
 
+/// `subscription-provider-form-return-url-copy-button`:
+/// [`fauna_client_payments::return_url_copy_possibility`] over the creator's
+/// web-site origin (`None` while there is no public web address).
+#[uniffi::export]
+pub fn payments_return_url_copy_possibility(
+    site_origin: Option<String>,
+) -> fauna_core::possibility::Possibility {
+    fauna_client_payments::return_url_copy_possibility(site_origin.as_deref())
+}
+
 // ── FfiPaymentsClient ──────────────────────────────────────────────────
 
 /// UniFFI handle for the `fauna.payments.*` kinds. Construct via

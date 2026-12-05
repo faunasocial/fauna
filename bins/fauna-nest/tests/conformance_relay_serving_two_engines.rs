@@ -840,20 +840,37 @@ async fn the_media_page_downloads_a_metadata_only_folders_file_from_its_seat() {
     let seat_a = RelaySeat::new();
     let device_a = hex::encode(DEVICE_A);
     let mut serving = serve_a(&nest, &engine_a, &nest_a, &seat_a, &device_a).await;
+    // The baseline: the shared by-manifest walk the Media machine runs, timed
+    // over the same seat just before it, so the machine's own download is
+    // judged against what the box takes right now rather than against a wall
+    // clock. A loaded release lane once took 31.4 s for this healthy pull, the
+    // seat answering every ask; a waited-out seat deadline adds ≥ 30 s on top
+    // of the walk's own time, whatever the load.
+    let baseline_started = Instant::now();
+    let baseline = tokio::select! {
+        _ = &mut serving => unreachable!("serving never ends on its own"),
+        opened = by_manifest_download(&reader, &manifest, true) => opened,
+    };
+    let baseline_took = baseline_started.elapsed();
+    assert_eq!(
+        baseline.expect("the hinted walk opens the file by relay"),
+        body()
+    );
     let started = Instant::now();
     let opened = tokio::select! {
         _ = &mut serving => unreachable!("serving never ends on its own"),
         opened = media_download(&reader, &manifest) => opened,
     };
+    let took = started.elapsed();
     assert_eq!(
         opened.expect("the Media download opens the file by relay"),
         body(),
         "the Media page reassembles A's file byte for byte"
     );
     assert!(
-        started.elapsed() < PROMPT,
-        "the download must not wait out a silent seat's deadline ({:?})",
-        started.elapsed()
+        took < baseline_took + PROMPT,
+        "the download must not wait out a silent seat's deadline \
+         ({took:?}, against the walk's own {baseline_took:?})"
     );
     assert!(
         !store_holds_any(&nest.store, &keys).await,

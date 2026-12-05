@@ -83,9 +83,19 @@ from .port_util import (
 _AGENT_COMM_PREFIX = "fauna-sync-agen"
 from .pty_backend import spawn_pty
 
-# A real-ish window: the sidebar (24 cols) plus a page pane.
+# A real-ish window: the sidebar (24 cols) plus a page pane — `expanded`.
 _PTY_ROWS = 40
 _PTY_COLS = 120
+
+# The terminal `set_window_size` gives each layout class: a width well inside
+# the class (`docs/goal/ui/README.md` § Navigation model's tui column — under
+# 60, 60-99, 100-139, 140 and up), so a resize lands in the class it names;
+# the app decides the class from its frame
+# (`fauna_core::presentation::LayoutClass::from_columns`), and the wait in
+# `set_window_size` reads its answer back rather than trusting these numbers.
+_CLASS_COLUMNS = {"compact": 50, "medium": 80, "expanded": 120, "large": 160}
+# A short terminal (under the 24-row short line).
+_SHORT_ROWS = 20
 
 # The pty's cell size in pixels. A real terminal reports its window's pixel size
 # alongside its size in cells, and `fauna-tui` divides the two to size an inline
@@ -457,6 +467,11 @@ def build_launch_env(
 class TuiDriver(HttpBridgeDriver):
     """Drives fauna-tui via its in-process automation agent."""
 
+    # `GET /registry` records carry the agent's `in_view` (the `in-viewport`
+    # rule, measured in the same walk), so `visible_ids` answers the frame
+    # record's frame from that one read (`http_bridge.py::visible_ids`).
+    _registry_measures_in_view = True
+
     # tui's OS region setting is the POSIX locale's territory.
     REGION_SOURCE_KEY = "source_system_locale"
 
@@ -474,6 +489,31 @@ class TuiDriver(HttpBridgeDriver):
         self._pty = None
         self._drain_thread = None
         self._app_stderr = None
+
+    def set_window_size(self, layout_class: str, *, short: bool = False,
+                        timeout: float = 15.0) -> None:
+        """Resize the app's pty into ``layout_class`` (``short``: under the
+        24-row short line) and wait until the app's state reports that class —
+        the terminal's SIGWINCH reaches the app's frame, which decides it."""
+        from helpers.waiting import wait_until
+
+        from .base import LAYOUT_CLASSES
+
+        if layout_class not in LAYOUT_CLASSES:
+            raise ValueError(f"{layout_class!r} is not one of {LAYOUT_CLASSES}")
+        if self._pty is None:
+            raise RuntimeError("set_window_size before launch: no pty to resize")
+        rows = _SHORT_ROWS if short else _PTY_ROWS
+        self._pty.resize(rows, _CLASS_COLUMNS[layout_class])
+        wait_until(
+            lambda: self.get_state("layout_class") == layout_class or None,
+            timeout,
+            diagnose=lambda: (
+                f"tui never reported layout_class {layout_class!r} after a "
+                f"{_CLASS_COLUMNS[layout_class]}x{rows} resize; it reports "
+                f"{self.get_state('layout_class')!r}"
+            ),
+        )
 
     def is_tui(self) -> bool:
         return True

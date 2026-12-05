@@ -83,7 +83,9 @@ public struct FeedThreadView: View {
         }
         .padding()
         #if os(macOS)
-        .frame(width: 500, height: 420)
+        // Capped by the window (docs/goal/ui/README.md § Navigation model → *Floors — width and height*).
+        .faunaSheetWidth(500)
+        .frame(height: 420)
         #endif
         .accessibilityIdentifier(Ids.feedThreadPage)
         .automationValue(Ids.feedThreadPage, text: { L.feed.post.thread }, pressKey: { key in

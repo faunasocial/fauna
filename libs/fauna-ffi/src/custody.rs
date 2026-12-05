@@ -295,9 +295,12 @@ pub fn custody_offer_shows_target_select(
     nest: Arc<FfiNestClient>,
     offer: CustodyOfferRowView,
 ) -> bool {
-    offer.nest_can_hold
-        && fauna_anon_client::trust::pinned_nest_custodian_identity(&nest.nest_arc().nest_url())
-            .is_some()
+    fauna_client_capabilities::custody_view::custody_offer_target_possibility(
+        offer.nest_can_hold,
+        fauna_anon_client::trust::pinned_nest_custodian_identity(&nest.nest_arc().nest_url())
+            .is_some(),
+    )
+    .is_shown()
 }
 
 /// Run one custody act and project both halves across the boundary — the
@@ -343,6 +346,26 @@ pub fn custody_mint_candidates(
 ) -> Result<Vec<CustodyMintCandidateView>, FfiError> {
     let secret = secret32(&owner_secret)?;
     Ok(fauna_client_custody::mint_candidates(&session, secret))
+}
+
+/// Whether `custody-mint-button` can open the offer flow now
+/// (`docs/goal/ui/devices.md` § Errors & edge cases): the shared
+/// [`fauna_client_conversations::custody_mint_possibility`] over the
+/// [`custody_mint_candidates`] answer — `None` before the page has read it
+/// (not enabled on a guess), an empty list blocked with the
+/// start-a-conversation step. The gate is at the entry, never on click.
+#[uniffi::export]
+pub fn custody_mint_possibility(
+    candidates: Option<Vec<CustodyMintCandidateView>>,
+) -> fauna_core::possibility::Possibility {
+    fauna_client_conversations::custody_mint_possibility(candidates.as_deref())
+}
+
+/// `custody-mint-confirm-button`: blocked with its reason until a host is
+/// picked — [`fauna_client_conversations::custody_mint_confirm_possibility`].
+#[uniffi::export]
+pub fn custody_mint_confirm_possibility(host_picked: bool) -> fauna_core::possibility::Possibility {
+    fauna_client_conversations::custody_mint_confirm_possibility(host_picked)
 }
 
 /// Send a custody offer (`custody-mint-confirm-button`) — v1 offers the

@@ -10,8 +10,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -29,7 +27,9 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import com.fauna.app.R
 import com.fauna.app.core.AftermathProgress
 import com.fauna.app.ui.navigation.LocalAppMessages
+import com.fauna.app.ui.screen.settings.settingsSearchTarget
 import com.fauna.app.ui.util.faunaGate
+import com.fauna.app.ui.util.faunaFormGate
 import com.fauna.app.ui.util.localized
 import com.fauna.app.ui.util.stringResourceFmt
 import com.fauna.app.ui.viewmodel.RecoveryKitUiState
@@ -43,6 +43,8 @@ import com.fauna.ffi.FfiSweepView
 import social.fauna.generated.Ids
 import uniffi.fauna_core.LocalizedText
 import uniffi.fauna_core.QrMatrix
+import com.fauna.app.ui.controls.OutlinedButton
+import com.fauna.app.ui.controls.OutlinedTextField
 
 /**
  * The Settings/Account **Recovery kit** section (`docs/goal/ui/settings.md`
@@ -303,9 +305,9 @@ fun RecoveryKitSectionContent(
  * § Recovery kit, the fifth act; `fleet-scope-reclamation.md`
  * § *Fleet-scope reclamation*, clause (3)(j)): the line, its
  * type-to-confirm field and its button — rendered by the caller ONLY while the
- * shared projection answers a [line], the veto's shape. The button arms on the
- * shared confirm word alone, and [RecoveryKitVM.letGo] re-checks it when it
- * fires. No offline gate: the act ends in the retire door, which the shared
+ * shared projection answers a [line], the veto's shape. The button paints
+ * from the shared answer ([RecoveryKitUiState.letGoAnswer]), and
+ * [RecoveryKitVM.letGo] asks it again when it fires. No offline gate: the act ends in the retire door, which the shared
  * table declares offline-safe (apple's `letGoAction`).
  */
 @Composable
@@ -332,11 +334,13 @@ private fun LetGoAction(
         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters, autoCorrect = false),
         modifier = Modifier.fillMaxWidth().testTag(Ids.RECOVERY_KIT_LET_GO_CONFIRM_FIELD),
     )
+    val gate = faunaFormGate(state.letGoAnswer)
     OutlinedButton(
         onClick = onLetGo,
-        enabled = state.letGoArmed,
+        enabled = gate.enabled && !state.busy,
         modifier = Modifier.testTag(Ids.RECOVERY_KIT_LET_GO_BUTTON),
     ) { Text(stringResource(R.string.settings_recovery_kit_let_go), color = MaterialTheme.colorScheme.error) }
+    DisabledControlReasonText(gate.reason)
 }
 
 /**
@@ -456,7 +460,12 @@ private fun StolenAction(
     onStolenConfirmChange: (String) -> Unit,
     onStolen: () -> Unit,
 ) {
-    val gate = faunaGate("fauna.recovery.succession.submit", enabled = state.stolenArmed)
+    // Painted from the shared draft answer (the kit, then the word), folded
+    // with the commit's offline gate; a ceremony in flight holds it too.
+    val gate = faunaFormGate(
+        state.stolenAnswer,
+        faunaGate("fauna.recovery.succession.submit", enabled = state.stolenArmed),
+    )
     Spacer(Modifier.height(12.dp))
     Text(
         stringResource(R.string.settings_recovery_kit_stolen_warning),
@@ -562,7 +571,8 @@ private fun ActionButtons(
     OutlinedButton(
         onClick = onCreate,
         enabled = createGate.enabled,
-        modifier = Modifier.testTag(Ids.RECOVERY_KIT_CREATE_BUTTON),
+        modifier = Modifier.testTag(Ids.RECOVERY_KIT_CREATE_BUTTON)
+            .settingsSearchTarget(Ids.RECOVERY_KIT_CREATE_BUTTON, enabled = createGate.enabled),
     ) { Text(stringResource(R.string.settings_recovery_kit_create)) }
     DisabledControlReasonText(createGate.reason)
 

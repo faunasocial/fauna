@@ -14,10 +14,115 @@ struct ContactsView: View {
     /// separate store from the social contact graph below (contacts.md §
     /// Address Book segment).
     @State private var showAddressBook = false
+    /// The contact shown in the detail column at medium and wider. The page's
+    /// own state, never a pane's, so it survives a class change both ways
+    /// (`docs/goal/ui/README.md` § Navigation model → *Page shape per class*);
+    /// compact ignores it — an iPhone row opens the Profile instead, as it
+    /// always has; wider, the Profile is painted beside the roster
+    /// (`contacts.md` § Relationship to Profile).
+    @State private var selectedPeerId: String?
+    /// Bumped by every row activation that selects: the detail column is keyed
+    /// on the peer AND this count, so re-activating the selected contact loads
+    /// their Profile afresh, as the pushed Profile of a compact window does.
+    @State private var profileOpens = 0
+
+    /// Whether the window paints one pane (an iPhone, compact at every
+    /// orientation) rather than list + detail side by side (an iPad window).
+    private var isPushStack: Bool {
+        PageShape.of(FaunaLayout.shared.layoutClass) == .pushStack
+    }
 
     var body: some View {
+        Group {
+            if showAddressBook && !isPushStack {
+                // The Address Book segment keeps its one full-width column at
+                // every class: it has no contact-graph detail to pair with.
+                NavigationStack { pageColumn }
+            } else {
+                // One pane in compact — iOS's own push stack, exactly the
+                // iPhone page — and the roster beside the selected contact's
+                // Profile in medium and wider (`ByClassSplit`, ui/README.md
+                // § Navigation model → *Page shape per class*; contacts.md
+                // § Relationship to Profile).
+                ByClassSplit {
+                    pageColumn
+                } detail: {
+                    detailColumn
+                        .accessibilityElement(children: .contain)
+                } compact: {
+                    NavigationStack { pageColumn }
+                }
+            }
+        }
+        // Keyed on the session's client, not one-shot: iOS hosts this page in the
+        // Contacts TAB, and a tab is never unmounted, so an account switch would
+        // otherwise leave the outgoing account's roster and pending knocks on
+        // screen — with every knock action still acting as that account, since
+        // `ContactsVM` holds its `actorId` too. The nil-client phase drops both
+        // (`ContactsVM.reset()`) and the incoming client rebuilds
+        // (`account-scoping.md` § The scoping taxonomy, the "reused shell" case).
+        // macOS unmounts the whole window shell on a switch, so there the reset is
+        // redundant — carried for uniformity, as `SearchVM`'s is.
+        //
+        // The `appState.last*` mirrors below are NOT re-cleared here: they are on
+        // `ActorScope`'s app-owned drop, and a second hand-list at this site is the
+        // rot the corollary's first rule forbids.
+        .task(id: SessionKey(client)) {
+            // A selection names a peer of the outgoing account: drop it with
+            // the roster. A class change never re-runs this (the page is not
+            // remounted), so the selection still survives that.
+            selectedPeerId = nil
+            guard let client, let actorId = appState.session.actorId else {
+                vm.reset()
+                return
+            }
+            vm.configure(api: client.api, actorId: actorId, familyStatus: appState.familyStatus,
+                archiveLinks: client.archiveLinks)
+            await vm.refresh()
+            appState.lastContacts = vm.contacts
+            appState.lastKnocks = vm.knocks
+        }
+        // Re-pull knocks + contacts on WS-RPC reconnect (mirrors linux).
+        .onReconnect {
+            await vm.refresh()
+            appState.lastContacts = vm.contacts
+            appState.lastKnocks = vm.knocks
+        }
+        // Re-pull on an inbound `fauna.knock` push, so a contact request arriving
+        // while this screen is mounted appears live with no navigation.
+        .onKnockReceived {
+            await vm.refresh()
+            appState.lastContacts = vm.contacts
+            appState.lastKnocks = vm.knocks
+        }
+        // A `search-result-item` Contact-arm deep link switches to the
+        // Address Book segment (`AddressBookView` above does the actual
+        // locate, once mounted) — `showAddressBook` is this view's own
+        // local state, unreachable from Search directly. Mirrors macOS
+        // `ContactSplitView`.
+        .task(id: appState.pendingContactUidHash) {
+            if appState.pendingContactUidHash != nil { showAddressBook = true }
+        }
+        // A `notification-item` Knock-arm deep link goes the other way: the
+        // pending knocks render on the PEOPLE segment, and the segment is
+        // sticky, so a user last left on the Address Book would land on a
+        // page with no `knock-request-item` on it
+        // (`behavior/notifications.md` § Deep-link destinations). Mirrors
+        // macOS `ContactSplitView`.
+        .task(id: appState.pendingKnockSenderId) {
+            guard appState.pendingKnockSenderId != nil else { return }
+            showAddressBook = false
+            appState.pendingKnockSenderId = nil
+        }
+        .accessibilityIdentifier(Ids.contactsView)
+        // Presence anchor for `is_visible("contacts-view")` (mirrors macOS). Env-gated no-op.
+        .automationValue(Ids.contactsView, text: { "" })
+    }
+
+    /// The page's one column: the segment, then the roster or the Address Book.
+    /// The compact push stack's root, the list pane at medium and wider.
+    @ViewBuilder private var pageColumn: some View {
         let overlays = conversationsVM.contactOverlays
-        NavigationStack {
             VStack(spacing: 0) {
             ContactsViewSegment(showAddressBook: $showAddressBook)
                 .padding(.horizontal, 16)
@@ -124,15 +229,24 @@ struct ContactsView: View {
                             }
                             #endif
                             Spacer()
-                            Button(L.contacts.knock) {
+                            // Sent once the knock is out, and done (web's and android's shape).
+                            Button(vm.knockSent(peerId: result.actorId) ? L.contacts.sent : L.contacts.knock) {
                                 Task { await vm.addContact(actorId: result.actorId) }
                             }
                             .controlSize(.small)
                             .buttonStyle(.borderedProminent)
                             .accessibilityIdentifier(Ids.contactsAddButton)
                             // Same add the Button runs (mirrors macOS). Env-gated no-op.
-                            .automationActivate(Ids.contactsAddButton) { Task { await vm.addContact(actorId: result.actorId) } }
+                            .automationActivate(Ids.contactsAddButton,
+                                isEnabled: { !vm.knockSent(peerId: result.actorId) },
+                                text: { vm.knockSent(peerId: result.actorId) ? L.contacts.sent : L.contacts.knock }
+                            ) { Task { await vm.addContact(actorId: result.actorId) } }
+                            // The ward's entry gate, from the one shared answer the
+                            // knock asks again before it sends (mirrors macOS).
+                            .faunaPossible(vm.knockPossibility(peerId: result.actorId))
+                            .disabled(vm.knockSent(peerId: result.actorId))
                         }
+                        FaunaPossibilityReason(vm.knockPossibility(peerId: result.actorId))
                         // The ward's in-app ask (`family-safety.md` § Child-initiated
                         // contact requests): the button only after the nest's TYPED
                         // guardian refusal, the pending label once one is outstanding.
@@ -190,6 +304,7 @@ struct ContactsView: View {
                                     .automationActivate(Ids.contactsAcceptButton) {
                                         Task { await vm.acceptKnock(peerId: knock.sender) }
                                     }
+                                    .faunaPossible(vm.acceptPossibility())
 
                                     Button(L.common.dismiss) {
                                         Task { await vm.dismissKnock(peerId: knock.sender) }
@@ -321,24 +436,25 @@ struct ContactsView: View {
                                     }
                                 }
                                 .contentShape(Rectangle())
-                                .onTapGesture {
-                                    if opensProfile(status: contact.status) {
-                                        openProfile(contact.peerId, home: contact.homeNestUrl)
-                                    }
-                                }
+                                // The selected row is marked only where its
+                                // detail is painted beside it (medium and wider).
+                                .background(
+                                    !isPushStack && selectedPeerId == contact.peerId
+                                        ? Color.accentColor.opacity(0.15) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6))
+                                .faunaActsOnClick()
+                                .onTapGesture { activateRow(contact) }
                                 .accessibilityElement(children: .contain)
                                 .accessibilityIdentifier(Ids.contactRow)
                                 // Presence anchor for the indexed contact row. Env-gated no-op.
                                 .automationValue(Ids.contactRow, text: { shortId(hex: contact.peerId) })
-                                // Tap-through to the peer's profile (profile.md
-                                // § Layout & flow → Another's profile). The driver
-                                // clicks the row by its full hex actor_id (mirrors
+                                // The same activation the tap runs: the peer's
+                                // profile on an iPhone (profile.md § Layout &
+                                // flow → Another's profile), the detail column's
+                                // selection on an iPad window. The driver clicks
+                                // the row by its full hex actor_id (mirrors
                                 // linux's row widget-name), so register that id.
-                                .automationActivate(contact.peerId) {
-                                    if opensProfile(status: contact.status) {
-                                        openProfile(contact.peerId, home: contact.homeNestUrl)
-                                    }
-                                }
+                                .automationActivate(contact.peerId) { activateRow(contact) }
                                 // Outermost: every registration above — the row's
                                 // own presence anchor included — records
                                 // `contact-row[i]`, so the row's secondary lines
@@ -365,66 +481,40 @@ struct ContactsView: View {
             }
             }
             .pageTitle(L.common.contacts)
-            // Keyed on the session's client, not one-shot: iOS hosts this page in the
-            // Contacts TAB, and a tab is never unmounted, so an account switch would
-            // otherwise leave the outgoing account's roster and pending knocks on
-            // screen — with every knock action still acting as that account, since
-            // `ContactsVM` holds its `actorId` too. The nil-client phase drops both
-            // (`ContactsVM.reset()`) and the incoming client rebuilds
-            // (`account-scoping.md` § The scoping taxonomy, the "reused shell" case).
-            // macOS unmounts the whole window shell on a switch, so there the reset is
-            // redundant — carried for uniformity, as `SearchVM`'s is.
-            //
-            // The `appState.last*` mirrors below are NOT re-cleared here: they are on
-            // `ActorScope`'s app-owned drop, and a second hand-list at this site is the
-            // rot the corollary's first rule forbids.
-            .task(id: SessionKey(client)) {
-                guard let client, let actorId = appState.session.actorId else {
-                    vm.reset()
-                    return
-                }
-                vm.configure(api: client.api, actorId: actorId, familyStatus: appState.familyStatus,
-                    archiveLinks: client.archiveLinks)
-                await vm.refresh()
-                appState.lastContacts = vm.contacts
-                appState.lastKnocks = vm.knocks
+    }
+
+    /// A contact row's activation, by the window's class (`docs/goal/ui/README.md`
+    /// § Navigation model → *Page shape per class*): compact has no inline
+    /// detail, so the row opens the person's Profile as an iPhone always has;
+    /// medium and wider select the contact, and the detail column beside the
+    /// roster shows its Profile. The Fauna Kids rule (`opensProfile`) holds at
+    /// every class.
+    private func activateRow(_ contact: Contact) {
+        if isPushStack {
+            if opensProfile(status: contact.status) {
+                openProfile(contact.peerId, home: contact.homeNestUrl)
             }
-            // Re-pull knocks + contacts on WS-RPC reconnect (mirrors linux).
-            .onReconnect {
-                await vm.refresh()
-                appState.lastContacts = vm.contacts
-                appState.lastKnocks = vm.knocks
-            }
-            // Re-pull on an inbound `fauna.knock` push, so a contact request arriving
-            // while this screen is mounted appears live with no navigation.
-            .onKnockReceived {
-                await vm.refresh()
-                appState.lastContacts = vm.contacts
-                appState.lastKnocks = vm.knocks
-            }
-            // A `search-result-item` Contact-arm deep link switches to the
-            // Address Book segment (`AddressBookView` above does the actual
-            // locate, once mounted) — `showAddressBook` is this view's own
-            // local state, unreachable from Search directly. Mirrors macOS
-            // `ContactSplitView`.
-            .task(id: appState.pendingContactUidHash) {
-                if appState.pendingContactUidHash != nil { showAddressBook = true }
-            }
-            // A `notification-item` Knock-arm deep link goes the other way: the
-            // pending knocks render on the PEOPLE segment, and the segment is
-            // sticky, so a user last left on the Address Book would land on a
-            // page with no `knock-request-item` on it
-            // (`behavior/notifications.md` § Deep-link destinations). Mirrors
-            // macOS `ContactSplitView`.
-            .task(id: appState.pendingKnockSenderId) {
-                guard appState.pendingKnockSenderId != nil else { return }
-                showAddressBook = false
-                appState.pendingKnockSenderId = nil
-            }
+        } else if opensProfile(status: contact.status) {
+            selectedPeerId = contact.peerId
+            profileOpens += 1
         }
-        .accessibilityIdentifier(Ids.contactsView)
-        // Presence anchor for `is_visible("contacts-view")` (mirrors macOS). Env-gated no-op.
-        .automationValue(Ids.contactsView, text: { "" })
+    }
+
+    /// The detail column at medium and wider: the selected contact's Profile —
+    /// the detail half of the Contacts pair (`contacts.md` § Relationship to
+    /// Profile), with every per-user action an iPhone reaches through the row's
+    /// jump — else a hint. Keyed on the peer and the open count, so a new
+    /// selection — or the same row activated again — loads afresh.
+    @ViewBuilder private var detailColumn: some View {
+        if let peerId = selectedPeerId {
+            ProfilePane(actorId: peerId,
+                        homeNestUrl: vm.contacts.first { $0.peerId == peerId }?.homeNestUrl)
+                .id("\(peerId)#\(profileOpens)")
+        } else {
+            ContentUnavailableView(L.common.contacts,
+                systemImage: "person.crop.circle",
+                description: Text(L.contacts.noContactSelected))
+        }
     }
 
     /// Open another actor's profile (the canonical per-user detail surface —

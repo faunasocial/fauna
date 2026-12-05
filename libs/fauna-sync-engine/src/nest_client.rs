@@ -242,7 +242,37 @@ impl SyncClient {
     /// retry, not every call until the TTL runs out. A second `401` is
     /// returned as is — one retry, never a loop — and any other status,
     /// a `404` miss included, never touches the bearer.
+    ///
+    /// A `429` from the nest's request-rate governor — met by every client
+    /// off loopback during a burst, an archive import's chunk checks among
+    /// them — is paced and sent again under `fauna_nest_http::throttle`'s
+    /// rule, up to its bounded attempts; before it the first `429` failed
+    /// the call and stopped the import.
     async fn send(&self, req: reqwest::RequestBuilder, what: &str) -> Result<reqwest::Response> {
+        let mut req = req;
+        let mut attempt = 1;
+        loop {
+            let again = req.try_clone();
+            let resp = self.send_once(req, what).await?;
+            let (Some(pause), Some(again)) = (
+                fauna_nest_http::throttle::pause_after_response(&resp, attempt),
+                again,
+            ) else {
+                return Ok(resp);
+            };
+            tracing::debug!(what, attempt, ?pause, "nest answered 429; pacing");
+            tokio::time::sleep(pause).await;
+            req = again;
+            attempt += 1;
+        }
+    }
+
+    /// One send of [`Self::send`]: the bearer attach and the 401 retry.
+    async fn send_once(
+        &self,
+        req: reqwest::RequestBuilder,
+        what: &str,
+    ) -> Result<reqwest::Response> {
         let token = self.token().await?;
         let retry = req.try_clone();
         let resp = req
@@ -592,6 +622,24 @@ impl SyncClient {
         Ok(())
     }
 
+    /// Upload one page of a paged manifest (its canonical `ManifestPage`
+    /// bytes) — after the chunks it names and before its root
+    /// (`file-sync.md` § Paged manifests → *Transport and order*). Only a nest
+    /// advertising `paged-manifests` has this door.
+    pub async fn upload_manifest_page(&self, page_bytes: &[u8]) -> Result<()> {
+        let url = format!(
+            "{}{}",
+            self.auth.nest_url(),
+            fauna_nest_http::paths::chunk_store::MANIFEST_PAGES_UPLOAD
+        );
+        let req = self.auth.http().post(&url).body(page_bytes.to_vec());
+        self.send(req, "POST /api/v1/manifest-pages")
+            .await?
+            .error_for_status()
+            .context("upload_manifest_page: unexpected status")?;
+        Ok(())
+    }
+
     /// Download a manifest by its content hash.
     pub async fn download_manifest(&self, hash: &ContentHash) -> Result<Vec<u8>> {
         let hash_hex = hex::encode(hash.digest());
@@ -709,6 +757,38 @@ mod tests {
         ));
         let device_id = [0u8; 32];
         SyncClient::new(auth, &device_id)
+    }
+
+    /// The nest's per-IP governor answers a burst of chunk checks with a bare
+    /// `429` (a client off loopback — every remote one — meets it at 100 rps);
+    /// the check is paced and retried, never failed at once: the archive import
+    /// of a post naming 512 pictures stopped "after an error" on the first one.
+    #[tokio::test]
+    async fn check_chunks_is_paced_through_a_429_and_then_answers() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/chunks/check"))
+            .respond_with(ResponseTemplate::new(429))
+            .up_to_n_times(2)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/chunks/check"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "missing": [] })),
+            )
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        let client = test_client(&server.uri());
+        let hash = ContentHash::of_raw(b"one chunk");
+        let missing = client
+            .check_chunks(&[hash])
+            .await
+            .expect("two 429s, then a 2xx");
+        assert!(missing.is_empty());
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
     /// A folder-scoped client names its folder on every chunk GET (the relay

@@ -1,0 +1,7 @@
+# Settings search index — the `payments` registry member's lines, in index.txt's
+# format (its header documents the columns). Compiled in only under this
+# crate's `payments` feature, so a build that excises the member ships none of
+# these ids (dynamic-features.md § Which element IDs belong to a gated feature).
+
+within   subscription-settings  subscription-settings  subscription-claim-redeem-input  -  -
+within   subscription-settings subscription-settings subscription-claim-redeem-button              -                                               -

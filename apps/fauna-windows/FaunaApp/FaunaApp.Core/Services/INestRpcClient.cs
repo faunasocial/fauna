@@ -77,6 +77,18 @@ internal interface INestRpcClient
     event Action? StoreChanged;
 
     /// <summary>
+    /// The store-ready edge: one count per account store installed in this process
+    /// (the UniFFI <c>set_store_ready_listener</c> face, registered beside the
+    /// store-change listener in <see cref="NestRpcClient.StartAccountRuntimeAsync"/>).
+    /// Deliberately apart from <see cref="StoreChanged"/>, whose watch seeds silently
+    /// at the mount: a read refused because the store had not come up yet takes the
+    /// generation before it reads and waits on it to read again
+    /// (<c>mail-settings.md</c> § Errors &amp; edge cases, <i>Controls wait for their
+    /// reads</i>). The test double raises it via <c>StoreReady.Raise()</c>.
+    /// </summary>
+    StoreReadyEdge StoreReady { get; }
+
+    /// <summary>
     /// Raised on the UI thread for each inbound contact-request (knock) push
     /// (<c>fauna.knock</c>), carrying the decoded <see cref="FfiKnock"/>. Re-homes
     /// the Windows knock OS toast + the contacts roster refresh onto WS-RPC push —
@@ -1718,8 +1730,10 @@ internal interface INestRpcClient
     /// <summary>The ONE shared post-claim serving-enablement step (onboarding.md
     /// § 3b <i>Mechanism</i>) over this session's connection.
     /// <paramref name="nodeUrl"/> is the nest's literal URL, which derives the MUA
-    /// details (never the test-override dial URL).</summary>
-    Task ApplyPostClaimServingEnablementAsync(
+    /// details (never the test-override dial URL). Answers the page's
+    /// <c>error-message</c> text when a step was refused for good (onboarding.md § 3b
+    /// → <i>The step completes; it is not fired once</i>), else <c>null</c>.</summary>
+    Task<string?> ApplyPostClaimServingEnablementAsync(
         string nodeUrl, bool email, bool caldav, bool carddav, bool webdav);
 
     /// <summary>Register the kit the <c>recovery_kit</c> screen minted and the user
@@ -2143,6 +2157,13 @@ internal interface INestRpcClient
     /// <summary><c>fauna.subscriptions.tiers.list</c> — the calling author's own
     /// tier definitions (the authenticated own-read powering §1 "My tiers").</summary>
     Task<IReadOnlyList<FfiTierItem>> SubscriptionTiersListAsync();
+
+    /// <summary>The sold post's <i>Change price…</i> save (monetization.md § The asking
+    /// price → <i>Re-pricing a sold post</i>): ONE shared call
+    /// (<c>FfiSubscriptionsClient.sale_price_save</c>) plans the edit against
+    /// <paramref name="tier"/>, sends only what changed and answers
+    /// Unchanged / Saved / Refused — no rule lives in the app.</summary>
+    Task<FfiSalePriceSave> SubscriptionSalePriceSaveAsync(FfiTierItem tier, string priceHint, string askingPrice);
 
     /// <summary>Create a tier via the author orchestration
     /// (<c>SubscriptionsAuthor::create_tier</c>): encrypted mode records a fresh
@@ -2998,11 +3019,14 @@ internal interface INestRpcClient
     // call (cheap — no session/secret args at the call site).
 
     /// <summary>
-    /// <c>fauna.bridges.list_addressbooks</c> + unseal each row's metadata via
-    /// <c>FfiCarddavClient.ListAddressbooks</c>. Empty when mail/CardDAV is off, or
-    /// the actor has no book yet (no lazy provisioning on this read seam).
+    /// The typed address-book read the Address Book segment loads through —
+    /// <c>FfiCarddavClient.ReadAddressbooks</c>: <c>Unresolved</c> while the custody
+    /// read has not answered or custody holds no key yet (the first-connect mint in
+    /// flight — a wait, painted as loading, never an empty address book), else
+    /// <c>Loaded</c> with the books, possibly none (contacts.md § Errors &amp; edge
+    /// cases, the Address Book bullet; <see cref="FaunaApp.Core.Models.AddressBookRead"/>).
     /// </summary>
-    Task<FfiAddressbookRow[]> CarddavListAddressbooksAsync();
+    Task<FfiAddressbooksRead> CarddavReadAddressbooksAsync();
 
     /// <summary>
     /// Query + decode every vCard in one address book via

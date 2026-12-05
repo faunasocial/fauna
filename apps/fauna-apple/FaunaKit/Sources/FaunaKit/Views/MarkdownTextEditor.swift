@@ -547,7 +547,14 @@ public struct MarkdownComposeField: View {
     // Vertical text-container inset (top+bottom), matched in the representable.
     private var verticalInset: CGFloat { 12 }
     private var minHeight: CGFloat { CGFloat(minLines) * lineHeight + verticalInset }
-    private var maxHeight: CGFloat { CGFloat(maxLines) * lineHeight + verticalInset }
+    /// The field's own `maxLines` cap, lowered in a short window to a third of
+    /// the window's height (`FaunaLayout.composerMaxHeight`; ui/README.md
+    /// § Navigation model → *Floors — width and height*), never below one line.
+    private var maxHeight: CGFloat {
+        let lines = CGFloat(maxLines) * lineHeight + verticalInset
+        guard let cap = FaunaLayout.shared.composerMaxHeight else { return lines }
+        return max(minHeight, min(lines, cap))
+    }
 
     public var body: some View {
         ZStack(alignment: .topLeading) {

@@ -7,9 +7,13 @@
 // `the_let_go_renders_only_while_a_generation_is_dead_and_arms_on_the_word`
 // is the reference.
 
-import { letGoAnswer, letGoArmed, letGoRenders, type DeadGenerations } from './recovery-let-go.ts';
+import { letGoAnswer, letGoRenders, type DeadGenerations } from './recovery-let-go.ts';
 
-const WORD = 'LET GO';
+// The button's arming on the confirm word is shared Rust's
+// (`generation_let_go::let_go_possibility`, read over wasm as
+// `recoveryLetGoPossibility`); `personal-settings-possibility-contract.test.ts`
+// pins that the page paints from it and asks it again.
+
 const copy = {
   let_go_done: (v: { retired: string }) => `${v.retired} unreadable items were let go.`,
   let_go_kept: 'Some of this data became readable again and was kept.',
@@ -24,17 +28,6 @@ Deno.test('the trio renders only while the shared line is present', () => {
   if (letGoRenders(null)) throw new Error('an unread dead list must not render the trio');
   if (letGoRenders(nothingDead)) throw new Error('nothing dead — the trio stays off the page');
   if (!letGoRenders(oneDead)) throw new Error('a dead generation renders the trio');
-});
-
-Deno.test('the button arms on the exact confirm word alone', () => {
-  if (letGoArmed('', WORD, false)) throw new Error('unarmed until the word is typed');
-  if (letGoArmed('let go', WORD, false)) {
-    throw new Error('the confirm word is a fixed literal, not a case-insensitive match');
-  }
-  if (letGoArmed(' LET GO', WORD, false)) throw new Error('no trimming: the word is exact');
-  if (!letGoArmed(WORD, WORD, false)) throw new Error('the confirm word arms it');
-  if (letGoArmed(WORD, WORD, true)) throw new Error('busy holds it');
-  if (letGoArmed(WORD, null, false)) throw new Error('no word read from the door — never armed');
 });
 
 Deno.test('the answer names the retired count, and a kept generation', () => {

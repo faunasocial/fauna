@@ -109,6 +109,8 @@ function topLevelViolations(src: string, reads: Map<string, Set<string>>): strin
   for (const m of code.matchAll(/\n {2}(?:let|const) [^=\n]+=\s*([^\n;]*)/g)) {
     const init = m[1];
     if (/^\$derived/.test(init)) continue;
+    // An arrow or function initializer defers its body: nothing runs at construction.
+    if (/^(?:async\s+)?(?:\([^)]*\)|[A-Za-z0-9_]+)\s*=>|^(?:async\s+)?function\b/.test(init)) continue;
     for (const call of init.matchAll(/\b([A-Za-z0-9_]+)\s*\(/g)) {
       const from = imports.get(call[1]);
       if (from && reads.get(from.mod)?.has(from.orig)) bad.push(m[0].trim());
@@ -143,6 +145,17 @@ Deno.test("the scan reds the shape that blanked the settings page", () => {
   if (bad.length !== 1 || !bad[0].includes("pushOptedIn")) {
     throw new Error(`want exactly the $state(pushOptedIn()) line, got ${JSON.stringify(bad)}`);
   }
+});
+
+Deno.test("the scan passes an arrow initializer, whose call is deferred", () => {
+  const src = `<script lang="ts">
+  import { launchRecoverPossibility } from '#lib/wasm';
+  const ask = () => launchRecoverPossibility(boxes.length);
+  const later = async (n) => launchRecoverPossibility(n);
+</script>`;
+  const reads = new Map([["wasm", new Set(["launchRecoverPossibility"])]]);
+  const bad = topLevelViolations(src, reads);
+  if (bad.length !== 0) throw new Error(`an arrow defers its call, got ${JSON.stringify(bad)}`);
 });
 
 Deno.test("no route reads a wasm chunk at component construction", async () => {

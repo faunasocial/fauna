@@ -17,7 +17,9 @@ what saving does to the Nostr advertisement
 `sale_price.advertised_note`), a new price replaces the advertisement (a kind 5
 naming the old note, then a kind 1 carrying the new price) and clearing the
 asking price withdraws it. The publish relay is a `FakeRelay` on loopback, the
-nest one this harness spawns, hence `standalone_only`. The nest half of that
+nest one this harness spawns with loopback relays allowed
+(`reprice_relay_nest`), hence `standalone_only`; the two tests that never
+advertise take the plain `reprice_nest` and run in every nest mode. The nest half of that
 lifecycle without an app is witnessed by
 `tests/e2e-unified/tests/api/test_nostr_advertise_price_lifecycle.py`.
 """
@@ -58,13 +60,26 @@ def _as_signing_key(raw) -> SigningKey:
 @pytest.fixture
 def reprice_nest(request, nest_mode, tmp_path_factory):
     """A dedicated fresh nest (`test_sell_post.py::sell_nest`'s shape), so
-    test order stays non-load-bearing."""
+    test order stays non-load-bearing. It asks for nothing beyond a plain
+    nest, so the two tests that never advertise run in every nest mode."""
     from conftest import _start_dedicated_nest
 
-    # Loopback relays allowed, so the advertised-post leg's FakeRelay is
-    # reachable; the two tests that never advertise are unaffected.
     nest, cleanup = _start_dedicated_nest(
-        request, nest_mode, tmp_path_factory, "sale-price-nest",
+        request, nest_mode, tmp_path_factory, "sale-price-nest")
+    yield nest
+    cleanup()
+
+
+@pytest.fixture
+def reprice_relay_nest(request, nest_mode, tmp_path_factory):
+    """`reprice_nest` with loopback relays allowed, so the advertised-post
+    leg's `FakeRelay` is reachable. The allow-loopback seam is a `test-hooks`
+    env var no docker nest carries, so only the `standalone_only` test asks
+    for this nest."""
+    from conftest import _start_dedicated_nest
+
+    nest, cleanup = _start_dedicated_nest(
+        request, nest_mode, tmp_path_factory, "sale-price-relay-nest",
         extra_env=dict(nostr_relay.ALLOW_LOOPBACK_ENV))
     yield nest
     cleanup()
@@ -87,11 +102,21 @@ def reprice_spa_url(static_dir, reprice_nest):
     server.shutdown()
 
 
-def _seller(app, request, nest, before_login=None):
+@pytest.fixture
+def reprice_relay_spa_url(static_dir, reprice_relay_nest):
+    """`reprice_spa_url` onto `reprice_relay_nest`."""
+    from conftest import _serve_spa_proxy
+    url, server = _serve_spa_proxy(static_dir, reprice_relay_nest["url"])
+    yield url
+    server.shutdown()
+
+
+def _seller(app, request, nest, before_login=None, spa_url_fixture="reprice_spa_url"):
     """Register an author, sign the app in as them, and hand back their
     headless API twin for the read-backs. ``before_login`` (optional) is
     called with the registered author before the app signs in — the harness
-    arranging account state the journey under test builds on (e2e rule 8b)."""
+    arranging account state the journey under test builds on (e2e rule 8b).
+    ``spa_url_fixture`` names the web leg's proxy onto ``nest``."""
     admin_sk = _as_signing_key(nest["admin"]["signing_key"])
     author = create_actor_and_register(
         nest["port"], base_url=nest["url"], admin_signing_key=admin_sk,
@@ -101,7 +126,7 @@ def _seller(app, request, nest, before_login=None):
     login_as(
         app, nest, author, handle=_unique("e2e-repricer"),
         device_id="test-device-reprice", request=request,
-        spa_url_fixture="reprice_spa_url", wait_for_id="compose-text-field",
+        spa_url_fixture=spa_url_fixture, wait_for_id="compose-text-field",
     )
     api = ApiActor(
         nest["url"], author["token"], author["actor_id_hex"],
@@ -223,7 +248,7 @@ def test_change_price_sets_an_asking_price_on_a_post_sold_without_one(
 @pytest.mark.standalone_only
 @pytest.mark.feature("paid-posts-and-tips")
 def test_change_price_on_an_advertised_post_shows_the_note_and_re_advertises(
-    app, request, reprice_nest, publish_relay,
+    app, request, reprice_relay_nest, publish_relay,
 ):
     """Advertised post → *Change price…* shows the advertised note → a new
     asking price replaces the advertisement (kind 5 on the old note, kind 1 at
@@ -235,15 +260,18 @@ def test_change_price_on_an_advertised_post_shows_the_note_and_re_advertises(
     def arrange_nostr(author):
         # The generated key and relay list go through the nest's own doors, as
         # the Nostr page sends them (rule 8b) — as test_advertise_post_nostr.
-        reply = ws_api.bridge_link(reprice_nest["port"], author, "nostr", "generate")
+        reply = ws_api.bridge_link(reprice_relay_nest["port"], author, "nostr", "generate")
         assert reply["linked"], reply
         pubkey_box["hex"] = fauna_ffi.nostr_npub_to_hex(reply["identity"]["value"])
         ws_api.bridge_set_settings(
-            reprice_nest["port"], author, "nostr",
+            reprice_relay_nest["port"], author, "nostr",
             {"relay_list": json.dumps([publish_relay.url])},
         )
 
-    api = _seller(app, request, reprice_nest, before_login=arrange_nostr)
+    api = _seller(
+        app, request, reprice_relay_nest, before_login=arrange_nostr,
+        spa_url_fixture="reprice_relay_spa_url",
+    )
     pubkey = pubkey_box["hex"]
     tier = _sell(app, "$3", asking_price_sats=2100)
     _await_tier(api, tier, "$3", 2100)

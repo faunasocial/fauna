@@ -1445,3 +1445,103 @@ async fn honoured_files(
         .map(|(key, f)| (key, (f.member, f.record.core.stamped_at_ms)))
         .collect()
 }
+
+/// `group-set.md` decision 10, *the core is verified over the bytes it
+/// arrived as*, across three seats: Bob, standing in for a newer build,
+/// writes a file row whose core carries a field this build does not name;
+/// Alice (this build) walks Bob, honours the row by the fields she knows and
+/// folds it; Carol walks Alice ALONE and receives the value byte-for-byte —
+/// the field inside the span Bob signed — and it verifies at Carol too. A
+/// relay that re-encoded the record it parsed would strip the field and
+/// break the row at every later reader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_writers_unknown_core_field_relays_verbatim_and_verifies_at_every_seat() {
+    use ed25519_dalek::Signer;
+    use fauna_cbor::Value;
+    const PATH: u8 = 0x31;
+    const AT: i64 = 1_700_000_100_000;
+
+    let (alice, bob, run) = admitted_pair().await;
+    let alice_root = run.alice_root_row.machinery_root().unwrap();
+    let bob_root = run.bob_root_row.machinery_root().unwrap();
+    let carol = Seat::open(0x21, 0xA3, 0x0C).await;
+    carol.establish_fleet_tip().await;
+    carol
+        .write_custody_rows(&run.alice_root_row, &run.alice_reception)
+        .await;
+    {
+        let sk = carol.device();
+        let plane =
+            GroupStatePlane::new(&carol.store, &NoFeed, &alice_root, &sk, &run.scope_id).unwrap();
+        let report = plane.adopt_rows(&run.plane_rows).await.expect("adopt");
+        assert_eq!(report.refused, 0, "{report:?}");
+    }
+
+    // Bob's row as a newer build writes it: one more core field, signed.
+    let (item, value, stamp) = file_row(&run, &bob, Some(entry_core_of(&run, &bob)), PATH, AT);
+    let mut record: Value = canonical_decode(&value).unwrap();
+    let Value::Map(root) = &mut record else {
+        panic!("a record is a map")
+    };
+    let Some(Value::Map(core)) = root.get_mut("core") else {
+        panic!("a core is a map")
+    };
+    core.insert("zz_later_field".into(), Value::Bytes(vec![0x5a; 9]));
+    let core_bytes = canonical_encode(&root["core"]).unwrap();
+    let Value::Bytes(authorization) = &root["authorization"] else {
+        panic!("the carriage is bytes")
+    };
+    let mut signed = fauna_core::group_file::GROUP_FILE_SIG_CONTEXT.to_vec();
+    signed.extend_from_slice(blake3::hash(&core_bytes).as_bytes());
+    signed.extend_from_slice(blake3::hash(authorization).as_bytes());
+    let signature = bob.device().sign(&signed).to_bytes().to_vec();
+    root.insert("signature".into(), Value::Bytes(signature));
+    let newer = canonical_encode(&record).unwrap().to_vec();
+    assert_ne!(newer, value);
+    put_as(
+        &bob,
+        &bob_root,
+        &run.scope_id,
+        (item.clone(), newer.clone(), stamp),
+    )
+    .await;
+
+    let cell = fauna_core::group_file::group_file_logical_key(&[PATH; 32]);
+    let want = Some((bob.actor.actor_id(), AT));
+    let report = walk_as(&alice, &alice_root, &run.scope_id, &bob).await;
+    assert_eq!(report.refused, 0, "Alice honours the newer row: {report:?}");
+    assert_eq!(
+        honoured_files(&alice, &run.scope_id)
+            .await
+            .get(&cell)
+            .cloned(),
+        want,
+        "Alice folds Bob's row by the fields she knows"
+    );
+
+    let report = walk_as(&carol, &alice_root, &run.scope_id, &alice).await;
+    assert_eq!(
+        report.refused, 0,
+        "Carol honours the relayed row: {report:?}"
+    );
+    let held = carol
+        .store
+        .group_scope_states(&GroupScope::new(run.scope_id).to_string())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.kind == item.kind && r.key == item.key)
+        .expect("Carol holds Bob's row, from Alice alone");
+    assert_eq!(
+        held.value, newer,
+        "the relay carried the value byte-for-byte"
+    );
+    assert_eq!(
+        honoured_files(&carol, &run.scope_id)
+            .await
+            .get(&cell)
+            .cloned(),
+        want,
+        "the field Alice does not name reached Carol inside Bob's signature"
+    );
+}

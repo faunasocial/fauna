@@ -257,12 +257,44 @@ def _variant_build_is_fresh(built: Path, stamp: Path, newest_source_mtime) -> bo
     mtime churn (every rebase). `built` is an existence check; `newest_source_mtime`
     is a callable so the libs/ scan is skipped when the files alone already decide.
     """
-    if not built.exists() or not stamp.exists():
-        return False
-    return newest_source_mtime() <= stamp.stat().st_mtime
+    reason = _variant_stale_reason(built, stamp, newest_source_mtime)
+    if reason is not None:
+        _load_build_if_stale().note_rebuild(stamp.name, reason)
+    return reason is None
 
 
-def build_node(release: bool = False, features: str = "test-hooks,nostr") -> str:
+def _variant_stale_reason(built: Path, stamp: Path, newest_source_mtime) -> str | None:
+    """Why `_variant_build_is_fresh` would build — `None` when it would not —
+    in the words of build-if-stale's own gate (`note_rebuild`)."""
+    for path in (built, stamp):
+        if not path.exists():
+            return f"missing {path}"
+    if newest_source_mtime() > stamp.stat().st_mtime:
+        return "stale (a source newer than the stamp)"
+    return None
+
+
+#: The default e2e nest's feature set (`build_node`'s default, below, says why
+#: each is on). Named so the one other reader of the default variant's path —
+#: a hosted run's hand-over (`helpers/windows_installer.py::handover_nest`) —
+#: names the same build.
+E2E_NEST_FEATURES = "test-hooks,nostr"
+
+
+def e2e_nest_relpath(features: str = E2E_NEST_FEATURES, profile: str = "debug") -> str:
+    """The pinned copy of one nest variant, relative to a checkout whose cargo
+    target dir is the default `<repo>/target` (`_nest_variant_paths`), in `/` form."""
+    return _nest_variant_paths(Path("target"), features, profile)[0].as_posix()
+
+
+def e2e_nest_built(repo: Path, features: str = E2E_NEST_FEATURES,
+                   profile: str = "debug") -> Path:
+    """Where `build_node` leaves that pinned copy in `repo` — under the cargo
+    target dir it builds in (`_cargo_target_dir`)."""
+    return _nest_variant_paths(_cargo_target_dir(Path(repo)), features, profile)[0]
+
+
+def build_node(release: bool = False, features: str = E2E_NEST_FEATURES) -> str:
     """Build fauna-nest and return the binary path.
 
     Default `features="test-hooks,nostr"`:

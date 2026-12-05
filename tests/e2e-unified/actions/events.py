@@ -82,6 +82,9 @@ class EventsActions:
         created), so a bare count is satisfied *before this create lands* and the
         caller's `select_calendar` then races a row that isn't there yet.
         """
+        # Managing calendars is one step back (ui.yaml `pages.events.placement`):
+        # the person opens the page's overflow first.
+        self.driver.open_overflow()
         self.driver.click("new-calendar-btn")
         self.driver.wait_for("calendar-name")
         self.driver.clear_and_type("calendar-name", name)
@@ -117,7 +120,12 @@ class EventsActions:
     def calendar_names(self) -> list[str]:
         """Text of every listed `calendar-item` (carries the calendar name on
         every app — apple registers `value: { cal.name }`, linux/web/windows
-        render the name as the row's label)."""
+        render the name as the row's label).
+
+        The calendar list sits in the page's overflow (ui.yaml
+        `pages.events.placement`), so the read opens it first; a no-op where the
+        page paints no overflow."""
+        self.driver.open_overflow()
         return self.driver.get_texts("calendar-item")
 
     def select_calendar(self, name: str) -> None:
@@ -303,6 +311,9 @@ class EventsActions:
         action's to assume.
         """
         if not self.driver.is_visible("event-summary"):
+            # A detail pushed over the grid (a navigated app; linux below its
+            # large class) has the grid's new-event door under it.
+            self._leave_pushed_detail()
             self.driver.click("new-event-btn")
         self.driver.wait_for("event-summary")
 
@@ -593,6 +604,9 @@ class EventsActions:
         """
         self._click_event_card_by_summary(summary)
         self.driver.wait_for("event-detail-summary")
+        # Delete event is one step back on the detail (ui.yaml
+        # `pages.events.placement`): the person opens the overflow first.
+        self.driver.open_overflow()
         self.driver.click("event-delete-btn")
         self._wait_for_event_gone(summary)
 
@@ -649,6 +663,7 @@ class EventsActions:
 
     def _click_event_card_by_summary(self, summary: str) -> None:
         """Click on an event card containing the given summary text."""
+        self._leave_pushed_detail()
         count = self.driver.count("event-card-summary")
         for i in range(count):
             text = self.driver.get_text("event-card-summary", index=i)
@@ -661,6 +676,7 @@ class EventsActions:
 
     def open_event_detail(self, index: int = 0) -> None:
         """Click on an event to open detail page."""
+        self._leave_pushed_detail()
         self.driver.click("event-card", index=index)
         self.driver.wait_for("event-detail-summary")
 
@@ -1099,11 +1115,32 @@ class EventsActions:
     def back_from_detail(self) -> None:
         self.driver.click("event-detail-back")
 
+    def _leave_pushed_detail(self) -> None:
+        """Pop an event detail pushed over the grid, so the grid's cards and
+        `new-event-btn` are back under the agent — a no-op where none is
+        pushed. The push is read off `event-detail-back` being painted, which
+        is exactly where ui.yaml scopes it: a navigated detail (tui, windows,
+        android; web and linux wherever their layout class pushes it —
+        `docs/goal/ui/README.md` § Navigation model → *Page shape per class*).
+        Waits for the pop to land, so the caller's next read sees the grid."""
+        if not self.driver.count("event-detail-back"):
+            return
+        self.back_from_detail()
+        wait_until(
+            lambda: not self.driver.count("event-detail-back") or None,
+            10.0,
+            diagnose=lambda: (
+                "event-detail-back left the pushed detail open: "
+                f"{self.driver.diagnose('event-detail-back')}"
+            ),
+        )
+
     def leave_detail(self) -> None:
         """Return from an open event detail to the list, the way this app
         does: `event-detail-back` on the apps whose detail is a navigated
-        surface (tui, windows, android); nothing on the split-view apps (linux,
-        web, macos), whose list stays beside the detail; and on ios, whose
+        surface (tui, windows, android, and web and linux wherever their
+        layout class pushes the detail); nothing where the list stays beside
+        the detail (macos, web and linux at their wider classes); and on ios, whose
         system back is the whole affordance, the back gesture — the test
         agent's `nav_back`, which pops the pushed detail as the nav-bar back
         does — the scope ui.yaml rules for the id (2026-08-14, events.md
@@ -1297,16 +1334,6 @@ class EventsActions:
         before = self.date_label()
         self.driver.click("events-next-month")
         self._wait_for_date_label_change(before)
-
-    def pan_forward_without_waiting(self) -> None:
-        """Click `events-next-month` with no expectation that anything moves.
-
-        The agenda view has no date range to pan, so its label is *supposed* to
-        hold still — which makes `next_month`'s change-barrier the wrong tool
-        there (it would time out on correct behaviour). Callers asserting
-        inertness use this and then poll for the absence themselves.
-        """
-        self.driver.click("events-next-month")
 
     def _wait_for_date_label_change(self, before: str,
                                     timeout: float = MONTH_NAV_BUDGET_S) -> None:
@@ -1544,6 +1571,7 @@ class EventsActions:
         """Whether the selected calendar exposes `calendar-export-button` — the
         probe a test uses to `skip_unbuilt` an app that has not wired the
         import/export ids yet (events.md § Implementation status today)."""
+        self.driver.open_overflow()
         return self.driver.is_visible("calendar-export-button")
 
     def export_selected_calendar(self) -> str:
@@ -1566,6 +1594,7 @@ class EventsActions:
                 "expose where that is under e2e"
             )
         before = set(os.listdir(download_dir)) if os.path.isdir(download_dir) else set()
+        self.driver.open_overflow()
         self.driver.click("calendar-export-button")
 
         def _new_ics():
@@ -1609,7 +1638,9 @@ class EventsActions:
         drive, so android sets the file the way web does: its driver stages
         the bytes on the device and sends a `compose.file` patch naming
         `calendar-import-file`, which the test agent hands to the import
-        row's own picker staging (`EventsScreen.kt`)."""
+        row's own picker staging (`EventsScreen.kt`). Both controls sit in the
+        page's overflow (ui.yaml `pages.events.placement`), opened first."""
+        self.driver.open_overflow()
         if self.driver.is_web() or self.driver.is_android():
             self.driver.set_input_files("calendar-import-file", path)
         else:
@@ -1620,6 +1651,7 @@ class EventsActions:
     def press_import_with_no_file(self) -> None:
         """Press `calendar-import-button` with nothing chosen — the case
         events.md § Import / Export says must answer on `error-message`."""
+        self.driver.open_overflow()
         if self.driver.is_android():
             # Its `calendar-import-file` is a picker button: nothing is chosen
             # until the system picker returns, so there is nothing to clear.

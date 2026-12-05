@@ -604,6 +604,9 @@ FIXTURE_START_OPTIONS = {
     "deploy_gate_nest": frozenset(),
     "dr_nest": frozenset(),
     "family_succession_nest": frozenset(),
+    # A dedicated fresh nest — own admin, no tier
+    # (`test_fresh_account_offer_only_possible.py`).
+    "fresh_nest": frozenset(),
     "fronted_nest": frozenset(),
     "gated_nest": frozenset(),
     # `gated_nest`'s shape for the sealed-video journey (`test_feed_video_playback.py`).
@@ -628,6 +631,9 @@ FIXTURE_START_OPTIONS = {
     "channel_nest": frozenset(),
     "pinned_channel_nest": frozenset(),
     "no_scanner_nest": frozenset(),
+    # A dedicated nest whose payments plane the test withdraws through the
+    # capability-withhold hook (`test_share_webdav_redeem_offer_only_possible.py`).
+    "no_payments_nest": frozenset(),
     "overdue_nest": frozenset({"extra_env"}),
     "plugin_nest": frozenset({"extra_env"}),
     # Its bridge-glyph twin (bridges outcome 11): the same publisher env, a
@@ -711,10 +717,12 @@ FIXTURE_START_OPTIONS = {
     # (`tests/api/test_nostr_advertise_price_lifecycle.py`): the same
     # allow-loopback seam rides `extra_env`.
     "advertising_nest": frozenset({"extra_env"}),
-    # The Change-price witness (`tests/test_sale_price_edit.py`): its
+    # The Change-price witness (`tests/test_sale_price_edit.py`): its two
+    # plain legs take an option-less nest, so they run under docker too; its
     # advertised-post leg dials the test's loopback relay — the allow-loopback
-    # seam rides `extra_env`.
-    "reprice_nest": frozenset({"extra_env"}),
+    # seam rides `extra_env` on a nest of its own.
+    "reprice_nest": frozenset(),
+    "reprice_relay_nest": frozenset({"extra_env"}),
     "dav_unclaimed_nest": frozenset({"unclaimed"}),
     "onboarding_nest": frozenset({"unclaimed"}),
     "subdomain_nest": frozenset({"claim_domain"}),
@@ -819,6 +827,13 @@ FIXTURE_START_OPTIONS = {
     "report_origin_nest": frozenset({"handle_domain_seed", "serve_tls"}),
     "cross_nest_member_nest": frozenset({"handle_domain_seed", "serve_tls"}),
     "smoke_handled_nest": frozenset({"handle_domain_seed", "serve_tls"}),
+    # Its closed-registration twin (`tests/test_pending_invite_journey.py`): the
+    # same loopback-authority TLS nest, so an unregistered handle check lands on
+    # invite_request.
+    "invite_only_handled_nest": frozenset({"handle_domain_seed", "serve_tls"}),
+    # Its kids-build twin (`tests/test_kids_app.py`): the same nest, its posture
+    # moved to `invite_required` over the wire so a supervised code redeems.
+    "kids_invite_nest": frozenset({"handle_domain_seed", "serve_tls"}),
     # Its Store-build twin (`tests/artifact/test_windows_store_install.py`): the
     # same loopback-authority TLS nest a Release build signs in to with no seed.
     "store_nest": frozenset({"handle_domain_seed", "serve_tls"}),
@@ -847,6 +862,7 @@ FIXTURE_START_OPTIONS = {
     "cert_nudge_nest": frozenset({"claim_domain", "serve_tls"}),
     "deletion_nest": frozenset(),
     "durable_nest": frozenset(),
+    "journey_channel_nest": frozenset(),
     "index_nest": frozenset(),
     "push_nest": frozenset(),
     "restricted_nest": frozenset(),
@@ -1138,7 +1154,6 @@ DEDICATED_NEST_BINARIES = {
     "domainless_bluesky_nest": "bluesky_nest_binary",
     "bridges_nest": "bridges_nest_binary",
     "succession_ap_nest": "bridges_nest_binary",
-    "succession_bluesky_nest": "bluesky_nest_binary",
 }
 
 _FEATURE_SET_BINARY_REASON = (
@@ -1291,6 +1306,7 @@ OWN_IMAGE_FIXTURES = frozenset({
     "perimeter_nest",
     "provider_nest",
     "real_clamd_nest",
+    "reclaim_nest",
     "relay_nest",
     "relay_net",
     "relay_peers",

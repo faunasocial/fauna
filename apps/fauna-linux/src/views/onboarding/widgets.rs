@@ -1,5 +1,42 @@
 use adw::prelude::*;
 
+/// A wizard page's left and right margin. It counts toward the page's minimum
+/// width, so it stays small enough that a page fits the 320-unit floor
+/// (`docs/goal/ui/README.md` § Floors) with room for its content.
+pub const PAGE_SIDE_MARGIN: i32 = 16;
+
+/// Let a label wrap at word boundaries, left-aligned, so its text never sets
+/// the page's minimum width (`docs/goal/ui/README.md` § Floors).
+pub fn wrap_label(label: &gtk::Label) {
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.set_xalign(0.0);
+}
+
+/// Let a button's label wrap, centred, so a long label never sets the page's
+/// minimum width. A no-op for a button whose child is not a plain label.
+pub fn wrap_button_label(button: &gtk::Button) {
+    if let Some(label) = button.child().and_downcast::<gtk::Label>() {
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        label.set_justify(gtk::Justification::Center);
+    }
+}
+
+/// Let a check or radio button's label wrap, so a long option never sets the
+/// page's minimum width. Call it after `set_label`: GTK keeps the label it
+/// made there across later `set_label` calls, so the wrap holds, and the
+/// button's own `label()` — what the automation agent reads — is untouched.
+pub fn wrap_check_label(check: &gtk::CheckButton) {
+    let mut child = check.first_child();
+    while let Some(w) = child {
+        if let Some(label) = w.downcast_ref::<gtk::Label>() {
+            wrap_label(label);
+        }
+        child = w.next_sibling();
+    }
+}
+
 /// Primary action button — pill, suggested-action, hexpand. Matches
 /// identity_choice's "create-identity-button" / "import-identity-button"
 /// visual language.
@@ -97,6 +134,7 @@ pub fn terms_link_button(testid: &str) -> gtk::Button {
     let link = gtk::Button::with_label(crate::i18n::strings::settings::TERMS_LINK);
     link.add_css_class("flat");
     link.add_css_class("link");
+    wrap_button_label(&link);
     crate::testid::set_test_id(&link, testid);
     link.connect_clicked(|_| crate::url_opener::open(fauna_core::TERMS_URL));
     link
@@ -115,8 +153,8 @@ pub fn wizard_page() -> (gtk::Box, gtk::Box) {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
     content.set_margin_top(32);
     content.set_margin_bottom(32);
-    content.set_margin_start(48);
-    content.set_margin_end(48);
+    content.set_margin_start(PAGE_SIDE_MARGIN);
+    content.set_margin_end(PAGE_SIDE_MARGIN);
     content.set_halign(gtk::Align::Center);
 
     outer.append(&content);

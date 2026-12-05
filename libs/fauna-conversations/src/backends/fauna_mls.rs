@@ -6746,6 +6746,10 @@ impl FaunaMlsBackend {
                 !bound.contains(c)
                     && !self.is_scheduling_channel(c)
                     && !self.engine.is_channel_chat(c)
+                    // A first share's group before its nest claim: a read
+                    // would seat this device on the unclaimed roster and the
+                    // claim would then be refused (`MlsEngine::create_folder_group`).
+                    && !self.engine.is_awaiting_first_bind(c)
             })
             .collect()
     }

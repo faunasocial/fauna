@@ -1,7 +1,6 @@
 package com.fauna.app.ui.screen
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -17,7 +16,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.fauna.app.R
 import social.fauna.generated.Ids
+import com.fauna.app.ui.util.askForm
+import com.fauna.app.ui.util.isPossible
+import com.fauna.app.ui.util.isShown
+import uniffi.fauna_core.Possibility
 import uniffi.fauna_launch_machine.AccountIndexRefusal
+import uniffi.fauna_launch_machine.accountIndexStartOverPossibility
+import com.fauna.app.ui.controls.Button
 
 /**
  * Launch-screen `launch_account_index_unreadable` surface: the saved account
@@ -33,12 +38,17 @@ import uniffi.fauna_launch_machine.AccountIndexRefusal
 fun LaunchAccountIndexUnreadableScreen(
     refusal: AccountIndexRefusal,
     onReset: () -> Unit,
+    // The start-over answer — the shared `account_index_start_over_possibility`
+    // (absent on a newer build's index). Both buttons paint from it and the
+    // confirm asks it again; fails open off the native path, a test seeds one.
+    startOver: (AccountIndexRefusal) -> Possibility =
+        { askForm { accountIndexStartOverPossibility(it) } },
 ) {
     var confirming by remember(refusal) { mutableStateOf(false) }
-    val malformed = refusal is AccountIndexRefusal.Malformed
+    val startOverAnswer = startOver(refusal)
 
     val message = when {
-        !malformed -> stringResource(R.string.onboarding_launch_index_newer_build)
+        refusal is AccountIndexRefusal.NewerBuild -> stringResource(R.string.onboarding_launch_index_newer_build)
         confirming -> stringResource(R.string.onboarding_launch_index_malformed_reset_residual)
         else -> stringResource(R.string.onboarding_launch_index_malformed)
     }
@@ -54,18 +64,20 @@ fun LaunchAccountIndexUnreadableScreen(
             textAlign = TextAlign.Center,
             modifier = Modifier.testTag(Ids.ACCOUNT_INDEX_REFUSAL_WARNING),
         )
-        if (malformed) {
+        if (startOverAnswer.isShown) {
             Spacer(Modifier.height(32.dp))
             if (confirming) {
                 Button(
-                    onClick = onReset,
+                    onClick = { if (startOverAnswer.isPossible) onReset() },
+                    enabled = startOverAnswer.isPossible,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag(Ids.ACCOUNT_INDEX_RESET_CONFIRM_BUTTON),
                 ) { Text(stringResource(R.string.onboarding_launch_index_malformed_reset_confirm)) }
             } else {
                 Button(
-                    onClick = { confirming = true },
+                    onClick = { if (startOverAnswer.isPossible) confirming = true },
+                    enabled = startOverAnswer.isPossible,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag(Ids.ACCOUNT_INDEX_RESET_BUTTON),

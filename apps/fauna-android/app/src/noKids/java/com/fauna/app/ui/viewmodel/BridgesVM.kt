@@ -19,6 +19,7 @@ import com.fauna.ffi.FfiFeedSourceOperation
 import com.fauna.ffi.FfiInstalledPlugin
 import com.fauna.ffi.FfiPluginCard
 import com.fauna.ffi.feedSourceOperationWire
+import com.fauna.ffi.linkReplySafeRedirectUrl
 import com.fauna.app.ui.util.resolveLocalized
 import uniffi.fauna_client_connected_apps.ConnectedAppsMachine
 import uniffi.fauna_client_connected_apps.ConnectedAppsObserver
@@ -298,9 +299,13 @@ class BridgesVM @Inject constructor(
             _error.value = null
             try {
                 val resp = api.linkBridge(bridgeId, mode, fields)
-                val redirect = resp.redirectUrl
+                // The page URL comes from the nest (untrusted): open it only
+                // through the shared https-only check, never the raw field.
+                val redirect = linkReplySafeRedirectUrl(resp)
                 if (redirect != null) {
                     onRedirect(redirect)
+                } else if (resp.redirectUrl != null) {
+                    _error.value = context.getString(R.string.bridges_unsafe_redirect)
                 } else {
                     refresh()
                 }

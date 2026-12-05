@@ -1056,3 +1056,50 @@ private func orderedOutGeo() -> (() -> SentinelGeometry?) {
     #expect(reg.resolvedScrollToBottomFraction(id, scope: [], leafIndex: 0)?(0.5) == .detached)
     reg.unregister(id, token: token)
 }
+
+// ── in-viewport: the frame record's measurement ─────────────────────────────
+
+/// A 400×900 window holding a scroll view whose visible band is y 100..700
+/// (a header above, a bar below) — the shape `isInView` is decided against.
+private func bandGeo(y: CGFloat, h: CGFloat = 40, x: CGFloat = 20,
+                     viewport: CGRect? = CGRect(x: 0, y: 100, width: 400, height: 600))
+    -> SentinelGeometry {
+    SentinelGeometry(frame: CGRect(x: x, y: y, width: 200, height: h),
+                     windowBounds: CGRect(x: 0, y: 0, width: 400, height: 900),
+                     viewport: viewport)
+}
+
+@Test func inViewIsTheCentreInsideTheNearestScrollBandAndTheWindow() {
+    #expect(bandGeo(y: 300).isInView)
+    // Below the fold of an eager ScrollView: present (`isOnScreen`, so the
+    // driver can still act on it) but not in view.
+    #expect(bandGeo(y: 5000).isOnScreen)
+    #expect(!bandGeo(y: 5000).isInView)
+    // A sliver at the band's bottom edge: the centre (y 715) is past it.
+    #expect(!bandGeo(y: 695).isInView)
+    // Above the band (under the header), though inside the window.
+    #expect(!bandGeo(y: 40).isInView)
+    // Under no scroll view the band is the window itself.
+    #expect(bandGeo(y: 40, viewport: nil).isInView)
+    #expect(!bandGeo(y: 880, viewport: nil).isInView)
+    // A transition-parked zombie is never in view, whatever its y.
+    #expect(!bandGeo(y: 300, x: -74).isInView)
+}
+
+@Test @MainActor func snapshotRecordsCarryTheInViewMeasurement() {
+    let reg = AutomationRegistry.shared
+    let id = "test-automation-in-view-\(UUID().uuidString)"
+    let t0 = UUID(), t1 = UUID(), t2 = UUID()
+    reg.register(id, token: t0, geometry: { bandGeo(y: 300) }, valueEntry("in"))
+    reg.register(id, token: t1, geometry: { bandGeo(y: 5000) }, valueEntry("below"))
+    reg.register(id, token: t2, valueEntry("no sentinel"))
+    let rows = reg.snapshot().filter { $0.id == id }
+    // Every slot is still listed — presence is unchanged.
+    #expect(rows.count == 3)
+    #expect(Set(rows.map { $0.inView.map { $0 ? "in" : "out" } ?? "unmeasured" })
+            == ["in", "out", "unmeasured"])
+    // The attribute read answers the same measurement, slot for slot.
+    let byAttr = (0..<3).map { reg.resolvedInView(id, scope: [], leafIndex: $0) }
+    #expect(byAttr == rows.map(\.inView))
+    for t in [t0, t1, t2] { reg.unregister(id, token: t) }
+}

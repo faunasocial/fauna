@@ -71,10 +71,15 @@ Usage:
 from __future__ import annotations
 
 import ast
+import gc
 import json
 import re
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _py_parse  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 E2E_ROOT = REPO / "tests" / "e2e-unified"
@@ -107,17 +112,57 @@ def _first_literal(call: ast.Call) -> str | None:
     return None
 
 
-def _bare_visible_helper_names(actions_root: Path) -> frozenset[str]:
+class _Sources:
+    """Each scanned file read once and parsed at most once per run: an
+    `actions/` file is both a helper source and a scan subject. Nothing outlives
+    the run."""
+
+    def __init__(self) -> None:
+        self._text: dict[Path, str] = {}
+        self._names: dict[Path, str] = {}
+        self._tree: dict[Path, ast.Module] = {}
+
+    def text(self, path: Path) -> str:
+        if path not in self._text:
+            self._text[path] = path.read_text(encoding="utf-8", errors="replace")
+        return self._text[path]
+
+    def may_name(self, path: Path, names) -> bool:
+        """False only when the file's tree can name none of `names`: a call to
+        `is_visible` or to a helper spells that identifier in the source, after
+        the NFKC folding Python applies to identifiers. The scan's cost is the
+        parse (about 6 of its 8 s on Windows, 2026-11-23), and most of the tree's
+        test modules never read visibility at all. A file skipped here is not
+        parsed, so a syntax error in it is the test collection's red, not this
+        gate's — the gate never claimed to check syntax."""
+        if path not in self._names:
+            self._names[path] = _py_parse.identifier_text(self.text(path))
+        text = self._names[path]
+        return any(name in text for name in names)
+
+    def tree(self, path: Path) -> ast.Module:
+        if path not in self._tree:
+            self._tree[path] = _py_parse.parse(self.text(path), filename=str(path))
+        return self._tree[path]
+
+
+def _bare_visible_helper_names(actions_root: Path, sources: _Sources | None = None) -> frozenset[str]:
     """Names of action-layer functions whose body (past an optional docstring)
     is a single `return <recv>.is_visible(...)` — the shape
     `identity_qr_shown` had before it was fixed. Used to widen the gate onto
-    `assert not <name>(...)` call sites the literal scan can't see."""
+    `assert not <name>(...)` call sites the literal scan can't see.
+
+    Both shapes read `is_visible` in the helper's own body, so a file that never
+    names it holds no helper and is not parsed."""
     names: set[str] = set()
     if not actions_root.is_dir():
         return frozenset(names)
+    sources = sources or _Sources()
     for p in sorted(actions_root.rglob("*.py")):
-        src = p.read_text(encoding="utf-8", errors="replace")
-        for node in ast.walk(ast.parse(src, filename=str(p))):
+        if not sources.may_name(p, ("is_visible",)):
+            continue
+        # A `def` is a statement, so the statement walk meets every one.
+        for node in _py_parse.statements(sources.tree(p)):
             if not isinstance(node, ast.FunctionDef):
                 continue
             body = node.body
@@ -164,11 +209,18 @@ def _is_call_to_name(node: ast.AST, names: frozenset[str]) -> bool:
     return False
 
 
-def offenders(path: Path, helper_names: frozenset[str] = frozenset()) -> list[tuple[int, str]]:
-    src = path.read_text(encoding="utf-8", errors="replace")
+def offenders(path: Path, helper_names: frozenset[str] = frozenset(),
+              sources: _Sources | None = None) -> list[tuple[int, str]]:
+    sources = sources or _Sources()
+    # An offender is a call to `is_visible` or to a helper, so a file naming
+    # neither has none, and its parse is skipped.
+    if not sources.may_name(path, ("is_visible", *helper_names)):
+        return []
+    src = sources.text(path)
     lines = src.split("\n")
     out: list[tuple[int, str]] = []
-    for node in ast.walk(ast.parse(src, filename=str(path))):
+    # `assert` is a statement, so the statement walk meets every one.
+    for node in _py_parse.statements(sources.tree(path)):
         if not isinstance(node, ast.Assert):
             continue
         test = node.test
@@ -191,16 +243,25 @@ def offenders(path: Path, helper_names: frozenset[str] = frozenset()) -> list[tu
 
 def scan(repo: Path = REPO) -> dict[str, list[tuple[int, str]]]:
     e2e = repo / "tests" / "e2e-unified"
-    helper_names = _bare_visible_helper_names(e2e / "actions")
-    found: dict[str, list[tuple[int, str]]] = {}
-    for d in SCAN_DIRS:
-        root = e2e / d
-        if not root.is_dir():
-            continue
-        for p in sorted(root.rglob("*.py")):
-            hits = offenders(p, helper_names)
-            if hits:
-                found[p.relative_to(repo).as_posix()] = hits
+    sources = _Sources()
+    # The cyclic collector paused over the parses, as in `features_scan.scan_tree`:
+    # an AST holds no reference cycle, so a collection finds nothing to free.
+    paused = gc.isenabled()
+    gc.disable()
+    try:
+        helper_names = _bare_visible_helper_names(e2e / "actions", sources)
+        found: dict[str, list[tuple[int, str]]] = {}
+        for d in SCAN_DIRS:
+            root = e2e / d
+            if not root.is_dir():
+                continue
+            for p in sorted(root.rglob("*.py")):
+                hits = offenders(p, helper_names, sources)
+                if hits:
+                    found[p.relative_to(repo).as_posix()] = hits
+    finally:
+        if paused:
+            gc.enable()
     return found
 
 

@@ -112,7 +112,7 @@ public enum FocusWalkTestCommand {
                 "cap — the step loop runs on the thread that serves this agent, so a count " +
                 "that large stalls every later command rather than just this one"
         }
-        guard let window = ensureKeyWindow() else {
+        guard let window = AutomationKeyWindow.ensure() else {
             return "\(focusMoveAction): no window to move focus in"
         }
         // The exact call AppKit's own Tab/Shift-Tab key binding makes
@@ -154,7 +154,7 @@ public enum FocusWalkTestCommand {
         guard anchor.window != nil else {
             return "\(switchPaneAction): the `\(pane)` region anchor is not attached to a window"
         }
-        guard let window = ensureKeyWindow() else {
+        guard let window = AutomationKeyWindow.ensure() else {
             return "\(switchPaneAction): no window to switch panes in"
         }
         // No focusable descendant is a legitimate, silent no-op — not a
@@ -175,33 +175,6 @@ public enum FocusWalkTestCommand {
         return nil
     }
 
-    /// Bring the app's window key + frontmost, and return it.
-    ///
-    /// **Why this is needed at all, and why it belongs here rather than in
-    /// production launch code.** A real human pressing Tab can only do so in a
-    /// window that is ALREADY key — that precondition is implicit, not
-    /// something a person "does". But this app is launched in-process as a
-    /// **bare binary** with no Dock/Finder activation
-    /// (`apple-e2e-automation.md` § Architecture point 5), so `NSApp.keyWindow`
-    /// is `nil` at launch — measured empirically (`test_ui_walk_sweep.py`'s
-    /// first real macOS run, 2026-08-17): every other `automation*` route works
-    /// with no key window because it calls SwiftUI bindings directly and never
-    /// touches the AppKit responder chain, so this is the FIRST command class
-    /// to expose the gap. Establishing the precondition here — never
-    /// production code, and gated the same `#if DEBUG` as the rest of this
-    /// file — makes the harness match reality rather than the mechanism fake
-    /// one.
-    private static func ensureKeyWindow() -> NSWindow? {
-        if let window = NSApp.keyWindow { return window }
-        NSApp.activate(ignoringOtherApps: true)
-        guard let window = NSApp.mainWindow
-            ?? NSApp.windows.first(where: { $0.isVisible && $0.canBecomeKey })
-        else {
-            return nil
-        }
-        window.makeKeyAndOrderFront(nil)
-        return window
-    }
 
     #endif
 
@@ -227,26 +200,35 @@ public enum FocusWalkTestCommand {
 /// activate/value/geometry machinery that registry exists for, and touching
 /// that heavily-relied-on file for an unrelated need is its own risk.
 ///
-/// One entry per region name, replaced (not accumulated) on every render pass
-/// — `NavigationSplitView`'s detail column is `.id()`-keyed and torn down on
-/// every sidebar-selection change (`ContentView.swift`), so the anchor must
-/// track whichever instance is CURRENTLY mounted, exactly like
+/// Every live anchor per region name, most recently (re-)registered last,
+/// held weakly — `NavigationSplitView`'s detail column is `.id()`-keyed and
+/// torn down on every sidebar-selection change (`ContentView.swift`), and a
+/// layout-class change swaps the whole window shell, so the anchor must track
+/// whichever instance is CURRENTLY mounted, exactly like
 /// `AutomationRegistry.refresh` re-registers closures every body pass rather
-/// than trusting the first one forever.
+/// than trusting the first one forever. Kept as a list, not one replaced
+/// slot: when a shell swap runs the outgoing shell's last update after the
+/// incoming shell's make, a single slot ends on the outgoing anchor, freed a
+/// moment later — measured 2026-11-21, the macos walk's every `switch_pane`
+/// in a compact window refused "no `page` region". The answer is the newest
+/// anchor still in a window, else the newest still alive.
 @MainActor
 final class FocusRegionRegistry {
     static let shared = FocusRegionRegistry()
     private struct WeakBox { weak var view: NSView? }
-    private var anchors: [String: WeakBox] = [:]
+    private var anchors: [String: [WeakBox]] = [:]
 
     private init() {}
 
     func register(_ name: String, view: NSView) {
-        anchors[name] = WeakBox(view: view)
+        var boxes = (anchors[name] ?? []).filter { $0.view != nil && $0.view !== view }
+        boxes.append(WeakBox(view: view))
+        anchors[name] = boxes
     }
 
     func view(for name: String) -> NSView? {
-        anchors[name]?.view
+        let live = (anchors[name] ?? []).compactMap(\.view)
+        return live.last(where: { $0.window != nil }) ?? live.last
     }
 }
 

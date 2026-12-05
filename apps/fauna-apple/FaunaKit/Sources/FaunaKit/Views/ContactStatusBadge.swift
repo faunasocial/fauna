@@ -10,8 +10,8 @@ import SwiftUI
 /// shared layer because both targets render the same palette — the same split as
 /// `AttendeeRow`'s `rsvpStatusLabel` text + `rsvpStatusColor` color).
 ///
-/// Shared by iOS (`ContactsView`) and macOS (`MacContactListView`,
-/// `MacContactDetailView`) so the shape lives once (priority #1/#2/#4) — replaces
+/// Shared by iOS (`ContactsView`) and macOS (`MacContactListView`)
+/// so the shape lives once (priority #1/#2/#4) — replaces
 /// three byte-identical private badge structs. The status-grouping section
 /// headers feed the same shared label so the heading and the badge can't diverge
 /// (matching web's `status-heading` + `contact-status` consume). Carries no

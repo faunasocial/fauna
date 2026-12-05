@@ -1,5 +1,7 @@
 //! GitHub Releases API client for version discovery.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result, bail};
 use semver::Version;
 use serde::Deserialize;
@@ -9,9 +11,9 @@ struct Release {
     tag_name: String,
     html_url: String,
     published_at: Option<String>,
-    /// Absent from the harness's release-feed stub, and never read by the
-    /// version check: an empty list makes [`resolve_release_info`] answer "no
-    /// artifact matching", exactly as a list without this platform's does.
+    /// Absent from a stub feed's answer: an empty list makes
+    /// [`resolve_release_info`] answer "no artifact matching", exactly as a
+    /// list without this platform's does.
     #[serde(default)]
     assets: Vec<Asset>,
 }
@@ -34,26 +36,67 @@ pub struct ReleaseInfo {
 }
 
 /// The newest published release, as the release host names it — its version
-/// alone, with no claim about which platforms it carries artifacts for.
+/// whatever platforms it carries artifacts for — and, per app, the newest
+/// release holding that app's file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LatestRelease {
     pub version: Version,
     pub release_url: String,
+    /// The newest release holding each app's file, keyed by
+    /// `fauna_core::version::AppFile::key` (versions without the `v`): what
+    /// the nest reports so that an app is offered only a release it can
+    /// install (`installers/README.md` § Knowing a newer version is out →
+    /// *Only a release that holds this app's file*).
+    pub newest_for: BTreeMap<String, String>,
 }
 
 /// The newest published release of [`fauna_core::version::RELEASE_REPO`], as
-/// the release API at `origin` names it — its version only, so a release
-/// counts as known whatever its asset names (resolving this platform's
-/// artifact is [`check_latest`]'s, for the apply step). `None` when the
+/// the release list at `origin` names it — counted whatever its asset names
+/// (resolving this platform's artifact is [`check_latest`]'s, for the apply
+/// step) — with each app's newest release holding its file. `None` when the
 /// repository has published none.
+///
+/// The list, not `releases/latest`: the newest release may hold no app's
+/// file (a patch release of the nest alone), and the one release
+/// `releases/latest` answers would hide the earlier one that does.
 pub async fn latest_release(
     client: &reqwest::Client,
     origin: &str,
 ) -> Result<Option<LatestRelease>> {
-    fetch_latest(client, origin)
-        .await?
-        .map(release_version)
-        .transpose()
+    let url = fauna_core::version::releases_api_url(origin);
+    let resp = client
+        .get(&url)
+        .header("User-Agent", "fauna-update")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .context("GitHub API request failed")?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        tracing::debug!("no releases found at {url}");
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("GitHub API returned {status}: {body}");
+    }
+    let body = resp.text().await.context("reading the release list")?;
+    latest_from_list(&body)
+}
+
+/// The pure half of [`latest_release`]: the release list's newest release
+/// and each app's.
+fn latest_from_list(body: &str) -> Result<Option<LatestRelease>> {
+    let releases = fauna_core::version::releases_from_list_json(body)
+        .context("the release list is not a list of releases")?;
+    let Some(newest) = fauna_core::version::newest_release(&releases) else {
+        return Ok(None);
+    };
+    Ok(Some(LatestRelease {
+        version: tag_version(&newest.tag)?,
+        release_url: fauna_core::version::release_page_url(&newest.tag),
+        newest_for: fauna_core::version::newest_release_per_app(&releases),
+    }))
 }
 
 /// Check GitHub Releases for a version newer than `current`, resolving this
@@ -109,14 +152,6 @@ async fn fetch_latest(client: &reqwest::Client, origin: &str) -> Result<Option<R
 fn tag_version(tag_name: &str) -> Result<Version> {
     let tag = tag_name.strip_prefix('v').unwrap_or(tag_name);
     Version::parse(tag).with_context(|| format!("invalid semver in tag: {tag_name}"))
-}
-
-/// A release's version and page — the pure half of [`latest_release`].
-fn release_version(release: Release) -> Result<LatestRelease> {
-    Ok(LatestRelease {
-        version: tag_version(&release.tag_name)?,
-        release_url: release.html_url,
-    })
 }
 
 /// Decide whether `release` is an upgrade over `current`, and if so resolve
@@ -262,19 +297,29 @@ mod tests {
     }
 
     #[test]
-    fn release_version_needs_no_artifact_for_this_platform() {
+    fn the_newest_release_is_known_whatever_its_files_and_each_app_gets_its_own() {
         // A release is known whatever its asset names: the published set names
         // binaries `<package>-<arch>-<os>`, not the apply step's
-        // `<prefix>-v<version>-<target>`.
-        let r = release("v1.2.3", vec![asset("fauna-nest-x86_64-linux")]);
+        // `<prefix>-v<version>-<target>`. A nest-only patch release is the
+        // newest; each app's newest is the release that holds its file.
+        let body = serde_json::json!([
+            {"tag_name": "v1.2.4", "assets": [{"name": "fauna-nest-x86_64-linux"}]},
+            {"tag_name": "v1.2.3", "assets": [{"name": "fauna-tui-x86_64-linux.tar.gz"}]},
+        ])
+        .to_string();
+        let latest = latest_from_list(&body).unwrap().unwrap();
+        assert_eq!(latest.version, Version::parse("1.2.4").unwrap());
         assert_eq!(
-            release_version(r).unwrap(),
-            LatestRelease {
-                version: Version::parse("1.2.3").unwrap(),
-                release_url: "https://example.com/releases/latest".to_string(),
-            }
+            latest.release_url,
+            fauna_core::version::release_page_url("v1.2.4")
         );
-        assert!(release_version(release("nightly", vec![])).is_err());
+        assert_eq!(
+            latest.newest_for,
+            BTreeMap::from([("tui-linux".to_owned(), "1.2.3".to_owned())])
+        );
+        // No release published: nothing known. Not a list: an error.
+        assert_eq!(latest_from_list("[]").unwrap(), None);
+        assert!(latest_from_list(r#"{"message":"rate limit"}"#).is_err());
     }
 
     #[test]
@@ -338,27 +383,26 @@ mod tests {
         assert!(err.to_string().contains("no signature file"));
     }
 
-    /// The check reads the origin it is handed, at the one path every checker
-    /// requests, and folds the two-field answer the harness's stub serves (no
-    /// `assets`) — `installers/README.md` § Knowing a newer version is out →
-    /// *Where a test nest's check reads*.
+    /// The check reads the origin it is handed, at the one release-list path
+    /// every checker requests, and folds a release with no `assets` —
+    /// `installers/README.md` § Knowing a newer version is out → *Where a
+    /// test nest's check reads*.
     #[tokio::test]
     async fn latest_release_reads_the_handed_origin_without_an_asset_list() {
         use wiremock::matchers::{header, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
-        let latest_path = format!(
-            "/repos/{}/releases/latest",
-            fauna_core::version::RELEASE_REPO
-        );
+        let latest_path = format!("/repos/{}/releases", fauna_core::version::RELEASE_REPO);
         Mock::given(method("GET"))
             .and(path(latest_path.as_str()))
             .and(header("User-Agent", "fauna-update"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "tag_name": "v99.0.0",
-                "html_url": "https://example.com/releases/tag/v99.0.0",
-            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "tag_name": "v99.0.0",
+                    "html_url": "https://example.com/releases/tag/v99.0.0",
+                }])),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -368,12 +412,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(latest.version, Version::parse("99.0.0").unwrap());
+        assert!(
+            latest.newest_for.is_empty(),
+            "no release holds an app's file"
+        );
 
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
         // wiremock re-spells the host it reports, so the path is what is
-        // compared: the origin's own `latest_release_api_url` path.
-        let wanted = fauna_core::version::latest_release_api_url(&server.uri());
+        // compared: the origin's own `releases_api_url` path.
+        let wanted = fauna_core::version::releases_api_url(&server.uri());
         assert!(wanted.ends_with(requests[0].url.path()));
         assert_eq!(requests[0].url.path(), latest_path);
     }

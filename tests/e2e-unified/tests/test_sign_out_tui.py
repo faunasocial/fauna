@@ -1,4 +1,4 @@
-"""tier_3 e2e (tui, linux, macos, web): a later retry of a sign-out's leftovers never removes a
+"""tier_3 e2e (tui, linux, macos, web, android, ios): a later retry of a sign-out's leftovers never removes a
 store a later sign-in adopted — whichever window retries.
 
 ``docs/goal/architecture/apps/account-scoping.md`` § The scoping taxonomy →
@@ -70,6 +70,14 @@ second relaunch stands in for the later window. Nothing the sign-in adopted
 and wrote may be lost, the residue record must be left as the sign-out wrote
 it (the record waits), and the line must not be painted while signed in —
 on the add-account wizard's ``identity_choice`` included.
+
+**ios** is one instance with one registry too (§ Concurrent instances), so its
+arm (``test_ios_…``) is android's journey: the same two faults, set as mode
+bits by the test on the Simulator's data container (ordinary host files; the
+app runs as the same host user) — the store root unlistable, or the scope tree
+read-only; the sign-in again is a seeded relaunch over the container
+``preserve_state_across_relaunch`` keeps, and a second relaunch is the later
+launch. Same three checks as android.
 
 **web** has no filesystem store root and no unlistable base, so it has the arm
 its own residue class takes (§ *Erasure follows scope*, the web paragraph: a
@@ -674,6 +682,190 @@ def test_android_a_launch_never_re_sweeps_an_actor_scope_a_later_sign_in_wrote_b
     out = _run_android(request, nest_instance, "actor_scope")
     found, fingerprint = _android_lookup(out["recorded"], out["scope"])
     assert found and fingerprint is not None, (
+        "precondition: the read-only scope must be on the residue record as an "
+        "actor scope WITH a fingerprint — the arm under test — but the record holds "
+        f"{out['recorded']!r}"
+    )
+
+
+# --- ios: one instance, one registry — the registry gate's witness ----------
+
+
+def _ios_roots(driver) -> tuple[Path, Path]:
+    """``(flat, store_root)`` of THIS launch's container (``AppleScopeStore``:
+    ``<Application Support>/Fauna`` and its ``sync`` sibling) — re-read after
+    every launch, since `launch()` resolves the container afresh."""
+    support = driver.app_support_dir()
+    assert support, "the ios driver could not locate the app's data container"
+    roots = AppleScopeStore("ios", support).scope_roots()
+    return roots[0], roots[-1]
+
+
+def _run_ios(request, nest_instance, arm):
+    """android's journey on ios: a faulted sign-out; the sign-in again (a seeded
+    relaunch over the pinned container); a later relaunch. The container is
+    ordinary host files, so the faults are the desktop arms' mode bits, set by
+    this process — the Simulator app runs as the same host user."""
+    from helpers.app_launch import app_launch_config
+
+    user = create_actor_and_register(
+        nest_instance["port"], admin_signing_key=nest_instance["admin"]["signing_key"]
+    )
+    actor, secret = user["actor_id_hex"], bytes(user["signing_key"]).hex()
+    driver = None
+    try:
+        driver = create_driver("ios")
+        driver.launch({
+            "url": nest_instance["url"],
+            "seed_credentials": _seed(nest_instance, actor, secret, "residue-ios"),
+            "environment": _seeded_environment(request, nest_instance),
+            **app_launch_config("ios", request),
+        })
+        await_session_actor(driver, actor, budget_s=LAUNCH_BUDGET_S, what="the seeded launch")
+        a = ActionLayer(driver)
+        flat, store_root = _ios_roots(driver)
+        scope = store_root / actor
+
+        def built() -> bool:
+            with contextlib.suppress(OSError):
+                return scope.is_dir() and any(scope.iterdir())
+            return False
+
+        deadline = time.monotonic() + LAUNCH_BUDGET_S
+        while not built() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert built(), (
+            "precondition: the signed-in app must have built the account's scope "
+            "under its store root — the store the sign-in again adopts — but "
+            f"{scope} is missing or empty (root holds {sorted(_tree(store_root))[:20]})"
+        )
+
+        if arm == "base":
+            faulted, probe, mode = [(store_root, 0o000)], store_root, 0o000
+        else:
+            dirs = [scope, *(p for p in scope.rglob("*") if p.is_dir() and not p.is_symlink())]
+            faulted, probe, mode = [(d, 0o555) for d in dirs], scope, 0o555
+        with _modes(faulted):
+            _deny_or_skip(probe, mode)
+            a.settings.sign_out()
+            line = a.onboarding.sign_out_residue_text()
+            deadline = time.monotonic() + LOCAL_BUDGET_S
+            while not line and time.monotonic() < deadline:
+                line = a.onboarding.sign_out_residue_text()
+            assert line, (
+                "precondition: the faulted sign-out must leave the residue view up on "
+                f"identity_choice; sign-out-residue-message is absent (record="
+                f"{_record(flat)!r}, app log tail:\n{driver.app_stderr_text()[-3000:]})"
+            )
+        record = _record(flat)
+
+        # Sign in to the same account again: a seeded relaunch (the launch
+        # config still carries the seed, rewritten into the pinned credential
+        # dir) over the KEPT container — without the pin `launch()` uninstalls
+        # it and the residue with it. The launch's finish meets a registry that
+        # names the account, so it must skip the re-sweep.
+        before = _tree(scope)
+        assert driver.preserve_state_across_relaunch(), "the ios relaunch pin was refused"
+        assert driver.recover(), "the relaunch that signs in again did not come up"
+        await_session_actor(driver, actor, budget_s=LAUNCH_BUDGET_S, what="the sign-in again")
+        flat, store_root = _ios_roots(driver)
+        scope = store_root / actor
+        deadline = time.monotonic() + LAUNCH_BUDGET_S
+        adopted = _tree(scope)
+        while adopted == before and time.monotonic() < deadline:
+            time.sleep(0.2)
+            adopted = _tree(scope)
+        assert adopted and adopted != before, (
+            "precondition: the sign-in again must have adopted the surviving store "
+            f"and written into it, but {scope} reads the same as before it "
+            f"({sorted(before)[:20]}) — nothing a later run could erase was written"
+        )
+
+        # A later launch, signed in (the container still pinned).
+        assert driver.recover(), "the later relaunch did not come up"
+        await_session_actor(driver, actor, budget_s=LAUNCH_BUDGET_S, what="the later launch")
+        flat, store_root = _ios_roots(driver)
+        after = _tree(store_root / actor)
+        log = driver.app_stderr_text()
+
+        lost = _lost(adopted, after)
+        assert not lost, (
+            "a launch while the registry names an account must not re-sweep the "
+            "residue record (account-scoping.md § Erasure follows scope → the "
+            "sign-out record is on all 7 apps, decision 3, the registry gate), but "
+            f"what the sign-in again adopted under {scope} is gone: {lost[:30]} "
+            f"(record={record!r}; residue log:\n{_residue_log(log)})"
+        )
+        now = _record(flat)
+        assert now == record, (
+            "while the registry names an account the launch neither re-sweeps nor "
+            "paints — the record waits (decision 3) — but the residue record moved "
+            f"across the two signed-in launches: {record!r} → {now!r}"
+        )
+        assert not a.onboarding.sign_out_residue_showing(), (
+            "the residue line must not be painted while signed in (decision 3)"
+        )
+
+        # The add-account wizard's identity_choice is signed in too: no line.
+        driver.set_state({"nav": {"stack": [{"view": "settings"},
+                                            {"view": "settings", "id": "account"}]}})
+        driver.wait_for("account-add-button", timeout=LOCAL_BUDGET_S)
+        driver.click("account-add-button")
+        driver.wait_for("create-identity-button", timeout=LOCAL_BUDGET_S)
+        assert not a.onboarding.sign_out_residue_showing(), (
+            "the add-account wizard mounts identity_choice while the registry names "
+            "an account: Remove Again must not be reachable there (decision 3), but "
+            f"sign-out-residue is painted ({a.onboarding.sign_out_residue_text()!r})"
+        )
+        # Each relaunch hands the app its data container under a fresh path, so
+        # the record is read against the LAST launch's container: a path kept
+        # relative to the base rejoins under it, while one recorded absolute
+        # would still name the sign-out's container and fail the caller's
+        # precondition. The scope is re-read under the last launch's root too —
+        # the later relaunch moved the container again.
+        recorded = _recorded(now, flat)
+        return {
+            "recorded": recorded,
+            "scope": str(store_root / actor),
+            "store_root": str(store_root),
+        }
+    finally:
+        if driver is not None:
+            driver.teardown()
+
+
+# No `feature("account")` mark: whether `docs/features/account.md` cites these
+# for ios under outcome 18, or keeps its ios absence line, is an open owner
+# question — the arms witness the mechanism
+# either way.
+@pytest.mark.ios
+def test_ios_a_launch_never_re_sweeps_a_base_a_later_sign_in_adopted(
+    request, nest_instance
+):
+    """Rule 3's base arm on ios: the account store root unlistable at sign-out
+    ⇒ the record holds it as a BASE with no fingerprint; the sign-in again
+    adopts ``<root>/<actor>/`` and writes; no later launch removes any of it,
+    and the record waits."""
+    out = _run_ios(request, nest_instance, "base")
+    root = out["store_root"]
+    assert root in out["recorded"] and out["recorded"][root] is None, (
+        "precondition: the unlistable store root must be on the residue record as "
+        "a BASE (no fingerprint) — the arm under test — but the record holds "
+        f"{out['recorded']!r}"
+    )
+
+
+@pytest.mark.ios
+def test_ios_a_launch_never_re_sweeps_an_actor_scope_a_later_sign_in_wrote_below(
+    request, nest_instance
+):
+    """Rule 3's actor-scope arm on ios: the scope tree read-only at sign-out ⇒
+    the record holds ``<root>/<actor>/`` with a fingerprint; the sign-in again
+    writes one level down; no later launch removes any of it, and the record
+    waits."""
+    out = _run_ios(request, nest_instance, "actor_scope")
+    scope = out["scope"]
+    assert scope in out["recorded"] and out["recorded"][scope] is not None, (
         "precondition: the read-only scope must be on the residue record as an "
         "actor scope WITH a fingerprint — the arm under test — but the record holds "
         f"{out['recorded']!r}"

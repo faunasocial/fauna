@@ -21,6 +21,11 @@ whose app axis is the parent app itself declares the absence and skips
 `_kids_session_guardian` branch), so `logged_in_app` lands past the eligibility
 gate; the ineligible journey signs in a fresh, unsupervised actor instead.
 
+**The parent's use case, walked here too.** `sign-my-child-in-on-the-kids-app`
+(`docs/use-cases/`) is the kids build's own sign-in, which tui and web have no
+leg of, so its journey (`test_a_child_signs_in_on_the_kids_app`, at the end) lives
+in this module, on a nest of its own whose posture lets the parent's code redeem.
+
 **What a journey cannot observe, said once.** Outcome 3's "opens nothing when
 tapped": the kids build discards a tapped link (`OpenURL.open`'s kids arm and the
 root's `openURL` handler), but a DEBUG main build under the harness suppresses
@@ -370,3 +375,144 @@ def test_the_four_content_categories_stay_blocked_whatever_the_guardian_set(logg
         f"{d.count('dm-message-text')}"
     )
     assert d.get_text("dm-message-text", index=0).strip() == clean
+
+
+# ── The parent's use case: the child signs in on the kids app with their code ─
+
+
+@pytest.fixture
+def kids_invite_nest(request, nest_mode, tmp_path_factory):
+    """A claimed nest a REAL handle check resolves and dials, whose registration
+    posture lets an invite code redeem.
+
+    The session ``nest_instance`` serves neither half: it has no handle domain
+    (a typed handle cannot reach it) and it starts registration-``closed``,
+    which ``register_core`` refuses before it reads any code
+    (``helpers/family_wire.py::admit_ward``). So this is
+    ``test_pending_invite_journey.py``'s loopback-authority TLS nest — a typed
+    ``<localpart>@127.0.0.1:<port>`` handle resolves to it and the check dials
+    ``wss://`` — with the posture moved to ``invite_required`` over the admin
+    wire after the claim (``common.auth.set_registration_mode``), never on the
+    shared session nest, whose posture every other test relies on. Under
+    ``invite_required`` an unregistered identity's check still lands on
+    ``invite_request``, and a valid code redeems there."""
+    from common.auth import set_registration_mode
+    from common.nest import OWN_DIAL_AUTHORITY
+    from conftest import _start_dedicated_nest
+
+    nest, cleanup = _start_dedicated_nest(
+        request, nest_mode, tmp_path_factory, "kids-invite-nest",
+        handle_domain_seed=OWN_DIAL_AUTHORITY, serve_tls=True,
+    )
+    nest["authority"] = nest["handle_domain_seed"]
+    try:
+        set_registration_mode(
+            nest["port"], base_url=nest["url"],
+            admin_signing_key=nest["admin"]["signing_key"], mode="invite_required",
+        )
+        yield nest
+    finally:
+        cleanup()
+
+
+def _mint_supervised_code(nest, guardian: dict) -> str:
+    """The parent's invite naming their own account as guardian, minted over the
+    admin wire — arranging the world (convention 8): making it is the
+    `create-a-supervised-account-for-my-child` journey's subject, not this one's."""
+    from helpers.admin_wire import admin_client
+
+    with admin_client(nest) as admin:
+        reply = admin.call(
+            "fauna.admin.invite_codes.create",
+            {"tier": "free", "uses": 1, "guardian_actor": guardian["actor_id_bytes"]},
+        )
+    code = reply.get("code")
+    assert code, f"the supervised invite mint returned no code: {reply!r}"
+    return code
+
+
+@pytest.mark.use_case("sign-my-child-in-on-the-kids-app")
+def test_a_child_signs_in_on_the_kids_app(app, kids_invite_nest):
+    """The parent's use case `sign-my-child-in-on-the-kids-app`, walked by
+    gestures on a fresh kids install: make the child's identity and keep its
+    recovery kit, type the handle and check it, Continue to the invite page,
+    type the parent's code and check it, read that the account will be
+    supervised by the parent, Continue, decline the one-tap trust offer — and
+    the child is signed in past the eligibility gate, the app naming the parent
+    as guardian, and the nest holding the new account as the parent's ward.
+
+    The path is the kids build's own sign-in (`main-use-cases.md` § The
+    journeys): tui and web have no kids build, so neither can walk it."""
+    from nacl.signing import SigningKey
+
+    from conftest import _relaunch_trusting_nest
+    from helpers.admin_wire import admit_adult
+    from helpers.family_wire import family_status, ward_row
+    from helpers.use_case_walk import assert_use_case_walked
+
+    nest = kids_invite_nest
+    suffix = uuid.uuid4().hex[:8]
+    guardian_handle = f"kids-parent-{suffix}"
+    guardian = admit_adult(nest, guardian_handle)
+    code = _mint_supervised_code(nest, guardian)
+
+    d = app.driver
+    d.reset()
+    _relaunch_trusting_nest(d, nest)
+    ob = app.onboarding
+
+    # identity_choice → identity_created → recovery_kit → handle_entry.
+    secret_hex = ob.create_identity_to_handle_entry()
+    child_actor = bytes(SigningKey(bytes.fromhex(secret_hex)).verify_key)
+
+    # The identity is unknown to this claimed, invite-only nest: the check
+    # answers NestRunningUserUnregistered and Continue routes to invite_request.
+    ob.fill_handle(f"kids-child-{suffix}@{nest['authority']}")
+    ob.run_handle_check(timeout=45)
+    ob.submit_handle()
+    _wait_present(app, "invite-code-input", "Continue must land on the invite page",
+                  budgets.RPC_ROUNDTRIP_S)
+
+    d.clear_and_type("invite-code-input", code)
+    d.click("invite-code-check-button")
+    _wait_present(app, "invite-code-supervised-notice",
+                  "checking a supervised code must say who will supervise the account",
+                  budgets.RPC_ROUNDTRIP_S)
+    notice = d.get_text("invite-code-supervised-notice")
+    assert guardian_handle in notice, (
+        f"the supervised notice must name the parent {guardian_handle!r}: {notice!r}"
+    )
+
+    # Continue is enabled only once the code checked valid (`oob-code-valid`).
+    wait_until(
+        lambda: d.is_enabled("invite-request-continue-button"),
+        budgets.RPC_ROUNDTRIP_S,
+        diagnose=lambda: (
+            f"the code never validated: status={d.get_text('invite-code-status')!r}; "
+            f"error={app.error_text()!r}"
+        ),
+    )
+    d.click("invite-request-continue-button")
+
+    # A redemption is a join: the one-tap trust offer comes next (onboarding.md
+    # § 3b-ter); here it is declined.
+    ob.finish_joiner_trust_prompt(grant=False, timeout=budgets.RPC_ROUNDTRIP_S)
+
+    # The outcome: signed in past the eligibility gate, supervised by the parent.
+    _wait_present(app, "supervised-indicator",
+                  "the child must land signed in and supervised", budgets.RPC_ROUNDTRIP_S)
+    indicator = d.get_text("supervised-indicator")
+    assert guardian_handle in indicator, (
+        f"the supervised indicator must name the parent {guardian_handle!r}: {indicator!r}"
+    )
+    _assert_absent(app, "kids-ineligible-message",
+                   "a supervised account is past the eligibility gate")
+
+    # Observed over the wire: the nest holds the new account as the parent's ward.
+    status = family_status(nest, guardian)
+    assert ward_row(status, {"actor_id_hex": child_actor.hex()}) is not None, (
+        "the nest does not list the child's account among the parent's wards: "
+        f"{status.get('wards')!r}"
+    )
+
+    assert_use_case_walked(d, "sign-my-child-in-on-the-kids-app")

@@ -22,8 +22,9 @@ not the appex-embedding bundle, and the domain flip is e2e-gated off because a
 File Provider domain is machine-global). The one live-domain driver is the
 signed bundle's ``provision`` / ``register``, as in
 ``test_file_provider_read_path.py``, whose fixture and helpers this module
-adopts. The iOS-only ``FAUNA_E2E_FILE_PROVIDER_RECONCILE`` lift registers no
-macOS domain.
+adopts. The ``FAUNA_E2E_FILE_PROVIDER_RECONCILE`` lift is honoured on macOS
+only by the appex-embedding bundle, and no macOS seat is launched from it yet
+(``on-demand-files-apple.md`` § Apple File Provider binding, the third seam).
 
 **How the staging root is read.** Through ``Fauna staged <set-ref>``, the test
 CLI's read-only listing of the extension's staging root

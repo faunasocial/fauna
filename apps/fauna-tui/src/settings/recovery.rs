@@ -19,6 +19,7 @@
 //! never be one.
 
 use fauna_client_recovery::RecoveryKitStatus;
+use fauna_client_recovery::ceremony::stolen_entry_possibility;
 use fauna_core::secret::SecretString;
 use fauna_i18n::strings::{common, settings as t};
 use fauna_ui_ids as ids;
@@ -107,7 +108,7 @@ pub struct RecoveryState {
     /// type-to-confirm idiom as `settings-delete-account-button`").
     ///
     /// A plain `String`, unlike [`Self::phrase_input`]: it holds the literal
-    /// word [`STOLEN_CONFIRM_WORD`] and never a secret.
+    /// word `fauna_client_recovery::ceremony::STOLEN_CONFIRM_WORD` and never a secret.
     pub stolen_confirm_input: String,
     /// The dead generations the account runtime last read
     /// (`fauna_account_plane::generation_let_go::dead_generations`) — what the
@@ -117,7 +118,7 @@ pub struct RecoveryState {
     pub dead_generations: Vec<fauna_sync_engine::generation_let_go::DeadGeneration>,
     /// `recovery-kit-let-go-confirm-field` — the type-to-confirm buffer that
     /// gates `recovery-kit-let-go-button`, the stolen gate's idiom: the data
-    /// cannot be brought back. Holds the literal [`LET_GO_CONFIRM_WORD`].
+    /// cannot be brought back. Holds the literal `generation_let_go::LET_GO_CONFIRM_WORD`.
     pub let_go_confirm_input: String,
     /// The successor's owed nests, joined with this runtime's last delivery
     /// (`fauna_client_recovery::owed_nests`) — `None` when nothing is owed,
@@ -129,14 +130,17 @@ pub struct RecoveryState {
     pub owed_dismiss_pending: Option<fauna_client_recovery::owed_nests::OwedNestKey>,
 }
 
-/// The let-go's confirm word — shared Rust's one constant, so all seven apps
-/// gate on the same text.
+/// The let-go's confirm word — shared Rust's one constant, re-exported for the
+/// page's tests only: the render and the action ask
+/// `generation_let_go::let_go_possibility`, never compare the word.
+#[cfg(test)]
 pub use fauna_sync_engine::generation_let_go::LET_GO_CONFIRM_WORD;
 
-/// The succession twin of the delete gate's `"DELETE"`, re-exported so this
-/// module's ~10 call sites keep their `recovery::STOLEN_CONFIRM_WORD` idiom.
-/// It moved to shared Rust 2026-09-01 when linux built its own stolen gate —
-/// the owner's doc says why it is a shared constant rather than a per-app one.
+/// The succession twin of the delete gate's word, re-exported for the page's
+/// tests only: the render and the action ask
+/// `ceremony::stolen_entry_possibility`, never compare the word. The owner's
+/// doc says why it is a shared constant rather than a per-app one.
+#[cfg(test)]
 pub use fauna_client_recovery::ceremony::STOLEN_CONFIRM_WORD;
 
 impl RecoveryState {
@@ -213,8 +217,9 @@ impl MemberReviewPass<'_> {
 /// type-to-confirm field and its button — all three ONLY while the runtime's
 /// dead read answers non-empty, the veto's shape, which is why ui.yaml has
 /// them in `optional_elements`. The line's copy is the shared projection's
-/// (`generation_let_go::unreadable_status`); the button arms on the confirm
-/// word alone, and [`Action::RecoveryLetGo`] re-checks it when it fires.
+/// (`generation_let_go::unreadable_status`); the button paints from the
+/// shared `generation_let_go::let_go_possibility`, which
+/// [`Action::RecoveryLetGo`] asks again when it fires.
 pub(super) fn let_go_elements(recovery: &RecoveryState) -> Vec<Element> {
     let Some(line) = fauna_sync_engine::generation_let_go::unreadable_status(
         &recovery.dead_generations,
@@ -236,9 +241,13 @@ pub(super) fn let_go_elements(recovery: &RecoveryState) -> Vec<Element> {
         Element::gesture_button(
             ids::RECOVERY_KIT_LET_GO_BUTTON,
             t::recovery_kit::LET_GO,
-            !recovery.busy && recovery.let_go_confirm_input == LET_GO_CONFIRM_WORD,
+            !recovery.busy,
             Gesture::Settings(Action::RecoveryLetGo),
-        ),
+        )
+        .possible(fauna_sync_engine::generation_let_go::let_go_possibility(
+            &recovery.dead_generations,
+            &recovery.let_go_confirm_input,
+        )),
     ]
 }
 
@@ -404,15 +413,22 @@ pub(super) fn recovery_elements(
     // `succession_succeed_with_held_kit` deliberately does no status re-read
     // of its own (`recovery.rs`: "the kit is the whole authorization, and a
     // chain read here would only add a round trip a locked-out owner can
-    // fail on"). The confirm word is the only real gate.
-    els.push(Element::gesture_button(
-        ids::IDENTITY_STOLEN_BUTTON,
-        t::recovery_kit::STOLEN,
-        !recovery.busy
-            && status.is_none_or(RecoveryKitStatus::allows_stolen)
-            && recovery.stolen_confirm_input == STOLEN_CONFIRM_WORD,
-        Gesture::Settings(Action::RecoveryStolen),
-    ));
+    // fail on"). The draft is the only real gate: the kit pasted and the
+    // confirm word typed, answered by the one shared predicate the locked
+    // launch surface paints the same button from, and which
+    // `Action::RecoveryStolen` asks again.
+    els.push(
+        Element::gesture_button(
+            ids::IDENTITY_STOLEN_BUTTON,
+            t::recovery_kit::STOLEN,
+            !recovery.busy && status.is_none_or(RecoveryKitStatus::allows_stolen),
+            Gesture::Settings(Action::RecoveryStolen),
+        )
+        .possible(stolen_entry_possibility(
+            recovery.phrase_input.as_str(),
+            &recovery.stolen_confirm_input,
+        )),
+    );
     // Rendered ONLY while a window is open — which is why `ui.yaml` has it in
     // `optional_elements` rather than `elements`.
     if status.is_some_and(RecoveryKitStatus::allows_veto) {

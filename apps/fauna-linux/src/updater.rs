@@ -3,11 +3,13 @@
 //! This is the linux desktop's lightweight *notify-only* checker, distinct from
 //! the `fauna-update` self-update loop (download + verify + apply) that
 //! `fauna-nest` runs. Everything that decides the answer is shared:
-//! the endpoint (`fauna_core::version::latest_release_api_url` over
-//! `RELEASE_REPO`), the feed's shape and the `is_newer` semver rule
-//! (`newer_release_from_latest_json`) — so every app that checks agrees on
-//! *what counts as newer* and *where to look* (`installers/README.md` § Knowing
-//! a newer version is out); the round trip and the asked check's three answers
+//! the endpoint (`fauna_core::version::releases_api_url` over
+//! `RELEASE_REPO`), the feed's shape, which files are this app's
+//! (`AppFile::LinuxDesktop`) and the `is_newer` semver rule
+//! (`newer_release_for_app_from_list_json`) — so every app that checks agrees
+//! on *what counts as newer* and *where to look*, and none is offered a
+//! release that holds no file for it (`installers/README.md` § Knowing a newer
+//! version is out); the round trip and the asked check's three answers
 //! are the shared `fauna_client::update_look::check_for_newer_release_over_http`.
 //! This module is the asked check's call, the once-per-sign-in look's call ([`look_at_sign_in`], spawned
 //! by `client.rs::check_for_updates`, over the shared
@@ -57,6 +59,7 @@ pub async fn check_for_update(
         &feed_origin(),
         &user_agent(),
         CURRENT_VERSION,
+        fauna_core::version::AppFile::LinuxDesktop,
     )
     .await
 }
@@ -66,7 +69,12 @@ pub async fn check_for_update(
 /// look — silent by rule). Never the release host: only [`check_for_update`],
 /// the asked check, reads the feed.
 pub async fn look_at_sign_in<R: fauna_protocol::RpcRequester>(nest: &R) -> Option<String> {
-    fauna_client::update_look::look_at_sign_in(nest, CURRENT_VERSION).await
+    fauna_client::update_look::look_at_sign_in(
+        nest,
+        CURRENT_VERSION,
+        fauna_core::version::AppFile::LinuxDesktop,
+    )
+    .await
 }
 
 /// Show a desktop notification that an update is available.

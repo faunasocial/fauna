@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Fauna.Generated;
+using FaunaApp.Core.Helpers;
 using FaunaApp.Core.ViewModels;
+using FaunaApp.Helpers;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -82,6 +84,7 @@ public sealed partial class VpsConfigView : UserControl
         ViewModel.PropertyChanged += (_, _) =>
         {
             Bindings.Update();
+            RepaintVerify();
             UpdateProviderSectionContent();
             SyncMailModeCheck();
             SyncSshDoorCheck();
@@ -95,7 +98,15 @@ public sealed partial class VpsConfigView : UserControl
         SyncMailModeCheck();
         SyncSshDoorCheck();
         SyncUpdateChannelRadios();
+        RepaintVerify();
     }
+
+    /// <summary>Paint the Verify button from the shared answer — possible →
+    /// enabled; blocked → disabled with its reason on <c>VerifyReasonText</c>
+    /// (<c>docs/goal/ui/README.md</c> § Offer only what is possible, rules 2 and
+    /// 6). Called on every observer tick, beside <c>Bindings.Update()</c>.</summary>
+    private void RepaintVerify()
+        => VerifyButton.ApplyPossibility(PossibilityPaint.Of(ViewModel.VerifyVpsAnswer), VerifyReasonText);
 
     /// <summary>
     /// Populate <c>VpsProviderRow</c> with one Button per VPS-eligible

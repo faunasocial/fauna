@@ -34,12 +34,13 @@ pub fn build(m: Arc<OnboardingMachine>, append: bool) -> (gtk::Box, Rc<dyn Fn()>
         .build();
     root.set_margin_top(32);
     root.set_margin_bottom(32);
-    root.set_margin_start(48);
-    root.set_margin_end(48);
+    root.set_margin_start(super::widgets::PAGE_SIDE_MARGIN);
+    root.set_margin_end(super::widgets::PAGE_SIDE_MARGIN);
 
     // -- Title --
     let title = Label::new(Some(&resolve("onboarding.invite_request.title")));
     title.add_css_class("title-2");
+    super::widgets::wrap_label(&title);
     title.set_halign(gtk::Align::Start);
     set_test_id(&title, ids::PAGE_HEADING);
     root.append(&title);
@@ -51,7 +52,8 @@ pub fn build(m: Arc<OnboardingMachine>, append: bool) -> (gtk::Box, Rc<dyn Fn()>
         .build();
     top_row.set_margin_top(8);
 
-    let submit_btn = Button::with_label(&resolve("onboarding.invite.requestButton"));
+    let submit_btn = Button::with_label(&resolve("onboarding.invite.request_button"));
+    super::widgets::wrap_button_label(&submit_btn);
     set_test_id(&submit_btn, ids::INVITE_REQUEST_SUBMIT_BUTTON);
     {
         let m = m.clone();
@@ -81,11 +83,13 @@ pub fn build(m: Arc<OnboardingMachine>, append: bool) -> (gtk::Box, Rc<dyn Fn()>
 
     let invite_status = Label::new(None);
     invite_status.set_halign(gtk::Align::Start);
+    super::widgets::wrap_label(&invite_status);
     invite_status.set_hexpand(true);
     set_test_id(&invite_status, ids::INVITE_REQUEST_STATUS);
     top_row.append(&invite_status);
 
-    let recheck_btn = Button::with_label(&resolve("onboarding.invite.recheckButton"));
+    let recheck_btn = Button::with_label(&resolve("onboarding.invite.recheck_button"));
+    super::widgets::wrap_button_label(&recheck_btn);
     set_test_id(&recheck_btn, ids::INVITE_REQUEST_RECHECK_BUTTON);
     recheck_btn.set_visible(false); // shown only during PendingReview (driven by snapshot)
     {
@@ -115,12 +119,28 @@ pub fn build(m: Arc<OnboardingMachine>, append: bool) -> (gtk::Box, Rc<dyn Fn()>
     bottom_row.append(&code_input);
 
     let code_check_btn = Button::with_label(crate::i18n::strings::common::CHECK);
+    super::widgets::wrap_button_label(&code_check_btn);
     set_test_id(&code_check_btn, ids::INVITE_CODE_CHECK_BUTTON);
+    // Painted from the shared draft answer as the code is typed
+    // (`ui/README.md` § Offer only what is possible, rule 4's form case).
+    crate::possible::paint(&code_check_btn, None, code_answer(""));
+    {
+        let code_check_btn = code_check_btn.clone();
+        code_input.connect_changed(move |e| {
+            crate::possible::paint(&code_check_btn, None, code_answer(&e.text()));
+        });
+    }
     {
         let m = m.clone();
         let code_input = code_input.clone();
         code_check_btn.connect_clicked(move |_| {
             let code = code_input.text().to_string();
+            // The press asks the answer it was painted from again (rule 6);
+            // a blocked draft's line goes on `error-message`.
+            if let Some(reason) = crate::possible::reason_text(&code_answer(&code)) {
+                m.set_error_message(reason);
+                return;
+            }
             let m = m.clone();
             async_helper::run_on_tokio(async move { m.verify_oob_invite_code(code).await }, |_| {});
         });
@@ -129,6 +149,7 @@ pub fn build(m: Arc<OnboardingMachine>, append: bool) -> (gtk::Box, Rc<dyn Fn()>
 
     let code_status = Label::new(None);
     code_status.set_halign(gtk::Align::Start);
+    super::widgets::wrap_label(&code_status);
     set_test_id(&code_status, ids::INVITE_CODE_STATUS);
     bottom_row.append(&code_status);
     root.append(&bottom_row);
@@ -176,6 +197,7 @@ pub fn build(m: Arc<OnboardingMachine>, append: bool) -> (gtk::Box, Rc<dyn Fn()>
     btn_row.set_margin_top(12);
 
     let back_btn = Button::with_label(crate::i18n::strings::common::BACK);
+    super::widgets::wrap_button_label(&back_btn);
     set_test_id(&back_btn, ids::INVITE_REQUEST_BACK_BUTTON);
     {
         let m = m.clone();
@@ -189,8 +211,9 @@ pub fn build(m: Arc<OnboardingMachine>, append: bool) -> (gtk::Box, Rc<dyn Fn()>
     btn_row.append(&back_btn);
 
     let continue_btn = Button::with_label(crate::i18n::strings::common::CONTINUE);
+    super::widgets::wrap_button_label(&continue_btn);
     continue_btn.add_css_class("suggested-action");
-    continue_btn.set_sensitive(false); // driven by snapshot.continue_enabled
+    continue_btn.set_sensitive(false); // painted from the machine's answer on refresh
     set_test_id(&continue_btn, ids::INVITE_REQUEST_CONTINUE_BUTTON);
     {
         let m = m.clone();
@@ -213,6 +236,7 @@ pub fn build(m: Arc<OnboardingMachine>, append: bool) -> (gtk::Box, Rc<dyn Fn()>
     let refresh: Rc<dyn Fn()> = Rc::new({
         let m = m.clone();
         let invite_status = invite_status.clone();
+        let submit_btn = submit_btn.clone();
         let recheck_btn = recheck_btn.clone();
         let code_status = code_status.clone();
         let supervised_notice = supervised_notice.clone();
@@ -231,6 +255,9 @@ pub fn build(m: Arc<OnboardingMachine>, append: bool) -> (gtk::Box, Rc<dyn Fn()>
             // button visibility.
             invite_status.set_text(&snap.message.resolve(crate::i18n::strings::lookup));
             recheck_btn.set_visible(snap.recheck_visible);
+            // Submit is dead while a wizard call is on its way, so a second
+            // press never chases the first: the machine's answer.
+            crate::possible::paint(&submit_btn, None, m.invite_submit_possibility());
 
             // Bottom row: OOB code status.
             code_status.set_text(&snap.oob_message.resolve(crate::i18n::strings::lookup));
@@ -251,8 +278,9 @@ pub fn build(m: Arc<OnboardingMachine>, append: bool) -> (gtk::Box, Rc<dyn Fn()>
                 }
             }
 
-            // Continue button sensitivity.
-            continue_btn.set_sensitive(snap.continue_enabled);
+            // Continue, from the machine's answer (`ui/README.md` § Offer only
+            // what is possible, rule 6).
+            crate::possible::paint(&continue_btn, None, m.invite_continue_possibility());
 
             // Error banner.
             let msg = m.error_message().filter(|msg| !msg.is_empty());
@@ -261,4 +289,10 @@ pub fn build(m: Arc<OnboardingMachine>, append: bool) -> (gtk::Box, Rc<dyn Fn()>
     });
 
     (root, refresh)
+}
+
+/// `invite-code-check-button`'s answer: the shared draft predicate over the
+/// code as typed.
+fn code_answer(code: &str) -> fauna_core::possibility::Possibility {
+    fauna_onboarding_machine::invite_code_draft_possibility(code.to_string())
 }

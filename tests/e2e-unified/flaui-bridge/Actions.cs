@@ -925,6 +925,10 @@ class Actions
     ///   * <c>"options"</c> — a ComboBox's items as a JSON array of their Names —
     ///     the labels they paint — in model order (<see cref="OptionsJson"/>);
     ///     <c>null</c> on a non-ComboBox.
+    ///   * <c>"reason"</c> — the element's UIA <c>FullDescription</c>, where the app's
+    ///     possibility painter publishes the reason it paints beside a blocked
+    ///     control; when that is empty (a live control, or one the painter does not
+    ///     paint), the HelpText reading below, as for any other key.
     ///   * any other key — <c>AutomationProperties.HelpText</c> (UIA exposes
     ///     a single application-supplied free-text channel per element). An element
     ///     publishing several attributes packs them there as <c>key=value</c> pairs
@@ -996,6 +1000,103 @@ class Actions
             catch (Exception ex) when (UiaSwallow.MayAnswerAbsent(ex)) { values[i] = null; }
         }
         return values;
+    }
+
+    // --- Text selection (e2e-conventions.md § Driver primitives → *Reading
+    // whether text can be selected*) ---
+
+    /// <summary>The text element the last <see cref="SelectText"/> selected
+    /// in: <see cref="PageSelection"/> reads the selection standing there. A
+    /// TextBlock repainted away leaves it stale, which reads as no selection —
+    /// the observable of a repaint that loses a selection.</summary>
+    private AutomationElement? _selectionHost;
+
+    /// <summary>
+    /// <c>POST /element/select-text</c>: select the element's text with
+    /// WinUI's own selection and answer what the selection then holds. The
+    /// selection is made the way an accessibility client makes it — the UIA
+    /// TextPattern's <c>DocumentRange.Select()</c>, which is the TextBlock's own
+    /// selection — never a range or a flag written for the test, and never
+    /// physical input (SendInput is denied to the bridge on Windows 11, and the
+    /// one pointer is shared by parallel runs). The text is the element itself
+    /// when it is text, else the first visible text element under it carrying
+    /// readable text (<c>error-message</c> is an InfoBar whose message is a
+    /// TextBlock inside it), as linux takes the first label under the element.
+    /// A TextBlock whose <c>IsTextSelectionEnabled</c> is off supports no
+    /// selection and selects nothing, so the driver reads False.
+    /// </summary>
+    public (string Selected, string? Why) SelectText(string id, int index = 0, IReadOnlyList<ScopeStep>? scope = null)
+    {
+        var el = Find(id, index, scope);
+        var host = TextHostOf(el);
+        if (host is null)
+            return ("", $"no text element carrying text in {Describe(el)}");
+        if (!host.Patterns.Text.IsSupported)
+            return ("", $"{Describe(host)} serves no UIA TextPattern");
+        var tp = host.Patterns.Text.Pattern;
+        if (tp.SupportedTextSelection == FlaUI.Core.Definitions.SupportedTextSelection.None)
+            return ("", $"{Describe(host)} supports no text selection (its IsTextSelectionEnabled is off)");
+        try
+        {
+            tp.DocumentRange.Select();
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException)
+        {
+            return ("", $"the TextPattern refused the selection on {Describe(host)}: {ex.Message}");
+        }
+        _selectionHost = host;
+        var selected = SelectionOf(host);
+        return (selected, selected.Length == 0 ? $"{Describe(host)} holds no selection after Select" : null);
+    }
+
+    /// <summary><c>POST /page/selection</c>: what the selection standing in
+    /// the text <see cref="SelectText"/> last selected in holds; empty when
+    /// none was made or that text is gone.</summary>
+    public string PageSelection()
+    {
+        var host = _selectionHost;
+        if (host is null)
+            return "";
+        try
+        {
+            return SelectionOf(host);
+        }
+        catch (Exception ex) when (UiaSwallow.MayAnswerAbsent(ex) || ex is InvalidOperationException)
+        {
+            return "";
+        }
+    }
+
+    private static string SelectionOf(AutomationElement host)
+        => string.Concat(host.Patterns.Text.Pattern.GetSelection().Select(r => r.GetText(-1)));
+
+    private static AutomationElement? TextHostOf(AutomationElement el)
+    {
+        if (el.ControlType == FlaUI.Core.Definitions.ControlType.Text && CarriesText(el))
+            return el;
+        foreach (var d in el.FindAllDescendants(el.ConditionFactory.ByControlType(FlaUI.Core.Definitions.ControlType.Text)))
+        {
+            if (!d.IsOffscreen && CarriesText(d))
+                return d;
+        }
+        return null;
+    }
+
+    /// <summary>A letter or digit outside the Private Use Area — so an icon
+    /// glyph (an InfoBar's severity icon is a symbol-font TextBlock) is never
+    /// taken for the element's text.</summary>
+    private static bool CarriesText(AutomationElement e)
+    {
+        string text;
+        try
+        {
+            text = e.Patterns.Text.IsSupported ? e.Patterns.Text.Pattern.DocumentRange.GetText(-1) : e.Name ?? "";
+        }
+        catch (Exception ex) when (UiaSwallow.MayAnswerAbsent(ex) || ex is InvalidOperationException)
+        {
+            return false;
+        }
+        return text.Any(c => char.IsLetterOrDigit(c) && (c < '' || c > ''));
     }
 
     /// <summary>
@@ -1198,6 +1299,22 @@ class Actions
             case "name":
                 try { return el.Properties.Name.ValueOrDefault; }
                 catch (Exception ex) when (UiaSwallow.MayAnswerAbsent(ex)) { return null; }
+            case "reason":
+                // The reason painted beside a blocked control: the app's one
+                // painter (`FaunaApp/Helpers/PossibilityPaintExtensions.cs`) writes
+                // it to the control's UIA FullDescription, empty while the control
+                // is possible — not HelpText, which gated controls already use for
+                // other values. An empty FullDescription falls through to the
+                // `default` arm's HelpText reading, which is where a control the
+                // painter does not paint publishes its own `reason` (the AT Protocol
+                // depth rungs' `gated`/`ok` marker, `AtprotoPage.ApplyVm`).
+                try
+                {
+                    var full = el.Properties.FullDescription.ValueOrDefault;
+                    if (!string.IsNullOrEmpty(full)) return full;
+                }
+                catch (Exception ex) when (UiaSwallow.MayAnswerAbsent(ex)) { return null; }
+                goto default;
             default:
                 // One value, or several packed `key=value;…` (PackedAttr): a pack
                 // answers this attribute's own value, never the whole string.

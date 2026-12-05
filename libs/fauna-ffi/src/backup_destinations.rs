@@ -635,6 +635,30 @@ impl From<fauna_client_config::FolderDestinationPlace> for FfiFolderDestinationP
     }
 }
 
+/// `folder-destination-attach-button`:
+/// [`fauna_client_config::folder_destination_attach_button_possibility`] over
+/// the row's destination read, the places it answered and the attach select's
+/// pick — the pair's own answer first, then blocked until an unattached
+/// destination is picked. The paint and the press ask this one answer.
+#[cfg(feature = "value-format")]
+#[uniffi::export]
+pub fn folder_destination_attach_button_possibility(
+    read: fauna_core::possibility::ReadState,
+    places: Vec<FfiFolderDestinationPlace>,
+    selection: String,
+) -> fauna_core::possibility::Possibility {
+    let places: Vec<fauna_client_config::FolderDestinationPlace> = places
+        .into_iter()
+        .map(|p| fauna_client_config::FolderDestinationPlace {
+            destination_id: p.destination_id,
+            label: p.label,
+            attached: p.attached,
+            folder_set: p.folder_set,
+        })
+        .collect();
+    fauna_client_config::folder_destination_attach_button_possibility(read, &places, &selection)
+}
+
 fn project_places(
     places: Vec<fauna_client_config::FolderDestinationPlace>,
 ) -> Vec<FfiFolderDestinationPlace> {
@@ -1137,6 +1161,33 @@ mod tests {
     use fauna_client_config::DEFAULT_BACKUP_FOLDER as DEFAULT_FOLDER;
 
     use super::*;
+
+    /// The attach face forwards the shared answer: pending while unread, then
+    /// blocked until an unattached destination is picked.
+    #[cfg(feature = "value-format")]
+    #[test]
+    fn the_attach_face_forwards_the_shared_answer() {
+        use fauna_core::possibility::ReadState;
+        let place = |id: &str, attached: bool| FfiFolderDestinationPlace {
+            destination_id: id.into(),
+            label: id.into(),
+            attached,
+            folder_set: None,
+        };
+        let places = vec![place("a", true), place("b", false)];
+        let ask = |read, sel: &str| {
+            folder_destination_attach_button_possibility(read, places.clone(), sel.into())
+        };
+        assert!(!ask(ReadState::Pending, "b").is_possible());
+        assert_eq!(
+            ask(ReadState::Resolved, "a")
+                .reason()
+                .map(|r| r.key.clone())
+                .as_deref(),
+            Some(fauna_client_config::FOLDER_DESTINATION_PICK_FIRST)
+        );
+        assert!(ask(ReadState::Resolved, "b").is_possible());
+    }
 
     /// The rows alone, no mark plane — what every projection test below that is
     /// not about the review mark needs.

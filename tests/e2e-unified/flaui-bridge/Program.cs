@@ -706,6 +706,19 @@ class Program
                 await WriteJson(ctx.Response, 200, new { });
                 break;
 
+            // The selectable-text reads (e2e-conventions.md § Driver primitives →
+            // *Reading whether text can be selected*): web's route names and
+            // reply shapes, the selection made through the TextPattern.
+            case "/element/select-text" when method == "POST":
+                var selReq = await ReadJson<ElementRequest>(ctx.Request);
+                var (selected, selWhy) = RequireActions().SelectText(selReq.Id, selReq.Index, selReq.Scope);
+                await WriteJson(ctx.Response, 200, selWhy is null ? new { selected } : (object)new { selected, why = selWhy });
+                break;
+
+            case "/page/selection" when method == "POST":
+                await WriteJson(ctx.Response, 200, new { selected = RequireActions().PageSelection() });
+                break;
+
             case "/element/double_click" when method == "POST":
                 var dblClickReq = await ReadJson<ElementRequest>(ctx.Request);
                 RequireActions().DoubleClick(dblClickReq.Id, dblClickReq.Index, dblClickReq.Scope);

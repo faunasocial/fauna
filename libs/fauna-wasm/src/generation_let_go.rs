@@ -20,9 +20,9 @@
 use std::collections::BTreeSet;
 
 use fauna_account_plane::generation_let_go::{
-    DeadGeneration, LET_GO_CONFIRM_WORD, unreadable_status,
+    DeadGeneration, LET_GO_CONFIRM_WORD, let_go_possibility, unreadable_status,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 use crate::rpc::{from_js, to_js};
@@ -82,6 +82,41 @@ struct LetGoOutcomeJs {
 #[wasm_bindgen(js_name = recoveryLetGoConfirmWord)]
 pub fn recovery_let_go_confirm_word() -> String {
     LET_GO_CONFIRM_WORD.to_string()
+}
+
+/// The part of a `{ generation_ids, unreadable_status }` read the let-go's
+/// gate takes back from the SPA: whether anything is listed dead.
+#[derive(Deserialize)]
+struct DeadIdsJs {
+    generation_ids: Vec<String>,
+}
+
+/// `recovery-kit-let-go-button`'s answer over the section's last dead read
+/// and what `recovery-kit-let-go-confirm-field` holds — the shared
+/// `let_go_possibility` (`docs/goal/ui/README.md` § Offer only what is
+/// possible, rules 2, 4 and 6): absent while nothing is dead, blocked with the
+/// prompt naming the word until it is typed, else possible; in `Possibility`'s
+/// serde form for `#lib/form-gate`. The button paints from it and the let-go
+/// asks it again; the SPA keeps no comparison with the word of its own. A
+/// read that does not decode answers as nothing dead.
+#[wasm_bindgen(js_name = recoveryLetGoPossibility)]
+pub fn recovery_let_go_possibility(dead: JsValue, confirm_word: &str) -> Result<JsValue, JsValue> {
+    let ids = from_js::<DeadIdsJs>(dead)
+        .map(|d| d.generation_ids)
+        .unwrap_or_default();
+    to_js(&let_go_possibility(&dead_for_the_gate(&ids), confirm_word))
+}
+
+/// The listed ids as the shared predicate takes them. It reads only whether
+/// anything is dead, so the counts and dates play no part in the answer.
+fn dead_for_the_gate(ids: &[String]) -> Vec<DeadGeneration> {
+    ids.iter()
+        .map(|_| DeadGeneration {
+            generation_id: [0; 32],
+            minted_at_ms: None,
+            live_rows: 0,
+        })
+        .collect()
 }
 
 /// The dead generations of this account's fleet scope →
@@ -148,4 +183,59 @@ fn generation_set(generation_ids: &[String]) -> Result<BTreeSet<[u8; 32]>, Strin
                 .map_err(|_| format!("a generation id is 32 bytes, got {}", bytes.len()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    fn state(answer: &JsValue) -> String {
+        js_sys::Reflect::get(answer, &"state".into())
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default()
+    }
+
+    /// The let-go face forwards the shared answer over the read the SPA
+    /// holds: absent with nothing dead, blocked until the word, then possible.
+    /// Runs under `wasm-pack test`.
+    #[wasm_bindgen_test]
+    fn the_let_go_face_forwards_the_shared_answer() {
+        let none = to_js(&DeadGenerationsJs::default()).unwrap();
+        assert_eq!(
+            state(&recovery_let_go_possibility(none, LET_GO_CONFIRM_WORD).unwrap()),
+            "absent"
+        );
+        let some = to_js(&DeadGenerationsJs {
+            generation_ids: vec![hex::encode([1u8; 32])],
+            unreadable_status: None,
+        })
+        .unwrap();
+        assert_eq!(
+            state(&recovery_let_go_possibility(some.clone(), "let go").unwrap()),
+            "blocked"
+        );
+        assert_eq!(
+            state(&recovery_let_go_possibility(some, LET_GO_CONFIRM_WORD).unwrap()),
+            "possible"
+        );
+    }
+
+    /// The delete face forwards the shared answer: blocked until exactly the
+    /// word, then possible.
+    #[wasm_bindgen_test]
+    fn the_delete_face_forwards_the_shared_answer() {
+        assert_eq!(
+            state(&crate::delete_account_possibility("delete").unwrap()),
+            "blocked"
+        );
+        assert_eq!(
+            state(
+                &crate::delete_account_possibility(fauna_client_account::DELETE_CONFIRM_WORD)
+                    .unwrap()
+            ),
+            "possible"
+        );
+    }
 }

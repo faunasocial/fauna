@@ -1,0 +1,3 @@
+Version: any
+
+Fauna brings your social feed, your messages and email, your contacts and calendar, and your files together in an app for all your devices.

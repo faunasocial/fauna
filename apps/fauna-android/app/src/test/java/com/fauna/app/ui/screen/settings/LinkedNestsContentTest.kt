@@ -37,6 +37,7 @@ import uniffi.fauna_client_pair.TrustMintOption
 import uniffi.fauna_client_pair.TrustMintUseCase
 import uniffi.fauna_client_pair.TrustRestoreOutcome
 import uniffi.fauna_client_pair.TrustScope
+import uniffi.fauna_core.Possibility
 
 /**
  * Compose-level coverage for the stateless [LinkedNestsContent] (the "Nests"
@@ -216,14 +217,36 @@ class LinkedNestsContentTest {
         forwardQueue = forwardQueue,
     )
 
+    private fun blocked(key: String) = Possibility.Blocked(LocalizedText(key, emptyMap()))
+
+    /** FFI-free stand-ins for the shared answers (`fauna_client_pair` /
+     *  `fauna_client_capabilities`): the same absent / blocked / possible
+     *  outcomes, so this file pins the PAINT, not the rule. */
+    private val fakeAnswers = NestsAnswers(
+        forwardActions = { q -> if (q == null || q.queued == 0uL) Possibility.Absent else Possibility.Possible },
+        restoreSubmit = { a ->
+            if (a.isBlank()) blocked("nests.custody_restore_address_required") else Possibility.Possible
+        },
+        unlink = { r -> if (r.isHome) Possibility.Absent else Possibility.Possible },
+        blessed = { r -> if (r.isHome) Possibility.Possible else Possibility.Absent },
+        mint = { r -> if (r.mintOptions.isEmpty()) Possibility.Absent else Possibility.Possible },
+        generationRestore = { g ->
+            if (g.status == TrustGenerationStatus.UNREACHABLE) Possibility.Absent else Possibility.Possible
+        },
+        custodyRevoke = { r ->
+            if (r.pending) blocked("devices.custody_revoke_pending") else Possibility.Possible
+        },
+    )
+
     private fun render(
         snap: LinkedNestsSnapshot,
-        onLink: (String) -> Unit = {},
+        answers: NestsAnswers = fakeAnswers,
+        onLink: (String, (Boolean) -> Unit) -> Unit = { _, _ -> },
         onUnlink: (String) -> Unit = {},
         onSetLens: (String, TrustLens) -> Unit = { _, _ -> },
         onRenew: (ByteArray) -> Unit = {},
         onRevoke: (ByteArray) -> Unit = {},
-        onMint: (String, String, List<TrustScope>, TrustGrantDuration) -> Unit = { _, _, _, _ -> },
+        onMint: (String, String, List<TrustScope>, TrustGrantDuration, (Boolean) -> Unit) -> Unit = { _, _, _, _, _ -> },
         onSetBlessed: (String, Boolean) -> Unit = { _, _ -> },
         onRevokeBackupSeal: () -> Unit = {},
         onRevokeBackupWriter: (String) -> Unit = {},
@@ -263,6 +286,7 @@ class LinkedNestsContentTest {
                 restoreNotice = restoreNotice(),
                 onRestoreFromCustodian = onRestoreFromCustodian,
                 restoreNoticeText = { "NOTICE:${it::class.simpleName}" },
+                answers = answers,
             )
         }
     }
@@ -282,7 +306,7 @@ class LinkedNestsContentTest {
     @Test
     fun addSubmitFiresLinkWithEnteredValue() {
         var linked: String? = null
-        render(snapshot(), onLink = { linked = it })
+        render(snapshot(), onLink = { raw, done -> linked = raw; done(true) })
         composeTestRule.onNodeWithTag("nests-add-button").performClick()
         composeTestRule.onNodeWithTag("nests-add-input").performTextInput("https://example.nest")
         composeTestRule.onNodeWithTag("nests-add-submit-button").performClick()
@@ -600,7 +624,7 @@ class LinkedNestsContentTest {
         var mintedScope: List<TrustScope>? = null
         render(
             snapshot(home = homeRow(mintOptions = listOf(paywalledOption(tier = "gold", holder = "web-serve")))),
-            onMint = { _, holder, scope, _ -> mintedHolder = holder; mintedScope = scope },
+            onMint = { _, holder, scope, _, done -> mintedHolder = holder; mintedScope = scope; done(true) },
         )
         // Reveal the form, open the scope select, pick the per-tier paywalled option.
         composeTestRule.onNodeWithTag("nest-trust-grant-mint-button").performScrollTo().performClick()
@@ -783,6 +807,46 @@ class LinkedNestsContentTest {
         assertTrue(revoked!!.second!!.contentEquals(ByteArray(32) { 3 }))
     }
 
+    // ── Rule 6: elements painted from the shared possibility answers ──
+
+    /** `linked_nest_unlink_possibility`: absent on the home row, possible on a pairing. */
+    @Test
+    fun theUnlinkButtonFollowsItsAnswer() {
+        render(snapshot(home = homeRow(), pairings = listOf(pairingRow())))
+        composeTestRule.onAllNodesWithTag("nests-item-unlink-button").assertCountEquals(1)
+        composeTestRule.onNodeWithTag("nests-item-unlink-button").performScrollTo().assertIsEnabled()
+    }
+
+    /** A blocked unlink answer paints it disabled with the answer's reason, and
+     *  the press does not dispatch. */
+    @Test
+    fun aBlockedUnlinkAnswerPaintsDisabledWithItsReason() {
+        var unlinked = 0
+        render(
+            snapshot(home = homeRow(), pairings = listOf(pairingRow())),
+            onUnlink = { unlinked++ },
+            answers = NestsAnswers(unlink = { r -> if (r.isHome) Possibility.Absent else blocked("nests.unlink_blocked") }),
+        )
+        composeTestRule.onNodeWithTag("nests-item-unlink-button").performScrollTo().assertIsNotEnabled()
+        assertEquals(0, unlinked)
+    }
+
+    /** `custody_holder_revoke_possibility`: blocked while pending (disabled, reason
+     *  shown), possible once minted. */
+    @Test
+    fun theCustodyRevokeFollowsItsAnswer() {
+        render(snapshot(home = homeRow()), custodyNestRows = listOf(custodyNest(pending = true)))
+        composeTestRule.onNodeWithTag("nest-trust-custody-revoke-button")
+            .performScrollTo().assertIsNotEnabled()
+    }
+
+    @Test
+    fun theCustodyRevokeIsEnabledWhenPossible() {
+        render(snapshot(home = homeRow()), custodyNestRows = listOf(custodyNest(pending = false)))
+        composeTestRule.onNodeWithTag("nest-trust-custody-revoke-button")
+            .performScrollTo().assertIsEnabled()
+    }
+
     // ── Restore from a custodian nest (nests.md § Trust facet — restore from
     //    a custodian nest; tui's `push_custody_restore`) ──
 
@@ -888,7 +952,7 @@ class LinkedNestsContentTest {
         var minted: TrustGrantDuration? = null
         render(
             snapshot(home = homeRow(mintOptions = listOf(paywalledOption(tier = "gold")))),
-            onMint = { _, _, _, d -> minted = d },
+            onMint = { _, _, _, d, done -> minted = d; done(true) },
         )
         composeTestRule.onNodeWithTag("nest-trust-grant-mint-button").performScrollTo().performClick()
         // The key text is unresolved in the harness, so it reads back verbatim.

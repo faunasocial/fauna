@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using FaunaApp.Core.Logs;
 using uniffi.fauna_ffi;
 using uniffi.fauna_onboarding_machine;
+using Possibility = uniffi.fauna_core.Possibility;
 
 namespace FaunaApp.Core.ViewModels;
 
@@ -218,6 +219,20 @@ internal sealed class NestRetireViewModel
     public string GetCred(string fieldId) => _creds.TryGetValue(fieldId, out var v) ? v : "";
 
     public void Verify() => RunOp(m => m.Verify(), "verify");
+
+    /// <summary>The shared answer <c>vps-verify-button</c> is painted from
+    /// (<c>NestRetireMachine::verify_possibility</c>, its phase check included —
+    /// no app-side listing test beside it; <c>docs/goal/ui/README.md</c> § Offer
+    /// only what is possible, rules 2 and 6). Absent before the machine exists:
+    /// no credentials section is shown then.</summary>
+    public Possibility VerifyAnswer => Machine?.VerifyPossibility() ?? new Possibility.Absent();
+
+    /// <summary>The shared answer the <c>hosted-auth</c> sign-in button is painted
+    /// from (<c>NestRetireMachine::hosted_auth_possibility</c>): blocked with its
+    /// reason until the provider address is filled. Absent before the machine
+    /// exists, as <see cref="VerifyAnswer"/>.</summary>
+    public Possibility HostedAuthAnswer(string fieldId)
+        => Machine?.HostedAuthPossibility(fieldId) ?? new Possibility.Absent();
 
     /// <summary>The <c>hosted-auth</c> sign-in as ONE call — begin, hand the
     /// verification URL to <paramref name="openUrl"/>, poll until the token lands

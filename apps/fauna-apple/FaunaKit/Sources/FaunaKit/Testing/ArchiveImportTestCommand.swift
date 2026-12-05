@@ -19,6 +19,12 @@ public enum ArchiveImportTestCommand {
     /// no page mounted, or a bad payload, the command is refused loudly.
     @MainActor
     public static func apply(_ action: String, _ command: [String: Any]) -> String? {
+        if action == "archive_import_stop_before_raw_copy" {
+            guard let vm = ArchiveImportVM.currentForTest, vm.armStopBeforeRawCopy() else {
+                return "\(action): no archive-import page holds a machine"
+            }
+            return nil
+        }
         guard let records = (command["records"] as? NSNumber)?.uint64Value else {
             return "\(action): needs a numeric `records`"
         }

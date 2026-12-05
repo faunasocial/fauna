@@ -18,6 +18,7 @@ import com.fauna.ffi.FfiStolenOutcome
 import com.fauna.ffi.FfiSweepRetryAnswer
 import com.fauna.ffi.FfiSweepView
 import uniffi.fauna_core.LocalizedText
+import uniffi.fauna_core.Possibility
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -553,11 +554,7 @@ class RecoveryKitVMTest {
     )
     private val nothingDead = FfiDeadGenerations(generationIds = emptyList(), unreadableStatus = null)
 
-    private fun letGoVm(): Pair<RecoveryKitVM, ApiClient> {
-        val (vm, api) = makeVm()
-        whenever(api.recoveryLetGoConfirmWord()).thenReturn(letGoWord)
-        return vm to api
-    }
+    private fun letGoVm(): Pair<RecoveryKitVM, ApiClient> = makeVm()
 
     @Test
     fun theDeadReadIsTakenAtHydrateAndIsTheTriosRenderGate() = runTest {
@@ -588,11 +585,13 @@ class RecoveryKitVMTest {
     }
 
     @Test
-    fun anUnreadConfirmWordNeverArms() {
-        // A state that never read the shared word arms on nothing — not even
-        // on an empty field matching an empty word.
+    fun anUnreadDeadListNeverArms() {
+        // Before the dead read is in, the shared answer is absent: the word
+        // alone arms nothing.
         assertFalse(RecoveryKitUiState(letGoConfirmInput = "").letGoArmed)
-        assertFalse(RecoveryKitUiState(letGoConfirmInput = "LET GO").letGoArmed)
+        assertFalse(RecoveryKitUiState(letGoConfirmInput = letGoWord).letGoArmed)
+        assertTrue(RecoveryKitUiState(deadGenerations = nothingDead, letGoConfirmInput = letGoWord).letGoAnswer is Possibility.Absent)
+        assertFalse(RecoveryKitUiState(deadGenerations = dead, letGoConfirmInput = letGoWord, busy = true).letGoArmed)
     }
 
     @Test

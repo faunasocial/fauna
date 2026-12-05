@@ -119,10 +119,15 @@ export function raiseNewMessageBanners(manager: WasmConversationsManager): void 
   }
 }
 
-/** Forget this tab's log — the actor-switch twin of the manager rebuild that
- *  gives the shared tracker a fresh seed (`resetConversationsManager`). */
+/** The actor-switch twin of the manager rebuild that gives the shared tracker
+ *  a fresh seed (`resetConversationsManager`): forget the departing tracker's
+ *  seed, and nothing else. The fired log and both counters are the PROCESS's,
+ *  never an actor's — `fauna_e2e_agent::MESSAGE_BANNERS_KEY`: "append-only for
+ *  the process lifetime", counters that "only ever increase", identical on
+ *  every app. Clearing them here once made a test that reads "fired since the
+ *  switch" by an offset taken before it read an empty list on web alone
+ *  (`conversations` outcome 21), and a counter that fell back to 0 would let a
+ *  `completed > started_at_plant` read pass on a tick that never ran. */
 export function resetMessageBanners(): void {
-  started = 0;
-  completed = 0;
-  fired.length = 0;
+  seededWith = [];
 }

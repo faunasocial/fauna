@@ -38,12 +38,13 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
         .build();
     root.set_margin_top(32);
     root.set_margin_bottom(32);
-    root.set_margin_start(48);
-    root.set_margin_end(48);
+    root.set_margin_start(super::widgets::PAGE_SIDE_MARGIN);
+    root.set_margin_end(super::widgets::PAGE_SIDE_MARGIN);
 
     // -- Title --
     let title = Label::new(Some(strings::TITLE));
     title.add_css_class("title-2");
+    super::widgets::wrap_label(&title);
     title.set_halign(gtk::Align::Start);
     set_test_id(&title, ids::PAGE_HEADING);
     root.append(&title);
@@ -62,6 +63,7 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     // (the seeded node_mode, refined private-ward for private-network
     // targets) via the refresh closure.
     let public_radio = CheckButton::with_label(strings::PUBLIC_LABEL);
+    super::widgets::wrap_check_label(&public_radio);
     public_radio.set_margin_top(8);
     public_radio.set_hexpand(true);
     set_test_id(&public_radio, ids::PUBLIC_NAT_MODE_RADIO);
@@ -75,6 +77,7 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     root.append(&public_desc);
 
     let private_radio = CheckButton::with_label(strings::PRIVATE_LABEL);
+    super::widgets::wrap_check_label(&private_radio);
     private_radio.set_group(Some(&public_radio));
     private_radio.set_margin_top(4);
     private_radio.set_hexpand(true);
@@ -116,6 +119,7 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     btn_row.set_margin_top(12);
 
     let defer_btn = Button::with_label(strings::DEFER_BUTTON);
+    super::widgets::wrap_button_label(&defer_btn);
     set_test_id(&defer_btn, ids::NAT_MODE_DEFER_BUTTON);
     {
         let m = m.clone();
@@ -130,6 +134,7 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
     btn_row.append(&defer_btn);
 
     let confirm_btn = Button::with_label(strings::CONFIRM_BUTTON);
+    super::widgets::wrap_button_label(&confirm_btn);
     confirm_btn.add_css_class("suggested-action");
     set_test_id(&confirm_btn, ids::NAT_MODE_CONFIRM_BUTTON);
     {
@@ -194,7 +199,9 @@ pub fn build(m: Arc<OnboardingMachine>) -> (gtk::Box, Rc<dyn Fn()>) {
             }
             updating.set(false);
 
-            confirm_btn.set_sensitive(snap.submit_enabled);
+            // Confirm, from the machine's answer (`ui/README.md` § Offer only
+            // what is possible, rule 6).
+            crate::possible::paint(&confirm_btn, None, m.nat_mode_submit_possibility());
 
             // Radios disabled while a submit is in flight.
             let inflight = snap.state == NatModeState::Submitting;
